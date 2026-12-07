@@ -70,7 +70,19 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             tokio::select! {
                 biased;
                 _ = cancelled(&mut shutdown) => break,
-                Some(event) = self.receiver.recv() => self.event(event),
+                Some(event) = self.receiver.recv() => match event {
+                    SessionEvent::TurnCompleted { key, reply } => {
+                        if self.running.as_ref().is_some_and(|run| run.key == key) {
+                            let result = tokio::select! {
+                                biased;
+                                _ = cancelled(&mut shutdown) => break,
+                                result = self.refresh_running() => result,
+                            };
+                            let _ = reply.send(result);
+                        }
+                    }
+                    event => self.event(event),
+                },
                 _ = wait_until(due) => {
                     tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.retry_due() => {} }
                 },
@@ -89,29 +101,37 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    async fn poll(&mut self) {
-        if let Some(run) = &mut self.running
-            && run.withdrawal.is_none()
-        {
-            match self.tracker.refresh(&run.ticket).await {
-                Ok(Some(ticket)) if self.workflow.eligible(&ticket) => run.ticket = ticket,
-                Ok(ticket) => {
-                    let terminal = ticket
-                        .as_ref()
-                        .is_some_and(|ticket| self.workflow.terminal(ticket));
-                    run.withdrawal = Some(terminal);
-                    self.pending.remove(&run.ticket.id);
-                    tracing::info!(event = "withdrawn", issue_id = %run.ticket.id,
-                            issue_identifier = %run.ticket.identifier, attempt_key = run.key,
-                            session_id = run.session.as_deref(), terminal);
-                    let _ = run.stop.send(true);
-                }
-                Err(reason) => {
-                    tracing::warn!(event = "refresh_failed", issue_id = %run.ticket.id, %reason)
-                }
+    async fn refresh_running(&mut self) -> Result<(), Outcome> {
+        let Some(run) = self.running.as_mut().filter(|run| run.withdrawal.is_none()) else {
+            return Err(Outcome::Cancelled);
+        };
+        match self.tracker.refresh(&run.ticket).await {
+            Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
+                run.ticket = ticket;
+                Ok(())
+            }
+            Ok(ticket) => {
+                let terminal = ticket
+                    .as_ref()
+                    .is_some_and(|ticket| self.workflow.terminal(ticket));
+                run.withdrawal = Some(terminal);
+                self.pending.remove(&run.ticket.id);
+                tracing::info!(event = "withdrawn", issue_id = %run.ticket.id,
+                        issue_identifier = %run.ticket.identifier, attempt_key = run.key,
+                        session_id = run.session.as_deref(), terminal);
+                let _ = run.stop.send(true);
+                Err(Outcome::Cancelled)
+            }
+            Err(reason) => {
+                tracing::warn!(event = "refresh_failed", issue_id = %run.ticket.id, %reason);
+                Err(Outcome::Transient("issue_refresh_failed"))
             }
         }
+    }
+
+    async fn poll(&mut self) {
         if self.running.is_some() {
+            let _ = self.refresh_running().await;
             return;
         }
         match self.tracker.candidates().await {
@@ -160,6 +180,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 key,
                 cwd: path.clone(),
                 prompt,
+                max_turns: self.workflow.settings.agent.max_turns,
             },
             cancellation.clone(),
             events.clone(),
@@ -190,12 +211,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 
     fn event(&mut self, event: SessionEvent) {
         let key = match &event {
-            SessionEvent::Started { key, .. } | SessionEvent::Finished { key, .. } => *key,
+            SessionEvent::Started { key, .. }
+            | SessionEvent::Finished { key, .. }
+            | SessionEvent::TurnCompleted { key, .. } => *key,
         };
         let Some(run) = self.running.as_mut().filter(|run| run.key == key) else {
             return;
         };
         match event {
+            SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::Started { session_id, .. } => {
                 tracing::info!(event = "session_started", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key, %session_id);

@@ -1,0 +1,5 @@
+# Décisions GH-4
+
+- Le runner ouvre une seule session par tentative et démarre les tours de façon séquentielle. Le premier tour reçoit le prompt rendu et les suivants reçoivent une consigne fixe. Les identifiants de requête des tours sont des chaînes distinctes qui contiennent le numéro du tour. Cela permet de représenter toute la plage du plafond. Réouvrir un thread à chaque tour perdrait le contexte. [Schéma JSON-RPC de l’app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/json/JSONRPCRequest.json)
+- Après chaque réussite, le runner demande une relecture ciblée par événement avec réponse à usage unique. L’orchestrateur réutilise la même règle d’éligibilité et le même traitement du retrait que le polling. Interroger le gestionnaire directement depuis l’adaptateur Codex dupliquerait les règles.
+- Une relecture échouée après un tour donne un échec transitoire. Une erreur de lecture périodique est signalée et laisse le tour se poursuivre. Le contrat GitHub traite toujours un 404 ambigu comme une erreur de lecture. Les classifications existantes des échecs de tour et la relance d’une tentative réussie restent applicables.
