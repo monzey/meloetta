@@ -37,3 +37,5 @@ Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
 Le [workflow de release](.github/workflows/release.yml) se déclenche lorsqu’un
 tag stable `vX.Y.Z` est poussé. Il teste le code du tag, compile le binaire
 statique, valide l’archive et attache l’archive et sa somme à la release.
+Le même workflow peut être lancé manuellement depuis l’onglet Actions avec un
+tag existant si le déclenchement automatique n’a pas eu lieu.
