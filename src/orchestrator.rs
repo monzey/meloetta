@@ -1,0 +1,332 @@
+use crate::{
+    agent::{Agent, Outcome, Run, SessionEvent},
+    tracker::{Ticket, Tracker},
+    workflow::Workflow,
+    workspace::Workspaces,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{self, Instant},
+};
+
+struct Running {
+    key: u64,
+    ticket: Ticket,
+    attempt: Option<u32>,
+    path: PathBuf,
+    session: Option<String>,
+    stop: watch::Sender<bool>,
+    withdrawal: Option<bool>,
+}
+
+struct Retry {
+    ticket: Ticket,
+    attempt: u32,
+    due: Instant,
+}
+
+pub struct Orchestrator<T, A> {
+    workflow: Workflow,
+    workspaces: Workspaces,
+    tracker: T,
+    agent: A,
+    running: Option<Running>,
+    pending: HashMap<String, Retry>,
+    blocked: HashSet<String>,
+    cleanup_pending: HashSet<String>,
+    next_key: u64,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    receiver: mpsc::UnboundedReceiver<SessionEvent>,
+}
+
+impl<T: Tracker, A: Agent> Orchestrator<T, A> {
+    pub fn new(workflow: Workflow, workspaces: Workspaces, tracker: T, agent: A) -> Self {
+        let (events, receiver) = mpsc::unbounded_channel();
+        Self {
+            workflow,
+            workspaces,
+            tracker,
+            agent,
+            running: None,
+            pending: HashMap::new(),
+            blocked: HashSet::new(),
+            cleanup_pending: HashSet::new(),
+            next_key: 0,
+            events,
+            receiver,
+        }
+    }
+
+    pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        let mut ticks = time::interval(self.workflow.poll_interval());
+        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            let due = self.pending.values().map(|retry| retry.due).min();
+            tokio::select! {
+                biased;
+                _ = cancelled(&mut shutdown) => break,
+                Some(event) = self.receiver.recv() => self.event(event),
+                _ = wait_until(due) => {
+                    tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.retry_due() => {} }
+                },
+                _ = ticks.tick() => {
+                    tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.poll() => {} }
+                },
+            }
+        }
+        if let Some(run) = &self.running {
+            let _ = run.stop.send(true);
+        }
+        while self.running.is_some() {
+            if let Some(event) = self.receiver.recv().await {
+                self.event(event);
+            }
+        }
+    }
+
+    async fn poll(&mut self) {
+        if let Some(run) = &mut self.running
+            && run.withdrawal.is_none()
+        {
+            match self.tracker.refresh(&run.ticket).await {
+                Ok(Some(ticket)) if self.workflow.eligible(&ticket) => run.ticket = ticket,
+                Ok(ticket) => {
+                    let terminal = ticket
+                        .as_ref()
+                        .is_some_and(|ticket| self.workflow.terminal(ticket));
+                    run.withdrawal = Some(terminal);
+                    self.pending.remove(&run.ticket.id);
+                    tracing::info!(event = "withdrawn", issue_id = %run.ticket.id,
+                            issue_identifier = %run.ticket.identifier, attempt_key = run.key,
+                            session_id = run.session.as_deref(), terminal);
+                    let _ = run.stop.send(true);
+                }
+                Err(reason) => {
+                    tracing::warn!(event = "refresh_failed", issue_id = %run.ticket.id, %reason)
+                }
+            }
+        }
+        if self.running.is_some() {
+            return;
+        }
+        match self.tracker.candidates().await {
+            Ok(tickets) => {
+                let mut candidates: Vec<_> = tickets
+                    .into_iter()
+                    .filter(|ticket| {
+                        self.workflow.eligible(ticket)
+                            && !self.pending.contains_key(&ticket.id)
+                            && !self.blocked.contains(&ticket.id)
+                    })
+                    .collect();
+                candidates.sort_by(|left, right| left.rank().cmp(&right.rank()));
+                for ticket in candidates {
+                    if self.cleanup_pending.contains(&ticket.id) && !self.cleanup(&ticket) {
+                        continue;
+                    }
+                    self.start(ticket, None);
+                    break;
+                }
+            }
+            Err(reason) => tracing::warn!(event = "candidate_read_failed", %reason),
+        }
+    }
+
+    fn start(&mut self, ticket: Ticket, attempt: Option<u32>) {
+        if self.cleanup_pending.contains(&ticket.id) && !self.cleanup(&ticket) {
+            return;
+        }
+        let prompt = match self.workflow.render(&ticket, attempt) {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                tracing::error!(event = "attempt_blocked", issue_id = %ticket.id, %reason);
+                self.blocked.insert(ticket.id);
+                return;
+            }
+        };
+        self.next_key += 1;
+        let key = self.next_key;
+        let path = self.workspaces.path(&ticket);
+        let (stop, mut cancellation) = watch::channel(false);
+        let events = self.events.clone();
+        let workspace = self.workspaces.clone();
+        let run = self.agent.run(
+            Run {
+                key,
+                cwd: path.clone(),
+                prompt,
+            },
+            cancellation.clone(),
+            events.clone(),
+        );
+        tracing::info!(event = "attempt_launched", issue_id = %ticket.id, issue_identifier = %ticket.identifier,
+            attempt, attempt_key = key);
+        self.running = Some(Running {
+            key,
+            ticket: ticket.clone(),
+            attempt,
+            path,
+            session: None,
+            stop,
+            withdrawal: None,
+        });
+        tokio::spawn(async move {
+            let outcome = match workspace.prepare(&ticket, &mut cancellation).await {
+                Ok(_) if !*cancellation.borrow() => run.await,
+                _ if *cancellation.borrow() => Outcome::Cancelled,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    Outcome::Transient("workspace_clone_interrupted")
+                }
+                _ => Outcome::Permanent("workspace_preparation_failed"),
+            };
+            let _ = events.send(SessionEvent::Finished { key, outcome });
+        });
+    }
+
+    fn event(&mut self, event: SessionEvent) {
+        let key = match &event {
+            SessionEvent::Started { key, .. } | SessionEvent::Finished { key, .. } => *key,
+        };
+        let Some(run) = self.running.as_mut().filter(|run| run.key == key) else {
+            return;
+        };
+        match event {
+            SessionEvent::Started { session_id, .. } => {
+                tracing::info!(event = "session_started", issue_id = %run.ticket.id,
+                    issue_identifier = %run.ticket.identifier, attempt_key = key, %session_id);
+                run.session = Some(session_id);
+            }
+            SessionEvent::Finished { outcome, .. } => {
+                let run = self.running.take().expect("checked active run");
+                tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
+                    issue_identifier = %run.ticket.identifier, attempt_key = key,
+                    session_id = run.session.as_deref(), path = %run.path.display(), ?outcome);
+                if let Some(terminal) = run.withdrawal {
+                    if terminal {
+                        self.cleanup(&run.ticket);
+                    }
+                    return;
+                }
+                let attempt = run.attempt.unwrap_or(0).saturating_add(1);
+                match outcome {
+                    Outcome::Completed => self.queue(
+                        run.ticket,
+                        attempt,
+                        Duration::from_secs(1),
+                        "continuation",
+                        run.session.as_deref(),
+                    ),
+                    Outcome::Transient(reason) => self.queue(
+                        run.ticket,
+                        attempt,
+                        self.backoff(attempt),
+                        reason,
+                        run.session.as_deref(),
+                    ),
+                    Outcome::Permanent(_) => {
+                        self.blocked.insert(run.ticket.id);
+                    }
+                    Outcome::Cancelled => {}
+                }
+            }
+        }
+    }
+
+    fn cleanup(&mut self, ticket: &Ticket) -> bool {
+        if let Err(error) = self.workspaces.cleanup(ticket) {
+            tracing::warn!(event = "cleanup_failed", issue_id = %ticket.id,
+                path = %self.workspaces.path(ticket).display(), %error);
+            self.cleanup_pending.insert(ticket.id.clone());
+            false
+        } else {
+            self.cleanup_pending.remove(&ticket.id);
+            tracing::info!(event = "workspace_cleaned", issue_id = %ticket.id);
+            true
+        }
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        let factor = 1u64 << attempt.saturating_sub(1).min(63);
+        Duration::from_millis(
+            10_000u64
+                .saturating_mul(factor)
+                .min(self.workflow.settings.agent.max_retry_backoff_ms),
+        )
+    }
+
+    fn queue(
+        &mut self,
+        ticket: Ticket,
+        attempt: u32,
+        delay: Duration,
+        reason: &str,
+        session_id: Option<&str>,
+    ) {
+        let due = Instant::now() + delay;
+        tracing::info!(event = "retry_scheduled", issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier, attempt, delay_ms = delay.as_millis() as u64,
+            %reason, session_id);
+        self.pending.insert(
+            ticket.id.clone(),
+            Retry {
+                ticket,
+                attempt,
+                due,
+            },
+        );
+    }
+
+    async fn retry_due(&mut self) {
+        let id = self
+            .pending
+            .iter()
+            .filter(|(_, retry)| retry.due <= Instant::now())
+            .min_by_key(|(_, retry)| retry.due)
+            .map(|(id, _)| id.clone());
+        let Some(retry) = id.and_then(|id| self.pending.remove(&id)) else {
+            return;
+        };
+        match self.tracker.refresh(&retry.ticket).await {
+            Ok(Some(ticket)) if self.workflow.terminal(&ticket) => {
+                self.cleanup(&ticket);
+            }
+            Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
+                if self.running.is_none() {
+                    self.start(ticket, Some(retry.attempt));
+                } else {
+                    self.queue(
+                        ticket,
+                        retry.attempt,
+                        self.backoff(retry.attempt),
+                        "slot_unavailable",
+                        None,
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(reason) => self.queue(
+                retry.ticket,
+                retry.attempt,
+                self.backoff(retry.attempt),
+                &reason,
+                None,
+            ),
+        }
+    }
+}
+
+async fn wait_until(due: Option<Instant>) {
+    match due {
+        Some(due) => time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn cancelled(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|requested| *requested).await;
+}

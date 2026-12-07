@@ -1,0 +1,7 @@
+/target/
+/.devenv/
+/.direnv/
+.env*
+*.rs.bk
+*.profraw
+*.log
