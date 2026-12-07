@@ -3,6 +3,41 @@
 Meloetta orchestre des sessions Codex à partir de tickets GitHub Issues, avec une
 copie de travail dédiée par ticket. Le MVP traite un ticket à la fois.
 
+## Installer avec NixOS ou Home Manager
+
+Le flake fournit un paquet pour `x86_64-linux` et `aarch64-linux`.
+Ajoute Meloetta aux entrées de ton flake.
+
+```nix
+inputs.meloetta.url = "github:monzey/meloetta";
+```
+
+Dans un module qui reçoit `pkgs` et a accès à `inputs`, ajoute le paquet à
+`environment.systemPackages` pour NixOS.
+
+```nix
+environment.systemPackages = [
+  inputs.meloetta.packages.${pkgs.stdenv.hostPlatform.system}.default
+];
+```
+
+Pour Home Manager, utilise la même liste dans `home.packages`. Sans flakes,
+utilise `pkgs.callPackage /chemin/vers/meloetta/package.nix { }` dans ta liste
+de paquets, avec une version de Nixpkgs capable de compiler les dépendances
+Rust du projet.
+
+Si ton module attend `inputs` en argument, transmets-le via
+`specialArgs` pour NixOS ou `extraSpecialArgs` pour Home Manager
+(`home-manager.extraSpecialArgs` si Home Manager est intégré à NixOS).
+
+Après avoir appliqué ta configuration, vérifie l’installation avec
+`meloetta --help`. Le paquet fournit Git et Bash à Meloetta. Installe Codex
+séparément, rends-le accessible dans le `PATH`, puis authentifie-le avec
+`codex login`. Meloetta utilise `codex app-server`.
+
+Depuis un clone de Meloetta, `nix build` permet aussi de vérifier le
+paquet localement avec `./result/bin/meloetta --help`.
+
 ## Installer le binaire
 
 Télécharge l’archive Linux x86_64 musl et son fichier `.sha256` depuis la même
