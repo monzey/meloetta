@@ -67,6 +67,12 @@ Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
    lance `meloetta --workflow /chemin/vers/WORKFLOW.md`. Une source relative
    dans le workflow est résolue depuis le répertoire courant.
 
+`agent.max_turns` fixe le nombre maximal de tours Codex par tentative. Il accepte
+un entier strictement positif et vaut 20 par défaut. Le workflow du dépôt fixe
+explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le ticket.
+Tant que le ticket reste actif et routable et que le plafond le permet, le tour
+suivant se déroule dans le même processus et le même thread Codex.
+
 ## Publier une version
 
 Le [workflow de release](.github/workflows/release.yml) se déclenche lorsqu’un

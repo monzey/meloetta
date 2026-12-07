@@ -1,8 +1,9 @@
 use meloetta::{
+    adapters::codex::Codex,
     agent::{Agent, Outcome, Run, SessionEvent},
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
-    workflow::Workflow,
+    workflow::{CodexSettings, Workflow},
     workspace::Workspaces,
 };
 use std::{
@@ -21,6 +22,16 @@ struct State {
     tickets: Vec<Ticket>,
     refreshes: usize,
     fail_reads: bool,
+    on_refresh: Option<Withdrawal>,
+}
+
+enum Withdrawal {
+    Missing,
+    Inactive,
+    Terminal,
+    Unroutable,
+    Unlabelled,
+    Unavailable,
 }
 
 #[derive(Clone, Default)]
@@ -37,6 +48,15 @@ impl Tracker for FakeTracker {
     async fn refresh(&self, ticket: &Ticket) -> Result<Option<Ticket>, String> {
         let mut state = self.0.lock().unwrap();
         state.refreshes += 1;
+        match state.on_refresh.take() {
+            Some(Withdrawal::Missing) => state.tickets.clear(),
+            Some(Withdrawal::Inactive) => state.tickets[0].state = "inactive".into(),
+            Some(Withdrawal::Terminal) => state.tickets[0].state = "closed".into(),
+            Some(Withdrawal::Unroutable) => state.tickets[0].dispatchable = false,
+            Some(Withdrawal::Unlabelled) => state.tickets[0].labels.clear(),
+            Some(Withdrawal::Unavailable) => state.fail_reads = true,
+            None => {}
+        }
         if state.fail_reads {
             return Err("unavailable".into());
         }
@@ -113,34 +133,39 @@ fn ticket(id: &str, priority: i64) -> Ticket {
     }
 }
 
-impl Fixture {
-    fn new(tickets: Vec<Ticket>) -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source");
-        std::fs::create_dir(&source).unwrap();
-        git(&source, &["init", "-q"]);
-        std::fs::write(source.join("sample.txt"), "initial").unwrap();
-        git(&source, &["add", "sample.txt"]);
-        git(
-            &source,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "fixture",
-            ],
-        );
-        let root = temp.path().join("workspaces");
-        let workspaces = Workspaces::new(&root, &source).unwrap();
-        let workflow = Workflow::parse(&format!(
-            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  max_retry_backoff_ms: 12000\n---\n{{{{ issue.description }}}}",
+fn workspace_fixture(poll_ms: u64, max_turns: u64) -> (tempfile::TempDir, Workspaces, Workflow) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    std::fs::write(source.join("sample.txt"), "initial").unwrap();
+    git(&source, &["add", "sample.txt"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let root = temp.path().join("workspaces");
+    let workspaces = Workspaces::new(&root, &source).unwrap();
+    let workflow = Workflow::parse(&format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: {poll_ms}\nagent:\n  max_retry_backoff_ms: 12000\n  max_turns: {max_turns}\n---\n{{{{ issue.description }}}}",
             root.display(), source.display()
         )).unwrap();
+    (temp, workspaces, workflow)
+}
+
+impl Fixture {
+    fn new(tickets: Vec<Ticket>) -> Self {
+        let (temp, workspaces, workflow) = workspace_fixture(100, 1);
         let tracker = FakeTracker::default();
         tracker.0.lock().unwrap().tickets = tickets;
         let (launch, launches) = mpsc::unbounded_channel();
@@ -182,6 +207,130 @@ impl Fixture {
             .unwrap()
             .unwrap();
     }
+}
+
+struct ObservedCodex(Codex, mpsc::UnboundedSender<String>);
+
+impl Agent for ObservedCodex {
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        let attempt = self.0.run(run, stop, events);
+        let finished = self.1.clone();
+        async move {
+            let outcome = attempt.await;
+            finished.send(format!("{outcome:?}")).unwrap();
+            outcome
+        }
+    }
+}
+
+async fn run_codex_fixture(
+    limit: u64,
+    withdrawal: Option<Withdrawal>,
+    fail_second: bool,
+    expected_turns: usize,
+    expected_refreshes: usize,
+    expected_outcome: &str,
+) {
+    let (temp, workspaces, workflow) = workspace_fixture(60_000, limit);
+    let log_dir = temp.path();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let mode = if fail_second { "fail" } else { "" };
+    let settings = CodexSettings {
+        command: format!("exec bash '{script}' '{mode}' '{}'", log_dir.display()),
+        ..CodexSettings::default()
+    };
+    let terminal = matches!(withdrawal, Some(Withdrawal::Terminal));
+    let tracker = FakeTracker::default();
+    let mut issue = ticket("first", 1);
+    issue.description = Some("fixture prompt".into());
+    let path = workspaces.path(&issue);
+    {
+        let mut state = tracker.0.lock().unwrap();
+        state.tickets.push(issue);
+        state.on_refresh = withdrawal;
+    }
+    let (finished, mut results) = mpsc::unbounded_channel();
+    let (shutdown, receiver) = watch::channel(false);
+    let runner = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker.clone(),
+        ObservedCodex(
+            Codex::new(settings, "MELOETTA_TEST_SECRET".into()),
+            finished,
+        ),
+    );
+    let task = tokio::spawn(runner.run(receiver));
+    let result = timeout(Duration::from_secs(8), results.recv())
+        .await
+        .unwrap();
+    let requests = std::fs::read_to_string(log_dir.join("fixture-turn-requests")).unwrap();
+    assert_eq!(
+        result.as_deref(),
+        Some(expected_outcome),
+        "turn requests: {requests}"
+    );
+    shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracker.0.lock().unwrap().refreshes, expected_refreshes);
+    assert_eq!(path.exists(), !terminal);
+    assert_eq!(
+        std::fs::read_to_string(log_dir.join("fixture-processes")).unwrap(),
+        "started\n"
+    );
+    assert_eq!(requests.lines().count(), expected_turns);
+    let turns = std::fs::read_to_string(log_dir.join("fixture-turns")).unwrap();
+    let expected_ids = std::iter::once("fixture-turn".to_owned())
+        .chain((2..).map(|number| format!("fixture-turn-{number}")))
+        .take(expected_turns)
+        .collect::<Vec<_>>();
+    assert_eq!(turns.lines().collect::<Vec<_>>(), expected_ids);
+}
+
+#[tokio::test]
+async fn codex_reuses_the_session_until_the_configured_limit() {
+    run_codex_fixture(1, None, false, 1, 1, "Completed").await;
+    run_codex_fixture(2, None, false, 2, 2, "Completed").await;
+    run_codex_fixture(3, None, false, 3, 3, "Completed").await;
+}
+
+#[tokio::test]
+async fn codex_stops_when_the_ticket_is_withdrawn_between_turns() {
+    for withdrawal in [
+        Withdrawal::Missing,
+        Withdrawal::Inactive,
+        Withdrawal::Terminal,
+        Withdrawal::Unroutable,
+        Withdrawal::Unlabelled,
+    ] {
+        run_codex_fixture(3, Some(withdrawal), false, 1, 1, "Cancelled").await;
+    }
+    run_codex_fixture(1, Some(Withdrawal::Terminal), false, 1, 1, "Cancelled").await;
+}
+
+#[tokio::test]
+async fn codex_stops_on_a_failed_turn_or_refresh() {
+    run_codex_fixture(3, None, true, 2, 1, "Permanent(\"agent_turn_failed\")").await;
+    run_codex_fixture(
+        3,
+        Some(Withdrawal::Unavailable),
+        false,
+        1,
+        1,
+        "Transient(\"issue_refresh_failed\")",
+    )
+    .await;
 }
 
 async fn step(ms: u64) {

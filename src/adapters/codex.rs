@@ -7,7 +7,7 @@ use std::{io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -89,7 +89,9 @@ impl Agent for Codex {
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
-                result = session.execute(&settings, &run, &events) => result.unwrap_or_else(|outcome| outcome),
+                result = session.execute(&settings, &run, &events) => {
+                    result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
+                }
             };
             drop(session);
             let status = terminate(&mut child).await;
@@ -180,7 +182,7 @@ impl Session {
 
     async fn request(
         &mut self,
-        id: u32,
+        id: Value,
         method: &str,
         params: Value,
         deadline: Duration,
@@ -190,7 +192,7 @@ impl Session {
                 .await?;
             loop {
                 let message = self.receive().await?;
-                if !self.reject(&message).await? && message["id"].as_u64() == Some(id.into()) {
+                if !self.reject(&message).await? && message.get("id") == Some(&id) {
                     return message
                         .get("result")
                         .cloned()
@@ -207,11 +209,11 @@ impl Session {
         settings: &CodexSettings,
         run: &Run,
         events: &mpsc::UnboundedSender<SessionEvent>,
-    ) -> Result<Outcome, Outcome> {
+    ) -> Result<(), Outcome> {
         let read = Duration::from_millis(settings.read_timeout_ms);
         let silence = Duration::from_millis(settings.turn_timeout_ms);
         self.request(
-            1,
+            json!(1),
             "initialize",
             json!({
                 "clientInfo": {"name": "meloetta", "version": env!("CARGO_PKG_VERSION")}
@@ -226,25 +228,64 @@ impl Session {
             .cwd
             .to_str()
             .ok_or(Outcome::Permanent("invalid_session_directory"))?;
-        let thread = self.request(2, "thread/start", json!({
+        let thread = self.request(json!(2), "thread/start", json!({
             "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write", "ephemeral": true
         }), read).await?;
         let thread = thread["thread"]["id"]
             .as_str()
             .ok_or(Outcome::Permanent("agent_thread_missing"))?;
-        let turn = self.request(3, "turn/start", json!({
-            "cwd": cwd, "threadId": thread, "approvalPolicy": "never",
-            "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": false,
-                "excludeSlashTmp": true, "excludeTmpdirEnvVar": true},
-            "input": [{"type": "text", "text": run.prompt, "text_elements": []}]
-        }), read).await?;
-        let turn = turn["turn"]["id"]
-            .as_str()
-            .ok_or(Outcome::Permanent("agent_turn_missing"))?;
-        let _ = events.send(SessionEvent::Started {
-            key: run.key,
-            session_id: format!("{thread}-{turn}"),
-        });
+        for turn_number in 1..=run.max_turns {
+            let prompt = if turn_number == 1 {
+                &run.prompt
+            } else {
+                "Continue working on this issue from the current state."
+            };
+            let turn = self
+                .request(
+                    json!(format!("turn-{turn_number}")),
+                    "turn/start",
+                    json!({
+                        "cwd": cwd,
+                        "threadId": thread,
+                        "approvalPolicy": "never",
+                        "sandboxPolicy": {
+                            "type": "workspaceWrite",
+                            "writableRoots": [cwd],
+                            "networkAccess": false,
+                            "excludeSlashTmp": true,
+                            "excludeTmpdirEnvVar": true
+                        },
+                        "input": [{"type": "text", "text": prompt, "text_elements": []}]
+                    }),
+                    read,
+                )
+                .await?;
+            let turn = turn["turn"]["id"]
+                .as_str()
+                .ok_or(Outcome::Permanent("agent_turn_missing"))?;
+            let _ = events.send(SessionEvent::Started {
+                key: run.key,
+                session_id: format!("{thread}-{turn}"),
+            });
+            self.wait_for_turn(thread, turn, silence).await?;
+            let (reply, refreshed) = oneshot::channel();
+            events
+                .send(SessionEvent::TurnCompleted {
+                    key: run.key,
+                    reply,
+                })
+                .map_err(|_| Outcome::Cancelled)?;
+            refreshed.await.map_err(|_| Outcome::Cancelled)??;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_turn(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        silence: Duration,
+    ) -> Result<(), Outcome> {
         loop {
             let message = timeout(silence, async {
                 let message = self.receive().await?;
@@ -259,9 +300,9 @@ impl Session {
                 && params["turn"]["id"] == turn
             {
                 let turn = &params["turn"];
-                return Ok(match turn["status"].as_str() {
-                    Some("completed") => Outcome::Completed,
-                    Some("interrupted") => Outcome::Transient("agent_interrupted"),
+                return match turn["status"].as_str() {
+                    Some("completed") => Ok(()),
+                    Some("interrupted") => Err(Outcome::Transient("agent_interrupted")),
                     Some("failed")
                         if matches!(
                             turn["error"]["codexErrorInfo"].as_str(),
@@ -273,10 +314,10 @@ impl Session {
                             )
                         ) =>
                     {
-                        Outcome::Transient("agent_temporarily_unavailable")
+                        Err(Outcome::Transient("agent_temporarily_unavailable"))
                     }
-                    _ => Outcome::Permanent("agent_turn_failed"),
-                });
+                    _ => Err(Outcome::Permanent("agent_turn_failed")),
+                };
             }
         }
     }

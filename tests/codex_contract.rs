@@ -20,22 +20,27 @@ async fn launches_protocol_in_workspace_and_rejects_approval() {
     let (_stop, receiver) = watch::channel(false);
     let (events, mut received) = mpsc::unbounded_channel();
     let cwd = dir.path().canonicalize().unwrap();
-    let result = agent
-        .run(
-            Run {
-                key: 4,
-                cwd: cwd.clone(),
-                prompt: "fixture prompt".into(),
-            },
-            receiver,
-            events,
-        )
-        .await;
-    assert_eq!(result, Outcome::Completed);
-    assert!(
-        matches!(received.try_recv(), Ok(SessionEvent::Started { key: 4, session_id })
-        if session_id == "fixture-thread-fixture-turn")
+    let attempt = agent.run(
+        Run {
+            key: 4,
+            cwd: cwd.clone(),
+            prompt: "fixture prompt".into(),
+            max_turns: 1,
+        },
+        receiver,
+        events,
     );
+    let (result, ()) = tokio::join!(attempt, async {
+        assert!(
+            matches!(received.recv().await, Some(SessionEvent::Started { key: 4, session_id })
+        if session_id == "fixture-thread-fixture-turn")
+        );
+        let Some(SessionEvent::TurnCompleted { key: 4, reply }) = received.recv().await else {
+            panic!("missing tracker refresh request");
+        };
+        reply.send(Ok(())).unwrap();
+    });
+    assert_eq!(result, Outcome::Completed);
     assert_eq!(
         std::fs::read_to_string(cwd.join("fixture-working-directory"))
             .unwrap()
@@ -61,6 +66,7 @@ async fn returns_transient_timeout_and_terminates_process() {
                 key: 1,
                 cwd: dir.path().canonicalize().unwrap(),
                 prompt: String::new(),
+                max_turns: 1,
             },
             receiver,
             events,

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -13,11 +13,22 @@ pub struct Run {
     pub key: u64,
     pub cwd: PathBuf,
     pub prompt: String,
+    pub max_turns: u64,
 }
 
 pub enum SessionEvent {
-    Started { key: u64, session_id: String },
-    Finished { key: u64, outcome: Outcome },
+    Started {
+        key: u64,
+        session_id: String,
+    },
+    TurnCompleted {
+        key: u64,
+        reply: oneshot::Sender<Result<(), Outcome>>,
+    },
+    Finished {
+        key: u64,
+        outcome: Outcome,
+    },
 }
 
 pub trait Agent {

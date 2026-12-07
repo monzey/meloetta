@@ -76,7 +76,7 @@ impl Default for Polling {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentSettings {
     max_concurrent_agents: u64,
-    max_turns: u64,
+    pub max_turns: u64,
     pub max_retry_backoff_ms: u64,
 }
 
@@ -84,7 +84,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             max_concurrent_agents: 1,
-            max_turns: 1,
+            max_turns: 20,
             max_retry_backoff_ms: 300_000,
         }
     }
@@ -189,7 +189,7 @@ impl Workflow {
             return Err("GitHub tracker requires open and closed states".into());
         }
         if settings.agent.max_concurrent_agents != 1
-            || settings.agent.max_turns != 1
+            || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0
             || settings.polling.interval_ms == 0
             || settings.codex.read_timeout_ms == 0
@@ -197,7 +197,7 @@ impl Workflow {
             || settings.codex.command.trim().is_empty()
         {
             return Err(
-                "expected a single slot and turn, a nonempty agent command and positive timeouts"
+                "expected a single slot, a nonempty agent command, and positive max_turns and timeouts"
                     .into(),
             );
         }

@@ -26,3 +26,23 @@ fn missing_invalid_and_out_of_profile_workflows_fail() {
     assert!(Workflow::parse(&CONFIG.replace("workspace:", "hooks: {}\nworkspace:")).is_err());
     assert!(Workflow::parse(&CONFIG.replace("$TRACKER_TOKEN", "literal")).is_err());
 }
+
+#[test]
+fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
+    let parse = |value: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!("agent:\n  max_turns: {value}\nworkspace:"),
+        ))
+    };
+    assert_eq!(
+        Workflow::parse(CONFIG).unwrap().settings.agent.max_turns,
+        20
+    );
+    for value in ["1", "2", "18446744073709551615"] {
+        assert!(parse(value).is_ok(), "{value}");
+    }
+    for value in ["0", "-1", "1.5", "invalid"] {
+        assert!(parse(value).is_err(), "{value}");
+    }
+}
