@@ -46,3 +46,27 @@ fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
         assert!(parse(value).is_err(), "{value}");
     }
 }
+
+#[test]
+fn publish_instructions_are_opt_in() {
+    let content = include_str!("../WORKFLOW.md");
+    let ticket = Ticket {
+        description: Some("Changement vérifiable".into()),
+        ..Ticket::default()
+    };
+    let render = |source: &str| {
+        Workflow::parse(source)
+            .unwrap()
+            .render(&ticket, None)
+            .unwrap()
+    };
+    assert!(!render(content).contains("`github_publish`"));
+    let enabled = content.replace(
+        "polling:",
+        "github_publish:\n  base: release/stable\npolling:",
+    );
+    let prompt = render(&enabled);
+    assert!(prompt.contains("`github_publish`"));
+    assert!(prompt.contains("release/stable"));
+    assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));
+}

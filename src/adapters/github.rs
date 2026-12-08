@@ -6,6 +6,16 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::Mutex, time::Instant};
 
+pub mod publish;
+
+fn http_client() -> Result<Client, String> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| "cannot initialize GitHub HTTP client".into())
+}
+
 pub struct GitHub {
     client: Client,
     issues: Url,
@@ -46,11 +56,7 @@ impl GitHub {
             .map_err(|_| "invalid GitHub API URL")?
             .pop_if_empty()
             .extend(["repos", owner, name, "issues"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| "cannot initialize GitHub HTTP client")?;
+        let client = http_client()?;
         Ok(Self {
             client,
             issues,

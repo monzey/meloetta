@@ -1,9 +1,10 @@
 use crate::{
+    adapters::github::publish::{Publisher, TOOL_NAME},
     agent::{Agent, Outcome, Run, SessionEvent},
     workflow::CodexSettings,
 };
 use serde_json::{Value, json};
-use std::{io, process::Stdio, time::Duration};
+use std::{io, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -14,11 +15,13 @@ use tokio::{
 pub struct Codex {
     settings: CodexSettings,
     tracker_secret: String,
+    publisher: Option<Arc<Publisher>>,
 }
 
 struct Session {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    handed_off: bool,
 }
 
 impl Codex {
@@ -26,7 +29,13 @@ impl Codex {
         Self {
             settings,
             tracker_secret,
+            publisher: None,
         }
+    }
+
+    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
+        self.publisher = Some(Arc::new(publisher));
+        self
     }
 }
 
@@ -39,12 +48,18 @@ impl Agent for Codex {
     ) -> impl Future<Output = Outcome> + Send + 'static {
         let settings = self.settings.clone();
         let tracker_secret = self.tracker_secret.clone();
+        let publisher = self.publisher.clone();
         async move {
             if *stop.borrow() {
                 return Outcome::Cancelled;
             }
             if !run.cwd.is_absolute() || run.cwd.canonicalize().ok().as_ref() != Some(&run.cwd) {
                 return Outcome::Permanent("invalid_session_directory");
+            }
+            if publisher.is_some()
+                && !std::fs::symlink_metadata(run.cwd.join(".git")).is_ok_and(|meta| meta.is_dir())
+            {
+                return Outcome::Permanent("invalid_session_git_directory");
             }
             let mut command = Command::new("bash");
             command
@@ -85,18 +100,24 @@ impl Agent for Codex {
             let mut session = Session {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
+                handed_off: false,
             };
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
-                result = session.execute(&settings, &run, &events) => {
+                result = session.execute(&settings, &run, &events, publisher.as_deref()) => {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
+            let handed_off = session.handed_off;
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
-            if status.as_ref().ok().and_then(|status| status.code()) == Some(127) {
+            if result == Outcome::Cancelled {
+                result
+            } else if handed_off {
+                Outcome::HandedOff
+            } else if status.as_ref().ok().and_then(|status| status.code()) == Some(127) {
                 Outcome::Permanent("agent_command_unavailable")
             } else {
                 result
@@ -169,6 +190,7 @@ impl Session {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                     json!({"id": id, "result": {"decision": "decline"}})
                 }
+                "item/tool/call" => tool_reply(id, false, "request: dynamic tool unavailable"),
                 _ => {
                     json!({"id": id, "error": {"code": -32601, "message": "Interactive requests are unavailable"}})
                 }
@@ -209,18 +231,17 @@ impl Session {
         settings: &CodexSettings,
         run: &Run,
         events: &mpsc::UnboundedSender<SessionEvent>,
+        publisher: Option<&Publisher>,
     ) -> Result<(), Outcome> {
         let read = Duration::from_millis(settings.read_timeout_ms);
         let silence = Duration::from_millis(settings.turn_timeout_ms);
-        self.request(
-            json!(1),
-            "initialize",
-            json!({
-                "clientInfo": {"name": "meloetta", "version": env!("CARGO_PKG_VERSION")}
-            }),
-            read,
-        )
-        .await?;
+        let mut initialize =
+            json!({"clientInfo": {"name": "meloetta", "version": env!("CARGO_PKG_VERSION")}});
+        if publisher.is_some() {
+            initialize["capabilities"] = json!({"experimentalApi": true});
+        }
+        self.request(json!(1), "initialize", initialize, read)
+            .await?;
         timeout(read, self.send(json!({"method": "initialized"})))
             .await
             .map_err(|_| Outcome::Transient("agent_request_timeout"))??;
@@ -228,9 +249,17 @@ impl Session {
             .cwd
             .to_str()
             .ok_or(Outcome::Permanent("invalid_session_directory"))?;
-        let thread = self.request(json!(2), "thread/start", json!({
+        let mut thread_params = json!({
             "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write", "ephemeral": true
-        }), read).await?;
+        });
+        let mut writable_roots = vec![run.cwd.clone()];
+        if publisher.is_some() {
+            thread_params["dynamicTools"] = json!([Publisher::tool_spec()]);
+            writable_roots.push(run.cwd.join(".git"));
+        }
+        let thread = self
+            .request(json!(2), "thread/start", thread_params, read)
+            .await?;
         let thread = thread["thread"]["id"]
             .as_str()
             .ok_or(Outcome::Permanent("agent_thread_missing"))?;
@@ -250,7 +279,7 @@ impl Session {
                         "approvalPolicy": "never",
                         "sandboxPolicy": {
                             "type": "workspaceWrite",
-                            "writableRoots": [cwd],
+                            "writableRoots": writable_roots,
                             "networkAccess": false,
                             "excludeSlashTmp": true,
                             "excludeTmpdirEnvVar": true
@@ -267,7 +296,8 @@ impl Session {
                 key: run.key,
                 session_id: format!("{thread}-{turn}"),
             });
-            self.wait_for_turn(thread, turn, silence).await?;
+            self.wait_for_turn(thread, turn, silence, run, publisher)
+                .await?;
             let (reply, refreshed) = oneshot::channel();
             events
                 .send(SessionEvent::TurnCompleted {
@@ -276,6 +306,9 @@ impl Session {
                 })
                 .map_err(|_| Outcome::Cancelled)?;
             refreshed.await.map_err(|_| Outcome::Cancelled)??;
+            if self.handed_off {
+                break;
+            }
         }
         Ok(())
     }
@@ -285,16 +318,42 @@ impl Session {
         thread: &str,
         turn: &str,
         silence: Duration,
+        run: &Run,
+        publisher: Option<&Publisher>,
     ) -> Result<(), Outcome> {
         loop {
-            let message = timeout(silence, async {
-                let message = self.receive().await?;
-                self.reject(&message).await?;
-                Ok(message)
-            })
-            .await
-            .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
+            let message = timeout(silence, self.receive())
+                .await
+                .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
             let params = &message["params"];
+            if let Some((publisher, id)) =
+                publisher.zip(message.get("id").filter(|id| id.is_string() || id.is_i64()))
+                && message["method"] == "item/tool/call"
+                && params["threadId"] == thread
+                && params["turnId"] == turn
+                && params["tool"] == TOOL_NAME
+                && params["namespace"].is_null()
+            {
+                let result = if self.handed_off {
+                    Err("request: publication already handed off".into())
+                } else {
+                    publisher
+                        .publish(&run.ticket, &run.cwd, &params["arguments"])
+                        .await
+                };
+                let (success, text) = match result {
+                    Ok(url) => (true, url),
+                    Err(error) => (false, error),
+                };
+                self.handed_off |= success;
+                timeout(silence, self.send(tool_reply(id, success, &text)))
+                    .await
+                    .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
+                continue;
+            }
+            timeout(silence, self.reject(&message))
+                .await
+                .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
             if message["method"] == "turn/completed"
                 && params["threadId"] == thread
                 && params["turn"]["id"] == turn
@@ -321,4 +380,14 @@ impl Session {
             }
         }
     }
+}
+
+fn tool_reply(id: &Value, success: bool, text: &str) -> Value {
+    json!({
+        "id": id,
+        "result": {
+            "success": success,
+            "contentItems": [{"type": "inputText", "text": text}]
+        }
+    })
 }

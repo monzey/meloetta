@@ -1,9 +1,11 @@
+use crate::tracker::Ticket;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
+    HandedOff,
     Transient(&'static str),
     Permanent(&'static str),
     Cancelled,
@@ -11,6 +13,7 @@ pub enum Outcome {
 
 pub struct Run {
     pub key: u64,
+    pub ticket: Ticket,
     pub cwd: PathBuf,
     pub prompt: String,
     pub max_turns: u64,
