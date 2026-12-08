@@ -1,5 +1,11 @@
 use meloetta::{
-    adapters::{codex::Codex, github::GitHub},
+    adapters::{
+        codex::Codex,
+        github::{
+            GitHub,
+            publish::{Publisher, TOKEN_ENV},
+        },
+    },
     orchestrator::Orchestrator,
     workflow::Workflow,
     workspace::Workspaces,
@@ -50,14 +56,25 @@ async fn run() -> Result<(), String> {
     };
     let workflow = Workflow::load(&path)?;
     let config = &workflow.settings;
-    let tracker = GitHub::new(
-        &config.tracker.provider.repository,
-        config.tracker.provider.token()?,
-    )?;
+    let repository = &config.tracker.provider.repository;
+    let tracker_token = config.tracker.provider.token()?;
     let agent = Codex::new(
         config.codex.clone(),
         config.tracker.provider.token_name().into(),
     );
+    let agent = if let Some(publication) = &config.github_publish {
+        let token =
+            std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
+        agent.with_publisher(Publisher::new(
+            repository,
+            &publication.base,
+            token,
+            &tracker_token,
+        )?)
+    } else {
+        agent
+    };
+    let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;

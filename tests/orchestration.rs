@@ -416,6 +416,23 @@ async fn retries_with_backoff_and_preserves_the_copy() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn publish_handoff_keeps_the_copy_and_releases_the_slot() {
+    let mut fixture = Fixture::new(vec![ticket("first", 1), ticket("second", 2)]);
+    let first = fixture.launch().await;
+    assert_eq!(first.run.ticket.id, "first");
+    first.finish.send(Outcome::HandedOff).unwrap();
+    step(100).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, "second");
+    second.finish.send(Outcome::Permanent("test")).unwrap();
+    step(2_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(first.run.cwd.exists());
+    assert_eq!(fixture.tracker.0.lock().unwrap().tickets[0].state, "open");
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stops_on_terminal_refresh_and_keeps_slot_until_confirmed() {
     let mut fixture = Fixture::new(vec![ticket("first", 1), ticket("second", 2)]);
     let first = fixture.launch().await;

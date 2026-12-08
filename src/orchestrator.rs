@@ -178,6 +178,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let run = self.agent.run(
             Run {
                 key,
+                ticket: ticket.clone(),
                 cwd: path.clone(),
                 prompt,
                 max_turns: self.workflow.settings.agent.max_turns,
@@ -252,7 +253,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         reason,
                         run.session.as_deref(),
                     ),
-                    Outcome::Permanent(_) => {
+                    Outcome::HandedOff | Outcome::Permanent(_) => {
                         self.blocked.insert(run.ticket.id);
                     }
                     Outcome::Cancelled => {}

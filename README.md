@@ -73,6 +73,34 @@ explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le t
 Tant que le ticket reste actif et routable et que le plafond le permet, le tour
 suivant se déroule dans le même processus et le même thread Codex.
 
+## Passer un ticket en revue
+
+Décommente `github_publish` dans le workflow et renseigne `base` avec la branche
+de destination, par exemple `main`. Les noms `meloetta` et `meloetta/*` sont
+réservés aux branches des tickets, quelle que soit la casse. Le dépôt de
+publication est `tracker.provider.repository`. Le service utilise un jeton GitHub dédié dans
+`MELOETTA_GITHUB_PUBLISH_TOKEN`, limité à ce dépôt, avec les permissions
+`Contents: Read and write` et `Pull requests: Read and write`. Garde le jeton
+de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
+
+La publication nécessite un Codex app-server qui prend en charge les outils
+dynamiques expérimentaux et une identité Git locale pour créer les commits.
+Le bac à sable autorise l'écriture Git dans la copie du ticket. Le processus Codex
+garde son environnement filtré et Meloetta réalise l'accès GitHub côté hôte.
+
+Après les contrôles prescrits par le workflow, Codex appelle `github_publish`
+avec `commit` (le SHA complet de HEAD), `summary` et `checks`. Une demande
+explicite déclenche le push sur `meloetta/GH-<numéro>` et l'ouverture ou la
+réutilisation de la PR. Meloetta actualise au besoin la section de description
+qui contient le SHA et les vérifications, en conservant les notes de revue
+ajoutées autour. Le résultat donne le lien de la PR ou l'étape en échec.
+La même demande peut être rejouée avec le commit conservé dans la copie.
+L'issue reste ouverte pour la revue. Une remise réussie suspend le routage
+de ce ticket pendant la vie du processus Meloetta. Au redémarrage, l'étiquette
+de routage décide de l'éligibilité comme pour les autres tickets.
+
+[Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md)
+
 ## Publier une version
 
 Le [workflow de release](.github/workflows/release.yml) se déclenche lorsqu’un

@@ -17,6 +17,13 @@ pub struct Settings {
     pub agent: AgentSettings,
     #[serde(default)]
     pub codex: CodexSettings,
+    pub github_publish: Option<GitHubPublishSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubPublishSettings {
+    pub base: String,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +127,7 @@ fn closed() -> Vec<String> {
     vec!["closed".into()]
 }
 
-fn valid_segment(segment: &str) -> bool {
+pub(crate) fn valid_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
         && segment
             .bytes()
@@ -215,8 +222,11 @@ impl Workflow {
     }
 
     pub fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
-        let variables = liquid::object!({ "issue": liquid::to_object(ticket)
-            .map_err(|_| "cannot represent ticket in prompt")?, "attempt": attempt });
+        let variables = liquid::object!({
+            "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
+            "attempt": attempt,
+            "publication_base": self.settings.github_publish.as_ref().map(|settings| &settings.base)
+        });
         self.template
             .render(&variables)
             .map_err(|_| "cannot render workflow prompt".into())

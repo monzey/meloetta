@@ -23,6 +23,7 @@ async fn launches_protocol_in_workspace_and_rejects_approval() {
     let attempt = agent.run(
         Run {
             key: 4,
+            ticket: Default::default(),
             cwd: cwd.clone(),
             prompt: "fixture prompt".into(),
             max_turns: 1,
@@ -64,6 +65,7 @@ async fn returns_transient_timeout_and_terminates_process() {
         .run(
             Run {
                 key: 1,
+                ticket: Default::default(),
                 cwd: dir.path().canonicalize().unwrap(),
                 prompt: String::new(),
                 max_turns: 1,
