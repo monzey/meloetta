@@ -7,9 +7,8 @@ tracker:
   required_labels: [meloetta]
   active_states: [open]
   terminal_states: [closed]
-# Décommenter pour activer la publication depuis l'hôte.
-# github_publish:
-#   base: main
+github_publish:
+  base: main
 polling:
   interval_ms: 30000
 workspace:

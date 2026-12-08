@@ -50,6 +50,7 @@ fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
 #[test]
 fn publish_instructions_are_opt_in() {
     let content = include_str!("../WORKFLOW.md");
+    let (_, template) = content.split_once("\n---\n").unwrap();
     let ticket = Ticket {
         description: Some("Changement vérifiable".into()),
         ..Ticket::default()
@@ -60,12 +61,13 @@ fn publish_instructions_are_opt_in() {
             .render(&ticket, None)
             .unwrap()
     };
-    assert!(!render(content).contains("`github_publish`"));
-    let enabled = content.replace(
-        "polling:",
-        "github_publish:\n  base: release/stable\npolling:",
+    assert!(render(content).contains("Changement vérifiable"));
+    assert!(!render(&format!("{CONFIG}{template}")).contains("`github_publish`"));
+    let enabled = CONFIG.replace(
+        "workspace:",
+        "github_publish:\n  base: release/stable\nworkspace:",
     );
-    let prompt = render(&enabled);
+    let prompt = render(&format!("{enabled}{template}"));
     assert!(prompt.contains("`github_publish`"));
     assert!(prompt.contains("release/stable"));
     assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));
