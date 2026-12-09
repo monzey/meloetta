@@ -433,86 +433,6 @@ async fn publish_handoff_keeps_the_copy_and_releases_the_slot() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn validation_suspension_survives_restart_until_explicit_resume() {
-    let first_ticket = ticket("first", 1);
-    let second_ticket = ticket("second", 2);
-    let mut fixture = Fixture::new(vec![first_ticket.clone(), second_ticket.clone()]);
-    let first = fixture.launch().await;
-    let copy = first.run.cwd.clone();
-    std::fs::write(copy.join("in-progress"), "change").unwrap();
-    first
-        .finish
-        .send(Outcome::ValidationBlocked {
-            command: vec!["/opt/check-suite".into()],
-            reason: "TCP loopback probe blocked (exit 126)".into(),
-        })
-        .unwrap();
-    step(100).await;
-    let second = fixture.launch().await;
-    assert_eq!(second.run.ticket.id, "second");
-    second.finish.send(Outcome::Permanent("test")).unwrap();
-    step(2_000).await;
-    assert!(fixture.launches.try_recv().is_err());
-    assert!(
-        fixture
-            .workspaces
-            .validation_suspended(&first_ticket)
-            .unwrap()
-    );
-    assert_eq!(fixture.tracker.0.lock().unwrap().tickets[0].state, "open");
-
-    fixture.shutdown.send(true).unwrap();
-    fixture.task.await.unwrap();
-    let (_temp, _, workflow) = workspace_fixture(100, 1);
-    let (launch, launches) = mpsc::unbounded_channel();
-    let (shutdown, receiver) = watch::channel(false);
-    fixture.launches = launches;
-    fixture.shutdown = shutdown;
-    fixture.task = tokio::spawn(
-        Orchestrator::new(
-            workflow,
-            fixture.workspaces.clone(),
-            fixture.tracker.clone(),
-            FakeAgent(launch),
-        )
-        .run(receiver),
-    );
-    let second_after_restart = fixture.launch().await;
-    assert_eq!(second_after_restart.run.ticket.id, "second");
-    second_after_restart
-        .finish
-        .send(Outcome::Permanent("test"))
-        .unwrap();
-    let workflow_path = fixture._temp.path().join("resume.md");
-    std::fs::write(
-        &workflow_path,
-        format!("---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\n---\n",
-            copy.parent().unwrap().display(), fixture._temp.path().join("source").display()),
-    ).unwrap();
-    let resume = Command::new(env!("CARGO_BIN_EXE_meloetta"))
-        .arg("--workflow")
-        .arg(&workflow_path)
-        .args(["--resume", "first"])
-        .env_remove("TRACKER_TOKEN")
-        .output()
-        .unwrap();
-    assert!(
-        resume.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resume.stderr)
-    );
-    step(100).await;
-    let resumed = fixture.launch().await;
-    assert_eq!(resumed.run.cwd, copy);
-    assert_eq!(
-        std::fs::read_to_string(copy.join("in-progress")).unwrap(),
-        "change"
-    );
-    resumed.finish.send(Outcome::Permanent("test")).unwrap();
-    fixture.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn stops_on_terminal_refresh_and_keeps_slot_until_confirmed() {
     let mut fixture = Fixture::new(vec![ticket("first", 1), ticket("second", 2)]);
     let first = fixture.launch().await;
@@ -537,37 +457,6 @@ async fn stops_on_terminal_refresh_and_keeps_slot_until_confirmed() {
         .finish
         .send(Outcome::Cancelled)
         .unwrap();
-    fixture.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn validation_blockage_respects_confirmed_terminal_withdrawal() {
-    let first_ticket = ticket("first", 1);
-    let mut fixture = Fixture::new(vec![first_ticket.clone(), ticket("second", 2)]);
-    let first = fixture.launch().await;
-    fixture.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
-    step(100).await;
-    assert!(*first.stop.borrow());
-    assert!(first.run.cwd.exists());
-
-    first
-        .finish
-        .send(Outcome::ValidationBlocked {
-            command: vec!["/opt/check-suite".into()],
-            reason: "TCP loopback probe blocked (exit 126)".into(),
-        })
-        .unwrap();
-    step(100).await;
-    let second = fixture.launch().await;
-    assert_eq!(second.run.ticket.id, "second");
-    assert!(!first.run.cwd.exists());
-    assert!(
-        fixture
-            .workspaces
-            .validation_suspended(&first_ticket)
-            .unwrap()
-    );
-    second.finish.send(Outcome::Cancelled).unwrap();
     fixture.stop().await;
 }
 
@@ -681,16 +570,6 @@ async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
     second.finish.send(Outcome::Cancelled).unwrap();
     step(100).await;
     fixture.stop().await;
-    let mut fixture = Fixture::new(vec![ticket("logging-blocked", 1)]);
-    let blocked = fixture.launch().await;
-    blocked
-        .finish
-        .send(Outcome::ValidationBlocked {
-            command: vec!["/opt/check-suite".into()],
-            reason: "TCP loopback probe blocked (exit 126)".into(),
-        })
-        .unwrap();
-    fixture.stop().await;
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(!logs.contains("fixture private ticket body"));
     let fields = logs
@@ -709,18 +588,4 @@ async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
             "{event}: {logs}"
         );
     }
-    assert!(
-        fields
-            .iter()
-            .any(|entry| entry["event"] == "validation_blocked"
-                && entry["session_id"] == "fake-1"
-                && entry["issue_id"] == "logging-blocked"
-                && entry["issue_identifier"] == "logging-blocked"
-                && entry["command"]
-                    .as_str()
-                    .unwrap()
-                    .contains("/opt/check-suite")
-                && entry["reason"] == "TCP loopback probe blocked (exit 126)"),
-        "{logs}"
-    );
 }

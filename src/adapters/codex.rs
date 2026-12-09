@@ -1,8 +1,7 @@
 use crate::{
     adapters::github::publish::{Publisher, TOOL_NAME},
     agent::{Agent, Outcome, Run, SessionEvent},
-    validation::{self, ValidationError},
-    workflow::{CodexSettings, ValidationSettings},
+    workflow::CodexSettings,
 };
 use serde_json::{Value, json};
 use std::{io, process::Stdio, sync::Arc, time::Duration};
@@ -17,15 +16,12 @@ pub struct Codex {
     settings: CodexSettings,
     tracker_secret: String,
     publisher: Option<Arc<Publisher>>,
-    validation: Option<Arc<ValidationSettings>>,
 }
 
 struct Session {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     handed_off: bool,
-    validated: Option<String>,
-    validation_block: Option<Outcome>,
 }
 
 impl Codex {
@@ -34,17 +30,11 @@ impl Codex {
             settings,
             tracker_secret,
             publisher: None,
-            validation: None,
         }
     }
 
     pub fn with_publisher(mut self, publisher: Publisher) -> Self {
         self.publisher = Some(Arc::new(publisher));
-        self
-    }
-
-    pub fn with_validation(mut self, settings: ValidationSettings) -> Self {
-        self.validation = Some(Arc::new(settings));
         self
     }
 }
@@ -59,7 +49,6 @@ impl Agent for Codex {
         let settings = self.settings.clone();
         let tracker_secret = self.tracker_secret.clone();
         let publisher = self.publisher.clone();
-        let validation = self.validation.clone();
         async move {
             if *stop.borrow() {
                 return Outcome::Cancelled;
@@ -67,7 +56,7 @@ impl Agent for Codex {
             if !run.cwd.is_absolute() || run.cwd.canonicalize().ok().as_ref() != Some(&run.cwd) {
                 return Outcome::Permanent("invalid_session_directory");
             }
-            if (publisher.is_some() || validation.is_some())
+            if publisher.is_some()
                 && !std::fs::symlink_metadata(run.cwd.join(".git")).is_ok_and(|meta| meta.is_dir())
             {
                 return Outcome::Permanent("invalid_session_git_directory");
@@ -112,24 +101,19 @@ impl Agent for Codex {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 handed_off: false,
-                validated: None,
-                validation_block: None,
             };
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
-                result = session.execute(&settings, &run, &events, publisher.as_deref(), validation.as_deref()) => {
+                result = session.execute(&settings, &run, &events, publisher.as_deref()) => {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
             let handed_off = session.handed_off;
-            let validation_block = session.validation_block.take();
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
-            if let Some(blocked) = validation_block {
-                blocked
-            } else if result == Outcome::Cancelled {
+            if result == Outcome::Cancelled {
                 result
             } else if handed_off {
                 Outcome::HandedOff
@@ -248,13 +232,12 @@ impl Session {
         run: &Run,
         events: &mpsc::UnboundedSender<SessionEvent>,
         publisher: Option<&Publisher>,
-        validation: Option<&ValidationSettings>,
     ) -> Result<(), Outcome> {
         let read = Duration::from_millis(settings.read_timeout_ms);
         let silence = Duration::from_millis(settings.turn_timeout_ms);
         let mut initialize =
             json!({"clientInfo": {"name": "meloetta", "version": env!("CARGO_PKG_VERSION")}});
-        if publisher.is_some() || validation.is_some() {
+        if publisher.is_some() {
             initialize["capabilities"] = json!({"experimentalApi": true});
         }
         self.request(json!(1), "initialize", initialize, read)
@@ -270,15 +253,8 @@ impl Session {
             "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write", "ephemeral": true
         });
         let mut writable_roots = vec![run.cwd.clone()];
-        let mut tools = Vec::new();
         if publisher.is_some() {
-            tools.push(Publisher::tool_spec());
-        }
-        if validation.is_some() {
-            tools.push(validation::tool_spec());
-        }
-        if !tools.is_empty() {
-            thread_params["dynamicTools"] = json!(tools);
+            thread_params["dynamicTools"] = json!([Publisher::tool_spec()]);
             writable_roots.push(run.cwd.join(".git"));
         }
         let thread = self
@@ -320,11 +296,8 @@ impl Session {
                 key: run.key,
                 session_id: format!("{thread}-{turn}"),
             });
-            self.wait_for_turn(thread, turn, silence, run, publisher, validation)
+            self.wait_for_turn(thread, turn, silence, run, publisher)
                 .await?;
-            if self.validation_block.is_some() {
-                break;
-            }
             let (reply, refreshed) = oneshot::channel();
             events
                 .send(SessionEvent::TurnCompleted {
@@ -347,90 +320,38 @@ impl Session {
         silence: Duration,
         run: &Run,
         publisher: Option<&Publisher>,
-        validation: Option<&ValidationSettings>,
     ) -> Result<(), Outcome> {
-        let mut report_deadline = None;
         loop {
-            let deadline = report_deadline.unwrap_or_else(|| Instant::now() + silence);
-            let message = timeout_at(deadline, self.receive())
+            let message = timeout(silence, self.receive())
                 .await
                 .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
             let params = &message["params"];
-            if let Some(id) = message.get("id").filter(|id| id.is_string() || id.is_i64())
+            if let Some((publisher, id)) =
+                publisher.zip(message.get("id").filter(|id| id.is_string() || id.is_i64()))
                 && message["method"] == "item/tool/call"
                 && params["threadId"] == thread
                 && params["turnId"] == turn
+                && params["tool"] == TOOL_NAME
                 && params["namespace"].is_null()
             {
-                let arguments = &params["arguments"];
-                let result = match params["tool"].as_str() {
-                    _ if self.validation_block.is_some() => {
-                        Err("validation blocked: explicit operator resume required".into())
-                    }
-                    Some(validation::TOOL_NAME) if validation.is_some() && self.handed_off => {
-                        Err("request: publication already handed off".into())
-                    }
-                    Some(validation::TOOL_NAME) if let Some(settings) = validation => {
-                        self.validated = None;
-                        match validation::validate(settings, run, arguments).await {
-                            Ok(commit) => {
-                                let message = format!("validation succeeded for {commit}");
-                                self.validated = Some(commit);
-                                Ok(message)
-                            }
-                            Err(ValidationError::Request(reason)) => Err(reason.into()),
-                            Err(ValidationError::Failed) => {
-                                Err("required checks failed (exit 1)".into())
-                            }
-                            Err(ValidationError::Blocked(reason)) => {
-                                let message = format!("validation blocked: {reason}");
-                                self.validation_block = Some(Outcome::ValidationBlocked {
-                                    command: settings.command.clone(),
-                                    reason,
-                                });
-                                // Allow Codex to receive the result and end the turn.
-                                report_deadline = Some(Instant::now() + Duration::from_secs(5));
-                                Err(message)
-                            }
-                        }
-                    }
-                    Some(TOOL_NAME) if let Some(publisher) = publisher => {
-                        let host_validated = self
-                            .validated
-                            .as_deref()
-                            .is_some_and(|sha| arguments["commit"].as_str() == Some(sha));
-                        if self.handed_off {
-                            Err("request: publication already handed off".into())
-                        } else if validation.is_some() && !host_validated {
-                            Err("request: validate this commit before publication".into())
-                        } else {
-                            let result = publisher
-                                .publish_with_validation(
-                                    &run.ticket,
-                                    &run.cwd,
-                                    arguments,
-                                    host_validated,
-                                )
-                                .await;
-                            self.handed_off = result.is_ok();
-                            result
-                        }
-                    }
-                    _ => Err("request: dynamic tool unavailable".into()),
+                let result = if self.handed_off {
+                    Err("request: publication already handed off".into())
+                } else {
+                    publisher
+                        .publish(&run.ticket, &run.cwd, &params["arguments"])
+                        .await
                 };
                 let (success, text) = match result {
-                    Ok(text) => (true, text),
+                    Ok(url) => (true, url),
                     Err(error) => (false, error),
                 };
-                timeout_at(
-                    report_deadline.unwrap_or_else(|| Instant::now() + silence),
-                    self.send(tool_reply(id, success, &text)),
-                )
-                .await
-                .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
+                self.handed_off |= success;
+                timeout(silence, self.send(tool_reply(id, success, &text)))
+                    .await
+                    .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
                 continue;
             }
-            timeout_at(deadline, self.reject(&message))
+            timeout(silence, self.reject(&message))
                 .await
                 .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
             if message["method"] == "turn/completed"

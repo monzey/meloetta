@@ -16,9 +16,6 @@ receive
 case "$message" in *'"method":"initialized"'*) ;; *) exit 2 ;; esac
 receive
 case "$message" in *'"method":"thread/start"'*'"name":"github_publish"'*'"type":"function"'*) ;; *) exit 2 ;; esac
-if test -f expect-validation; then
-    case "$message" in *'"name":"validate_ticket"'*) ;; *) exit 2 ;; esac
-fi
 printf '%s\n' '{"id":2,"result":{"thread":{"id":"fixture-thread"}}}'
 receive
 case "$message" in *'"method":"turn/start"'*'"networkAccess":false'*'/.git"'*) ;; *) exit 2 ;; esac

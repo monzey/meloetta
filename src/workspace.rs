@@ -8,9 +8,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
-use tokio::{process::Command, sync::watch, time::timeout};
+use tokio::{process::Command, sync::watch};
 
 #[derive(Clone)]
 pub struct Workspaces {
@@ -101,31 +100,6 @@ impl Workspaces {
 
     pub fn path(&self, ticket: &Ticket) -> PathBuf {
         self.root.join(key(&ticket.identifier))
-    }
-
-    fn validation_marker(&self, identifier: &str) -> PathBuf {
-        self.root
-            .join(format!(".meloetta-validation-{}", key(identifier)))
-    }
-
-    pub fn validation_suspended(&self, ticket: &Ticket) -> io::Result<bool> {
-        match fs::symlink_metadata(self.validation_marker(&ticket.identifier)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn suspend_validation(&self, ticket: &Ticket) -> io::Result<()> {
-        match fs::File::create_new(self.validation_marker(&ticket.identifier)) {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn resume_validation(&self, identifier: &str) -> io::Result<()> {
-        fs::remove_file(self.validation_marker(identifier))
     }
 
     fn ownership(&self, path: &Path, ticket: &Ticket) -> io::Result<()> {
@@ -238,46 +212,4 @@ impl Workspaces {
         }
         fs::remove_dir_all(&staging)
     }
-}
-
-pub(crate) fn git(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["--no-replace-objects", "-c", "core.hooksPath=/dev/null"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command
-}
-
-pub(crate) async fn git_head(cwd: &Path) -> Result<String, String> {
-    let mut command = git(cwd);
-    if !std::fs::symlink_metadata(cwd.join(".git")).is_ok_and(|meta| meta.is_dir()) {
-        return Err("workspace: expected the ticket Git directory".into());
-    }
-    let output = timeout(
-        Duration::from_secs(10),
-        command
-            .arg("--git-dir=.git")
-            .args(["rev-parse", "--verify", "HEAD^{commit}"])
-            .stdout(Stdio::piped())
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|output| output.status.success())
-    .ok_or("workspace: cannot resolve the current HEAD")?;
-    String::from_utf8(output.stdout).map_err(|_| "workspace: invalid Git output".into())
 }

@@ -146,9 +146,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     .collect();
                 candidates.sort_by(|left, right| left.rank().cmp(&right.rank()));
                 for ticket in candidates {
-                    if self.validation_suspended(&ticket) {
-                        continue;
-                    }
                     if self.cleanup_pending.contains(&ticket.id) && !self.cleanup(&ticket) {
                         continue;
                     }
@@ -231,21 +228,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             SessionEvent::Finished { outcome, .. } => {
                 let run = self.running.take().expect("checked active run");
-                if let Outcome::ValidationBlocked { command, reason } = &outcome {
-                    tracing::warn!(event = "validation_blocked", issue_id = %run.ticket.id,
-                        issue_identifier = %run.ticket.identifier, attempt_key = key,
-                        session_id = run.session.as_deref(), path = %run.path.display(), ?command, %reason);
-                    self.pending.remove(&run.ticket.id);
-                    if let Err(error) = self.workspaces.suspend_validation(&run.ticket) {
-                        tracing::error!(event = "validation_suspension_write_failed",
-                            issue_id = %run.ticket.id, issue_identifier = %run.ticket.identifier, %error);
-                        self.blocked.insert(run.ticket.id.clone());
-                    }
-                } else {
-                    tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
-                        issue_identifier = %run.ticket.identifier, attempt_key = key,
-                        session_id = run.session.as_deref(), path = %run.path.display(), ?outcome);
-                }
+                tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
+                    issue_identifier = %run.ticket.identifier, attempt_key = key,
+                    session_id = run.session.as_deref(), path = %run.path.display(), ?outcome);
                 if let Some(terminal) = run.withdrawal {
                     if terminal {
                         self.cleanup(&run.ticket);
@@ -271,19 +256,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Outcome::HandedOff | Outcome::Permanent(_) => {
                         self.blocked.insert(run.ticket.id);
                     }
-                    Outcome::Cancelled | Outcome::ValidationBlocked { .. } => {}
+                    Outcome::Cancelled => {}
                 }
-            }
-        }
-    }
-
-    fn validation_suspended(&self, ticket: &Ticket) -> bool {
-        match self.workspaces.validation_suspended(ticket) {
-            Ok(suspended) => suspended,
-            Err(error) => {
-                tracing::error!(event = "validation_suspension_read_failed", issue_id = %ticket.id,
-                    issue_identifier = %ticket.identifier, %error);
-                true
             }
         }
     }
@@ -342,9 +316,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let Some(retry) = id.and_then(|id| self.pending.remove(&id)) else {
             return;
         };
-        if self.validation_suspended(&retry.ticket) {
-            return;
-        }
         match self.tracker.refresh(&retry.ticket).await {
             Ok(Some(ticket)) if self.workflow.terminal(&ticket) => {
                 self.cleanup(&ticket);

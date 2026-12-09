@@ -1,8 +1,5 @@
 use super::http_client;
-use crate::{
-    tracker::Ticket,
-    workspace::{git, git_head},
-};
+use crate::tracker::Ticket;
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,6 +68,8 @@ struct Publication<'a> {
     commit: &'a str,
     summary: &'a str,
     checks: &'a str,
+    #[serde(default)]
+    draft: bool,
 }
 
 impl Publisher {
@@ -135,13 +134,14 @@ impl Publisher {
         json!({
             "type": "function",
             "name": TOOL_NAME,
-            "description": "Publish the validated HEAD of this ticket's workspace and open or recover its GitHub pull request. Call only when the workflow's checks pass.",
+            "description": "Publish the current HEAD of this ticket's workspace and open or recover its GitHub pull request. Follow the workflow's validation rules. Set draft to true when full validation is deferred to CI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
                     "summary": text,
-                    "checks": text
+                    "checks": text,
+                    "draft": {"type": "boolean"}
                 },
                 "required": ["commit", "summary", "checks"],
                 "additionalProperties": false
@@ -155,23 +155,10 @@ impl Publisher {
         cwd: &Path,
         arguments: &Value,
     ) -> Result<String, String> {
-        self.publish_with_validation(ticket, cwd, arguments, false)
-            .await
-    }
-
-    pub(crate) async fn publish_with_validation(
-        &self,
-        ticket: &Ticket,
-        cwd: &Path,
-        arguments: &Value,
-        host_validated: bool,
-    ) -> Result<String, String> {
-        let result = self
-            .publish_in_scope(ticket, cwd, arguments, host_validated)
-            .await;
+        let result = self.publish_in_scope(ticket, cwd, arguments).await;
         match &result {
             Ok(url) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
-                issue_identifier = %ticket.identifier, commit = arguments["commit"].as_str(), %url),
+                issue_identifier = %ticket.identifier, %url),
             Err(error) => tracing::warn!(event = "publication_failed", issue_id = %ticket.id,
                 issue_identifier = %ticket.identifier, %error),
         }
@@ -183,7 +170,6 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         arguments: &Value,
-        host_validated: bool,
     ) -> Result<String, String> {
         let number = ticket
             .native_ref
@@ -192,7 +178,7 @@ impl Publisher {
             .filter(|number| *number > 0 && ticket.identifier == format!("GH-{number}"))
             .ok_or("request: invalid GitHub ticket scope")?;
         let request = Publication::deserialize(arguments)
-            .map_err(|_| "request: expected only commit, summary and checks")?;
+            .map_err(|_| "request: expected commit, summary, checks and optional draft")?;
         if request.commit.len() != 40
             || !request
                 .commit
@@ -211,14 +197,26 @@ impl Publisher {
         self.validate_destination().await?;
         let branch = format!("{BRANCH_NAMESPACE}/GH-{number}");
         let existing = self.find_pull(&branch).await?;
+        if let Some(number) = existing.filter(|_| request.draft) {
+            let pull = self
+                .api
+                .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
+                .await
+                .map_err(|error| format!("read_pr: {error}"))?;
+            if self.pull_number(&pull, &branch) != Some(number) || pull["draft"] != true {
+                return Err(
+                    "read_pr: cannot publish pending checks to a non-draft pull request".into(),
+                );
+            }
+        }
         self.push(cwd, request.commit, &branch).await?;
-        let host_check = if host_validated {
-            "\n\nValidation Meloetta : suite hôte réussie."
+        let validation_status = if request.draft {
+            "Validation complète en attente de la CI."
         } else {
-            ""
+            "Vérifications requises terminées."
         };
         let review = format!(
-            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit vérifié: `{}`\n\n## Résumé\n\n{}\n\n## Vérifications\n\n{}{host_check}\n{REVIEW_END}",
+            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit: `{}`\n\n{validation_status}\n\n## Résumé\n\n{}\n\n## Vérifications\n\n{}\n{REVIEW_END}",
             self.repository,
             request.commit,
             request.summary.replace("<!--", "&lt;!--"),
@@ -226,14 +224,15 @@ impl Publisher {
         );
         if let Some(number) = existing {
             return self
-                .reuse_pull(number, &branch, request.commit, &review)
+                .reuse_pull(number, &branch, request.commit, &review, request.draft)
                 .await;
         }
         let payload = json!({
             "title": format!("GH-{number} — revue des changements"),
             "body": review,
             "head": branch,
-            "base": self.base
+            "base": self.base,
+            "draft": request.draft
         });
         let pull = match self
             .api
@@ -244,7 +243,7 @@ impl Publisher {
             Err(error) => {
                 if let Ok(Some(number)) = self.find_pull(&branch).await {
                     return self
-                        .reuse_pull(number, &branch, request.commit, &review)
+                        .reuse_pull(number, &branch, request.commit, &review, request.draft)
                         .await;
                 }
                 return Err(format!("create_pr: {error}"));
@@ -253,8 +252,11 @@ impl Publisher {
         let number = self
             .pull_number(&pull, &branch)
             .ok_or("create_pr: unexpected GitHub pull request")?;
+        if request.draft && pull["draft"] != true {
+            return Err("create_pr: expected a draft pull request".into());
+        }
         if pull["head"]["sha"] != request.commit {
-            return Err("create_pr: pull request does not point to the validated commit".into());
+            return Err("create_pr: pull request does not point to the requested commit".into());
         }
         Ok(self.pull_url(number))
     }
@@ -322,6 +324,7 @@ impl Publisher {
         branch: &str,
         commit: &str,
         review: &str,
+        draft: bool,
     ) -> Result<String, String> {
         let url = self.url(&["pulls", &number.to_string()]);
         let pull = self
@@ -332,7 +335,10 @@ impl Publisher {
         if self.pull_number(&pull, branch) != Some(number) {
             return Err("update_pr: pull request is outside the configured destination".into());
         }
-        let unexpected_head = "update_pr: pull request does not point to the validated commit";
+        if draft && pull["draft"] != true {
+            return Err("update_pr: expected a draft pull request".into());
+        }
+        let unexpected_head = "update_pr: pull request does not point to the requested commit";
         if pull["head"]["sha"] != commit {
             return Err(unexpected_head.into());
         }
@@ -438,6 +444,48 @@ impl Publisher {
         )
         .await
     }
+}
+
+fn git(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["--no-replace-objects", "-c", "core.hooksPath=/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
+async fn git_head(cwd: &Path) -> Result<String, String> {
+    let mut command = git(cwd);
+    if !std::fs::symlink_metadata(cwd.join(".git")).is_ok_and(|meta| meta.is_dir()) {
+        return Err("workspace: expected the ticket Git directory".into());
+    }
+    let output = timeout(
+        Duration::from_secs(10),
+        command
+            .arg("--git-dir=.git")
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .stdout(Stdio::piped())
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|output| output.status.success())
+    .ok_or("workspace: cannot resolve the current HEAD")?;
+    String::from_utf8(output.stdout).map_err(|_| "workspace: invalid Git output".into())
 }
 
 async fn git_status(command: &mut Command, reason: &'static str) -> Result<(), String> {

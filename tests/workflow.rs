@@ -72,38 +72,3 @@ fn publish_instructions_are_opt_in() {
     assert!(prompt.contains("release/stable"));
     assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));
 }
-
-#[test]
-fn validation_requires_an_absolute_runner_and_positive_timeout() {
-    let template = include_str!("../WORKFLOW.md")
-        .split_once("\n---\n")
-        .unwrap()
-        .1;
-    let parse = |command: &str, timeout: u64| {
-        Workflow::parse(&CONFIG.replace(
-            "workspace:",
-            &format!("validation:\n  command: {command}\n  timeout_ms: {timeout}\nworkspace:"),
-        ))
-    };
-    for (command, timeout) in [("[]", 1), ("[cargo]", 1), ("[/bin/runner]", 0)] {
-        assert!(parse(command, timeout).is_err());
-    }
-    let ticket = Ticket {
-        description: Some("Changement vérifiable".into()),
-        ..Ticket::default()
-    };
-    let config = CONFIG.replace(
-        "workspace:",
-        "validation:\n  command: [/bin/runner, private-argument]\nworkspace:",
-    );
-    let render = |source: &str| {
-        Workflow::parse(&format!("{source}{template}"))
-            .unwrap()
-            .render(&ticket, None)
-            .unwrap()
-    };
-    assert!(!render(CONFIG).contains("`validate_ticket`"));
-    let prompt = render(&config);
-    assert!(prompt.contains("`validate_ticket`"));
-    assert!(!prompt.contains("private-argument"));
-}

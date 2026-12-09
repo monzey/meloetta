@@ -16,38 +16,20 @@ use tokio::{
     sync::watch,
 };
 
-struct Options {
-    workflow: PathBuf,
-    resume: Option<String>,
-}
-
-fn options() -> Result<Option<Options>, String> {
+fn workflow_arg() -> Result<Option<PathBuf>, String> {
     let mut args = std::env::args_os().skip(1);
-    let mut workflow = None;
-    let mut resume = None;
-    while let Some(flag) = args.next() {
-        match flag.to_str() {
-            Some("--help" | "-h") => return Ok(None),
-            Some("--workflow") if workflow.is_none() => {
-                workflow = Some(PathBuf::from(
-                    args.next().ok_or("expected --workflow <path>")?,
-                ));
-            }
-            Some("--resume") if resume.is_none() => {
-                let ticket = args
-                    .next()
-                    .and_then(|value| value.into_string().ok())
-                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
-                    .ok_or("expected --resume <ticket>")?;
-                resume = Some(ticket);
-            }
-            _ => return Err("expected [--workflow <path>] [--resume <ticket>]".into()),
+    match args.next() {
+        None => Ok(Some("WORKFLOW.md".into())),
+        Some(flag) if flag == "--help" || flag == "-h" => Ok(None),
+        Some(flag) if flag == "--workflow" => {
+            let path = args
+                .next()
+                .filter(|_| args.next().is_none())
+                .ok_or("expected --workflow <path>")?;
+            Ok(Some(path.into()))
         }
+        Some(_) => Err("expected --workflow <path>".into()),
     }
-    Ok(Some(Options {
-        workflow: workflow.unwrap_or_else(|| "WORKFLOW.md".into()),
-        resume,
-    }))
 }
 
 #[tokio::main]
@@ -68,21 +50,12 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    let Some(options) = options()? else {
-        println!("Usage: meloetta [--workflow <path>] [--resume <ticket>]");
+    let Some(path) = workflow_arg()? else {
+        println!("Usage: meloetta [--workflow <path>]");
         return Ok(());
     };
-    let workflow = Workflow::load(&options.workflow)?;
+    let workflow = Workflow::load(&path)?;
     let config = &workflow.settings;
-    let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
-        .map_err(|error| format!("invalid workspace configuration: {error}"))?;
-    if let Some(ticket) = options.resume {
-        workspaces
-            .resume_validation(&ticket)
-            .map_err(|error| format!("cannot resume validation for {ticket}: {error}"))?;
-        tracing::info!(event = "validation_resumed", issue_identifier = %ticket);
-        return Ok(());
-    }
     let repository = &config.tracker.provider.repository;
     let tracker_token = config.tracker.provider.token()?;
     let agent = Codex::new(
@@ -101,11 +74,9 @@ async fn run() -> Result<(), String> {
     } else {
         agent
     };
-    let agent = match &config.validation {
-        Some(settings) => agent.with_validation(settings.clone()),
-        None => agent,
-    };
     let tracker = GitHub::new(repository, tracker_token)?;
+    let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
+        .map_err(|error| format!("invalid workspace configuration: {error}"))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let (shutdown, receiver) = watch::channel(false);

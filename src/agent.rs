@@ -8,10 +8,6 @@ pub enum Outcome {
     HandedOff,
     Transient(&'static str),
     Permanent(&'static str),
-    ValidationBlocked {
-        command: Vec<String>,
-        reason: String,
-    },
     Cancelled,
 }
 
