@@ -1,0 +1,548 @@
+//! Read-only projection of the orchestrator and its same-origin HTTP interface.
+
+use crate::{
+    agent::{CiStatus, ReviewObservation},
+    tracker::Ticket,
+};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::get,
+};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    collections::BTreeMap, convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{net::TcpListener, sync::watch, time::Instant};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct Tokens {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct Stamp {
+    event: &'static str,
+    at: String,
+    reason: Option<&'static str>,
+}
+
+impl Stamp {
+    fn new(event: &'static str, reason: Option<&'static str>) -> Self {
+        Self {
+            event,
+            at: date(OffsetDateTime::now_utc()),
+            reason,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct Ci {
+    status: CiStatus,
+    observed_at: String,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct Review {
+    pull_url: String,
+    commit: String,
+    awaiting_review: bool,
+    ci: Option<Ci>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct Issue {
+    issue_id: String,
+    issue_identifier: String,
+    issue_url: Option<String>,
+    last_event: Stamp,
+    last_result: Option<Stamp>,
+    review: Option<Review>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(crate) struct Active {
+    #[serde(skip)]
+    pub issue_id: String,
+    pub attempt: u32,
+    pub turn_count: u64,
+    pub started_at: String,
+    pub tokens: Tokens,
+    pub phase: &'static str,
+    #[serde(skip)]
+    pub started: Instant,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Retry {
+    pub issue_id: String,
+    pub attempt: u32,
+    pub due: Instant,
+    pub due_at: String,
+    pub reason: &'static str,
+}
+
+#[derive(Default, PartialEq)]
+struct Projection {
+    issues: BTreeMap<String, Issue>,
+    pub running: Option<Active>,
+    pub retrying: Vec<Retry>,
+    pub tokens: Tokens,
+    pub ended_runtime: Duration,
+}
+
+#[derive(Serialize)]
+struct ActiveRow<'a> {
+    #[serde(flatten)]
+    issue: &'a Issue,
+    #[serde(flatten)]
+    attempt: &'a Active,
+}
+
+#[derive(Serialize)]
+struct RetryRow<'a> {
+    #[serde(flatten)]
+    issue: &'a Issue,
+    attempt: u32,
+    due_at: &'a str,
+    delay_ms: u64,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct IssueDetail<'a> {
+    #[serde(flatten)]
+    issue: &'a Issue,
+    running: Option<ActiveRow<'a>>,
+    retry: Option<RetryRow<'a>>,
+}
+
+pub(crate) struct Dashboard {
+    sender: watch::Sender<Arc<Projection>>,
+    issues: BTreeMap<String, Issue>,
+}
+
+impl Dashboard {
+    pub fn new() -> (Self, DashboardState) {
+        let (sender, receiver) = watch::channel(Arc::new(Projection::default()));
+        (
+            Self {
+                sender,
+                issues: BTreeMap::new(),
+            },
+            DashboardState(receiver),
+        )
+    }
+
+    pub fn record(
+        &mut self,
+        ticket: &Ticket,
+        event: &'static str,
+        reason: Option<&'static str>,
+        result: bool,
+    ) {
+        let stamp = Stamp::new(event, reason);
+        let issue = self
+            .issues
+            .entry(ticket.id.clone())
+            .or_insert_with(|| Issue {
+                issue_id: ticket.id.clone(),
+                issue_identifier: ticket.identifier.clone(),
+                issue_url: None,
+                last_event: stamp.clone(),
+                last_result: None,
+                review: None,
+            });
+        if let Some(url) = ticket.url.as_deref().and_then(public_url) {
+            issue.issue_url = Some(url);
+        }
+        if result {
+            issue.last_result = Some(stamp.clone());
+        }
+        issue.last_event = stamp;
+    }
+
+    pub fn observe(&mut self, ticket: &Ticket, observation: ReviewObservation) {
+        let Some(pull_url) = public_url(&observation.pull_url) else {
+            return;
+        };
+        let event = if observation.ci.is_some() {
+            "ci_observed"
+        } else {
+            "pull_request_observed"
+        };
+        self.record(ticket, event, None, false);
+        let issue = self.issues.get_mut(&ticket.id).expect("recorded issue");
+        let previous = issue.review.take();
+        let ci = observation
+            .ci
+            .map(|(status, at)| Ci {
+                status,
+                observed_at: date(at),
+            })
+            .or_else(|| {
+                previous
+                    .filter(|review| {
+                        review.commit == observation.commit && review.pull_url == pull_url
+                    })
+                    .and_then(|review| review.ci)
+            });
+        issue.review = Some(Review {
+            pull_url,
+            commit: observation.commit,
+            awaiting_review: observation.awaiting_review,
+            ci,
+        });
+    }
+
+    pub fn retain_active(&mut self, id: Option<&str>) {
+        self.issues.retain(|key, _| Some(key.as_str()) == id);
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        self.issues.remove(id);
+    }
+
+    pub fn publish(
+        &self,
+        running: Option<Active>,
+        retrying: Vec<Retry>,
+        tokens: Tokens,
+        ended_runtime: Duration,
+    ) {
+        let projection = Projection {
+            issues: self.issues.clone(),
+            running,
+            retrying,
+            tokens,
+            ended_runtime,
+        };
+        self.sender.send_if_modified(|current| {
+            if **current == projection {
+                return false;
+            }
+            *current = Arc::new(projection);
+            true
+        });
+    }
+}
+
+fn public_url(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+pub(crate) fn date(value: OffsetDateTime) -> String {
+    value
+        .format(&Rfc3339)
+        .expect("UTC timestamp in RFC 3339 range")
+}
+
+pub(crate) fn deadline(now: OffsetDateTime, delay: Duration) -> String {
+    let latest =
+        OffsetDateTime::from_unix_timestamp(253_402_300_799).expect("last RFC 3339 second");
+    let at = time::Duration::try_from(delay)
+        .ok()
+        .and_then(|delay| now.checked_add(delay))
+        .unwrap_or(latest);
+    date(at.min(latest))
+}
+
+impl Projection {
+    fn active<'a>(&'a self, issue: &'a Issue) -> Option<ActiveRow<'a>> {
+        let active = self
+            .running
+            .as_ref()
+            .filter(|row| row.issue_id == issue.issue_id)?;
+        Some(ActiveRow {
+            issue,
+            attempt: active,
+        })
+    }
+
+    fn retry<'a>(&'a self, issue: &'a Issue, retry: &'a Retry, now: Instant) -> RetryRow<'a> {
+        RetryRow {
+            issue,
+            attempt: retry.attempt,
+            due_at: &retry.due_at,
+            delay_ms: retry.due.saturating_duration_since(now).as_millis() as u64,
+            reason: retry.reason,
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let running = self.running.as_ref().and_then(|row| {
+            self.issues
+                .get(&row.issue_id)
+                .and_then(|issue| self.active(issue))
+        });
+        let retrying: Vec<_> = self
+            .retrying
+            .iter()
+            .filter_map(|row| {
+                self.issues
+                    .get(&row.issue_id)
+                    .map(|issue| self.retry(issue, row, now))
+            })
+            .collect();
+        let seconds_running = self
+            .ended_runtime
+            .saturating_add(self.running.as_ref().map_or(Duration::ZERO, |row| {
+                now.saturating_duration_since(row.started)
+            }))
+            .as_secs_f64();
+        json!({
+            "generated_at": date(OffsetDateTime::now_utc()),
+            "counts": { "running": usize::from(running.is_some()), "retrying": retrying.len() },
+            "running": running.into_iter().collect::<Vec<_>>(),
+            "retrying": retrying,
+            "issues": self.issues.values().collect::<Vec<_>>(),
+            "codex_totals": {
+                "input_tokens": self.tokens.input_tokens,
+                "output_tokens": self.tokens.output_tokens,
+                "total_tokens": self.tokens.total_tokens,
+                "seconds_running": seconds_running,
+            },
+        })
+    }
+}
+
+/// A reader can clone the current state without waiting for an orchestration tick.
+#[derive(Clone)]
+pub struct DashboardState(watch::Receiver<Arc<Projection>>);
+
+impl DashboardState {
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/", get(index))
+            .route("/assets/{name}", get(asset))
+            .route("/api/v1/state", get(state))
+            .route("/api/v1/events", get(events))
+            .route("/api/v1/{identifier}", get(issue))
+            .with_state(self)
+    }
+}
+
+pub async fn bind(port: Option<u16>) -> io::Result<Option<TcpListener>> {
+    match port {
+        Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn state(State(state): State<DashboardState>) -> impl IntoResponse {
+    let projection = state.0.borrow().clone();
+    no_store(Json(projection.snapshot()))
+}
+
+async fn issue(
+    State(state): State<DashboardState>,
+    Path(identifier): Path<String>,
+) -> impl IntoResponse {
+    let projection = state.0.borrow().clone();
+    let Some(issue) = projection
+        .issues
+        .values()
+        .find(|issue| issue.issue_identifier == identifier)
+    else {
+        return no_store((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "issue_not_found", "message": "Issue not found" } })),
+        ))
+        .into_response();
+    };
+    let retry = projection
+        .retrying
+        .iter()
+        .find(|row| row.issue_id == issue.issue_id)
+        .map(|row| projection.retry(issue, row, Instant::now()));
+    no_store(Json(IssueDetail {
+        issue,
+        running: projection.active(issue),
+        retry,
+    }))
+    .into_response()
+}
+
+async fn events(State(state): State<DashboardState>) -> impl IntoResponse {
+    let stream =
+        futures_util::stream::unfold((state.0, true), |(mut receiver, initial)| async move {
+            if !initial {
+                receiver.changed().await.ok()?;
+            }
+            let projection = receiver.borrow_and_update().clone();
+            let event = Event::default()
+                .event("state")
+                .json_data(projection.snapshot())
+                .expect("snapshot is serializable");
+            Some((Ok::<_, Infallible>(event), (receiver, false)))
+        });
+    no_store(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn no_store(body: impl IntoResponse) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], body)
+}
+
+include!(concat!(env!("OUT_DIR"), "/dashboard_assets.rs"));
+
+async fn index() -> Response {
+    serve_asset("index.html")
+}
+
+async fn asset(Path(name): Path<String>) -> Response {
+    serve_asset(&format!("assets/{name}"))
+}
+
+fn serve_asset(path: &str) -> Response {
+    if let Some((_, content_type, body)) = ASSETS.iter().find(|(name, _, _)| *name == path) {
+        return no_store(([(header::CONTENT_TYPE, *content_type)], *body)).into_response();
+    }
+    if path == "index.html" {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Build the dashboard with npm --prefix dashboard run build and rebuild Meloetta.",
+        )
+            .into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use futures_util::{Stream, StreamExt};
+    use tower::ServiceExt;
+
+    async fn get(router: &Router, path: &str) -> Response {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn next_state<E: std::fmt::Debug>(
+        stream: &mut (impl Stream<Item = Result<axum::body::Bytes, E>> + Unpin),
+    ) -> serde_json::Value {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let data = std::str::from_utf8(&chunk).unwrap();
+        assert!(data.starts_with("event: state\n"), "{data}");
+        serde_json::from_str(
+            data.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reconnect_and_lagged_client_receive_the_latest_state() {
+        let (mut dashboard, state) = Dashboard::new();
+        let router = state.router();
+        let response = get(&router, "/api/v1/events").await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let mut slow = response.into_body().into_data_stream();
+        assert_eq!(next_state(&mut slow).await["issues"], json!([]));
+        let mut disconnected = get(&router, "/api/v1/events")
+            .await
+            .into_body()
+            .into_data_stream();
+        assert_eq!(next_state(&mut disconnected).await["issues"], json!([]));
+        drop(disconnected);
+
+        let ticket = Ticket {
+            id: "1".into(),
+            identifier: "GH-1".into(),
+            ..Ticket::default()
+        };
+        for event in ["attempt_launched", "turn_completed", "failed"] {
+            dashboard.record(&ticket, event, None, true);
+            dashboard.publish(None, vec![], Tokens::default(), Duration::ZERO);
+        }
+        let mut reconnect = get(&router, "/api/v1/events")
+            .await
+            .into_body()
+            .into_data_stream();
+        for stream in [&mut slow, &mut reconnect] {
+            assert_eq!(
+                next_state(stream).await["issues"][0]["last_event"]["event"],
+                "failed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn detail_returns_a_json_404_for_an_unknown_ticket() {
+        let (_dashboard, state) = Dashboard::new();
+        let router = state.router();
+        let response = get(&router, "/api/v1/GH-404").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            "issue_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn built_dashboard_and_assets_are_served_on_the_api_origin() {
+        let (_dashboard, state) = Dashboard::new();
+        let router = state.router();
+        let response = get(&router, "/").await;
+        if ASSETS.is_empty() {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            return;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        for extension in [".js", ".css"] {
+            assert!(ASSETS.iter().any(|(path, _, _)| {
+                path.ends_with(extension) && html.contains(&format!("/{path}"))
+            }));
+        }
+        for (path, content_type, _) in ASSETS
+            .iter()
+            .filter(|(path, _, _)| path.starts_with("assets/"))
+        {
+            let response = get(&router, &format!("/{path}")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], *content_type);
+        }
+    }
+}

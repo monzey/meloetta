@@ -20,6 +20,14 @@ pub struct Settings {
     #[serde(default)]
     pub codex: CodexSettings,
     pub github_publish: Option<GitHubPublishSettings>,
+    #[serde(default)]
+    pub server: ServerSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSettings {
+    pub port: Option<u16>,
 }
 
 #[derive(Deserialize)]

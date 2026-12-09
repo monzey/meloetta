@@ -1,4 +1,6 @@
 /target/
+/dashboard/dist/
+/dashboard/node_modules/
 /.devenv/
 /.direnv/
 .env*

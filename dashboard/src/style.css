@@ -1,0 +1,68 @@
+:root {
+  color-scheme: dark;
+  --canvas: #11121a;
+  --panel: #1b1d29;
+  --border: #36394c;
+  --text: #f3f1fa;
+  --muted: #bbbcd1;
+  --accent: #c9b9ff;
+  --good: #8de5b5;
+  --warning: #f7d497;
+  --failure: #ffabb8;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color: var(--text);
+  background: var(--canvas);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100% - 2rem, 72rem); margin: 0 auto; padding: 2rem 0 4rem; }
+.page-header, .ticket-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.page-header { justify-content: space-between; margin-bottom: 1.5rem; }
+.product { color: var(--accent); font-size: .82rem; font-weight: 700; letter-spacing: .12em; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(1.9rem, 5vw, 2.8rem); line-height: 1.1; }
+h2 { font-size: 1.2rem; margin-bottom: .75rem; }
+h3 { font-size: 1rem; }
+h2 span { color: var(--muted); font-weight: 400; margin-left: .4rem; }
+p + p { margin-top: .35rem; }
+section { margin-bottom: 1.5rem; }
+a { color: var(--accent); text-underline-offset: .2em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.connection {
+  border: 1px solid var(--border);
+  border-radius: 2rem;
+  padding: .35rem .85rem;
+  color: var(--warning);
+}
+.connection.live { color: var(--good); }
+.metrics, .queues, .results { display: grid; gap: .75rem; }
+.metrics { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); margin: 0 0 1.5rem; }
+.queues, .results { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.metrics div, article, .empty {
+  padding: .9rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: .6rem;
+  background: var(--panel);
+}
+article + article { margin-top: .75rem; }
+.results article { margin-top: 0; }
+dt, .event, .empty { color: var(--muted); }
+dd { margin: .2rem 0 0; font-size: 1.45rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ticket-heading { margin-bottom: .45rem; }
+.ci[data-ci="success"] { color: var(--good); }
+.ci[data-ci="pending"] { color: var(--warning); }
+.ci[data-ci="failed"], .result[data-result="failed"] { color: var(--failure); }
+.disclosure {
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  padding: 0;
+  min-height: 44px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+code { overflow-wrap: anywhere; }

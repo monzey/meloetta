@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     adapters::codex::Codex,
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, CiStatus, Outcome, ReviewObservation, Run, SessionEvent},
     orchestrator::Orchestrator,
     tracker::Tracker,
     workflow::{CodexSettings, Workflow},
@@ -293,6 +293,7 @@ struct Fixture {
     commit: String,
     github: Arc<FakeGitHub>,
     agent: Codex,
+    observations: Mutex<Vec<ReviewObservation>>,
 }
 
 fn commit_fixture(cwd: &Path, message: &str) -> String {
@@ -366,6 +367,7 @@ impl Fixture {
             commit,
             github,
             agent,
+            observations: Mutex::default(),
         }
     }
 
@@ -402,6 +404,7 @@ impl Fixture {
         expected: Outcome,
         stop_after_turn: bool,
     ) -> Vec<Value> {
+        self.observations.lock().unwrap().clear();
         for name in ["tool-results", "protocol-received"] {
             let _ = std::fs::remove_file(self.cwd.join(name));
         }
@@ -423,6 +426,9 @@ impl Fixture {
             while let Some(event) = received.recv().await {
                 match event {
                     SessionEvent::HandoffStarted { ready, .. } => ready.send(()).unwrap(),
+                    SessionEvent::ReviewObserved { observation, .. } => {
+                        self.observations.lock().unwrap().push(observation);
+                    }
                     SessionEvent::TurnCompleted { reply, .. } => {
                         if stop_after_turn {
                             stop.send(true).unwrap();
@@ -476,6 +482,20 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
     let replies = fixture.run(&[publish, handoff.clone()], retry).await;
     assert_eq!(replies[0]["success"], true);
     assert!(text(&replies[1]).starts_with("ci:"));
+    {
+        let observations = fixture.observations.lock().unwrap();
+        let observation = observations
+            .iter()
+            .find(|observation| observation.ci.is_some())
+            .unwrap();
+        assert_eq!(observation.commit, fixture.commit);
+        assert_eq!(
+            observation.pull_url,
+            "https://github.com/test/project/pull/27"
+        );
+        assert_eq!(observation.ci.unwrap().0, CiStatus::Pending);
+        assert!(observation.awaiting_review);
+    }
     for ci in ["stale", "other-pr", "failure"] {
         fixture.github.state.lock().unwrap().ci = Some(ci);
         let replies = fixture
@@ -485,6 +505,11 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
             )
             .await;
         assert!(text(&replies[0]).starts_with("ci:"));
+        let observations = fixture.observations.lock().unwrap();
+        let status = observations
+            .iter()
+            .find_map(|observation| observation.ci.map(|(status, _)| status));
+        assert_eq!(status, (ci == "failure").then_some(CiStatus::Failed));
     }
     {
         let mut state = fixture.github.state.lock().unwrap();

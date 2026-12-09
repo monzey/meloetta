@@ -6,30 +6,50 @@ use meloetta::{
             publish::{Publisher, TOKEN_ENV},
         },
     },
+    dashboard,
     orchestrator::Orchestrator,
     workflow::Workflow,
     workspace::Workspaces,
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
 use tokio::{
+    net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::watch,
 };
 
-fn workflow_arg() -> Result<Option<PathBuf>, String> {
-    let mut args = std::env::args_os().skip(1);
-    match args.next() {
-        None => Ok(Some("WORKFLOW.md".into())),
-        Some(flag) if flag == "--help" || flag == "-h" => Ok(None),
-        Some(flag) if flag == "--workflow" => {
-            let path = args
-                .next()
-                .filter(|_| args.next().is_none())
-                .ok_or("expected --workflow <path>")?;
-            Ok(Some(path.into()))
+struct Args {
+    workflow: PathBuf,
+    port: Option<u16>,
+}
+
+fn args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
+    let mut workflow = None;
+    let mut port = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--help" | "-h") => return Ok(None),
+            Some("--workflow") if workflow.is_none() => {
+                workflow = Some(PathBuf::from(
+                    args.next().ok_or("expected --workflow <path>")?,
+                ));
+            }
+            Some("--port") if port.is_none() => {
+                port = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .ok_or("expected --port <0..65535>")?,
+                );
+            }
+            _ => return Err("Usage: meloetta [--workflow <path>] [--port <0..65535>]".into()),
         }
-        Some(_) => Err("expected --workflow <path>".into()),
     }
+    Ok(Some(Args {
+        workflow: workflow.unwrap_or_else(|| "WORKFLOW.md".into()),
+        port,
+    }))
 }
 
 #[tokio::main]
@@ -74,12 +94,32 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, Codex), String>
     Ok((workspaces, tracker, agent))
 }
 
+fn dashboard_listener(
+    listener: io::Result<Option<TcpListener>>,
+) -> Option<(TcpListener, SocketAddr)> {
+    match listener.and_then(|listener| {
+        listener
+            .map(|listener| {
+                let address = listener.local_addr()?;
+                Ok((listener, address))
+            })
+            .transpose()
+    }) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(event = "dashboard_failed", %error);
+            None
+        }
+    }
+}
+
 async fn run() -> Result<(), String> {
-    let Some(path) = workflow_arg()? else {
-        println!("Usage: meloetta [--workflow <path>]");
+    let Some(args) = args(std::env::args_os().skip(1))? else {
+        println!("Usage: meloetta [--workflow <path>] [--port <0..65535>]");
         return Ok(());
     };
-    let orchestrator = Orchestrator::from_workflow(path, configure)?;
+    let mut orchestrator = Orchestrator::from_workflow(args.workflow, configure)?;
+    let http = dashboard::bind(args.port.or(orchestrator.dashboard_port())).await;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let (shutdown, receiver) = watch::channel(false);
@@ -87,7 +127,21 @@ async fn run() -> Result<(), String> {
         tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
         let _ = shutdown.send(true);
     });
+    let server = if let Some((http, address)) = dashboard_listener(http) {
+        let router = orchestrator.enable_dashboard().router();
+        tracing::info!(event = "dashboard_listening", url = %format_args!("http://{address}"));
+        Some(tokio::spawn(async move {
+            if let Err(error) = axum::serve(http, router).await {
+                tracing::error!(event = "dashboard_failed", %error);
+            }
+        }))
+    } else {
+        None
+    };
     orchestrator.run(receiver).await;
+    if let Some(server) = server {
+        server.abort();
+    }
     listener.abort();
     Ok(())
 }
@@ -95,6 +149,34 @@ async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_bind_error_leaves_the_server_disabled() {
+        let error = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(dashboard_listener(Err(error)).is_none());
+    }
+
+    #[tokio::test]
+    async fn dashboard_is_disabled_without_a_port() {
+        let defaults = args(std::iter::empty()).unwrap().unwrap();
+        assert!(dashboard::bind(defaults.port).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn ephemeral_cli_port_overrides_workflow_port() {
+        let parsed = args(
+            ["--port", "0", "--workflow", "alternate.md"]
+                .map(OsString::from)
+                .into_iter(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.workflow, PathBuf::from("alternate.md"));
+        assert_eq!(parsed.port.or(Some(4321)), Some(0));
+        for port in ["-1", "65536", "bad"] {
+            assert!(args(["--port", port].map(OsString::from).into_iter()).is_err());
+        }
+    }
 
     #[test]
     fn workflow_preflight_rejects_an_unresolved_tracker_credential_at_startup() {

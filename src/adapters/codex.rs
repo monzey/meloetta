@@ -455,9 +455,15 @@ impl Session<'_> {
         if self.handed_off.is_some() {
             return Err("request: publication already handed off".into());
         }
+        let (events, key) = (self.events, self.key);
+        let observe = |observation| {
+            let _ = events.send(SessionEvent::ReviewObserved { key, observation });
+        };
         match tool {
             TOOL_NAME => {
-                let url = publisher.publish(&run.ticket, &run.cwd, args).await?;
+                let observation = publisher.publish(&run.ticket, &run.cwd, args).await?;
+                let url = observation.pull_url.clone();
+                observe(observation);
                 if publisher.review_enabled() {
                     self.review_retry = Some("review_handoff_pending");
                 } else {
@@ -466,7 +472,7 @@ impl Session<'_> {
                 Ok(url)
             }
             FEEDBACK_TOOL => {
-                let result = publisher.feedback(&run.ticket, args).await;
+                let result = publisher.feedback(&run.ticket, args, observe).await;
                 if result.is_err() {
                     self.review_retry.get_or_insert("review_feedback_failed");
                 } else if self.review_retry == Some("review_feedback_failed") {
@@ -485,7 +491,9 @@ impl Session<'_> {
                 acknowledged
                     .await
                     .map_err(|_| "request: inactive attempt")?;
-                let result = publisher.handoff(&run.ticket, &run.cwd, args).await;
+                let result = publisher
+                    .handoff(&run.ticket, &run.cwd, args, observe)
+                    .await;
                 if result.is_ok() {
                     self.handed_off = Some(Outcome::ReviewReady);
                 } else {
