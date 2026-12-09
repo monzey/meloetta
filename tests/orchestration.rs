@@ -72,9 +72,13 @@ struct Launch {
     run: Run,
     stop: watch::Receiver<bool>,
     finish: oneshot::Sender<Outcome>,
+    events: mpsc::UnboundedSender<SessionEvent>,
 }
 
-struct FakeAgent(mpsc::UnboundedSender<Launch>);
+struct FakeAgent {
+    launches: mpsc::UnboundedSender<Launch>,
+    announce_session: bool,
+}
 
 impl Agent for FakeAgent {
     fn run(
@@ -83,14 +87,25 @@ impl Agent for FakeAgent {
         stop: watch::Receiver<bool>,
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> impl Future<Output = Outcome> + Send + 'static {
-        let sender = self.0.clone();
+        let sender = self.launches.clone();
+        let announce_session = self.announce_session;
         async move {
             let (finish, outcome) = oneshot::channel();
-            let _ = events.send(SessionEvent::Started {
-                key: run.key,
-                session_id: format!("fake-{}", run.key),
-            });
-            sender.send(Launch { run, stop, finish }).ok().unwrap();
+            if announce_session {
+                let _ = events.send(SessionEvent::Started {
+                    key: run.key,
+                    session_id: format!("fake-{}", run.key),
+                });
+            }
+            sender
+                .send(Launch {
+                    run,
+                    stop,
+                    finish,
+                    events,
+                })
+                .ok()
+                .unwrap();
             outcome.await.unwrap_or(Outcome::Cancelled)
         }
     }
@@ -165,7 +180,14 @@ fn workspace_fixture(poll_ms: u64, max_turns: u64) -> (tempfile::TempDir, Worksp
 
 impl Fixture {
     fn new(tickets: Vec<Ticket>) -> Self {
-        let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+        Self::with_stall_timeout(tickets, None)
+    }
+
+    fn with_stall_timeout(tickets: Vec<Ticket>, stall_timeout_ms: Option<i64>) -> Self {
+        let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+        if let Some(timeout) = stall_timeout_ms {
+            workflow.settings.codex.stall_timeout_ms = timeout;
+        }
         let tracker = FakeTracker::default();
         tracker.0.lock().unwrap().tickets = tickets;
         let (launch, launches) = mpsc::unbounded_channel();
@@ -174,7 +196,10 @@ impl Fixture {
             workflow,
             workspaces.clone(),
             tracker.clone(),
-            FakeAgent(launch),
+            FakeAgent {
+                launches: launch,
+                announce_session: stall_timeout_ms.is_none(),
+            },
         );
         let task = tokio::spawn(runner.run(receiver));
         Self {
@@ -337,6 +362,101 @@ async fn step(ms: u64) {
     advance(Duration::from_millis(ms)).await;
     for _ in 0..8 {
         tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stall_from_launch_retries_only_after_the_worker_finishes() {
+    let mut fixture = Fixture::with_stall_timeout(vec![ticket("first", 1)], Some(200));
+    let first = fixture.launch().await;
+    std::fs::write(first.run.cwd.join("sample.txt"), "kept").unwrap();
+
+    step(200).await;
+    assert!(!*first.stop.borrow());
+    step(100).await;
+    assert!(*first.stop.borrow());
+    step(20_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+
+    first.finish.send(Outcome::Cancelled).unwrap();
+    step(0).await;
+    step(9_999).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let retry = fixture.launch().await;
+    assert_ne!(retry.run.key, first.run.key);
+    assert_eq!(retry.run.cwd, first.run.cwd);
+    assert_eq!(
+        std::fs::read_to_string(retry.run.cwd.join("sample.txt")).unwrap(),
+        "kept"
+    );
+    retry.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stall_is_postponed_only_by_activity_from_the_current_attempt() {
+    let mut fixture = Fixture::with_stall_timeout(vec![ticket("first", 1)], Some(200));
+    let first = fixture.launch().await;
+    step(150).await;
+    first
+        .events
+        .send(SessionEvent::Activity { key: first.run.key })
+        .unwrap();
+    step(0).await;
+    step(150).await;
+    assert!(!*first.stop.borrow());
+
+    step(50).await;
+    first
+        .events
+        .send(SessionEvent::Activity {
+            key: first.run.key + 1,
+        })
+        .unwrap();
+    step(0).await;
+    step(50).await;
+    assert!(*first.stop.borrow());
+    first.finish.send(Outcome::Cancelled).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stall_detection_accepts_nonpositive_timeouts_as_disabled() {
+    for value in [0, -1] {
+        let mut fixture = Fixture::with_stall_timeout(vec![ticket("first", 1)], Some(value));
+        let first = fixture.launch().await;
+        for _ in 0..3 {
+            step(300_100).await;
+            assert!(!*first.stop.borrow(), "{value}");
+            assert!(fixture.launches.try_recv().is_err());
+        }
+        first.finish.send(Outcome::Cancelled).unwrap();
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stall_does_not_retry_after_a_terminal_withdrawal_or_publication() {
+    for (terminal, outcome) in [(true, Outcome::Cancelled), (false, Outcome::HandedOff)] {
+        let mut fixture = Fixture::with_stall_timeout(vec![ticket("first", 1)], Some(200));
+        let first = fixture.launch().await;
+        step(300).await;
+        assert!(*first.stop.borrow());
+        if terminal {
+            fixture.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+            step(100).await;
+            assert!(first.run.cwd.exists());
+        }
+
+        first.finish.send(outcome).unwrap();
+        step(0).await;
+        assert_eq!(first.run.cwd.exists(), !terminal);
+        let refreshes = fixture.tracker.0.lock().unwrap().refreshes;
+        step(20_000).await;
+        assert!(fixture.launches.try_recv().is_err());
+        assert_eq!(fixture.tracker.0.lock().unwrap().refreshes, refreshes);
+        fixture.stop().await;
     }
 }
 

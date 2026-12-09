@@ -105,6 +105,7 @@ pub struct CodexSettings {
     pub command: String,
     pub read_timeout_ms: u64,
     pub turn_timeout_ms: u64,
+    pub stall_timeout_ms: i64,
 }
 
 impl Default for CodexSettings {
@@ -113,6 +114,7 @@ impl Default for CodexSettings {
             command: "codex app-server".into(),
             read_timeout_ms: 5_000,
             turn_timeout_ms: 3_600_000,
+            stall_timeout_ms: 300_000,
         }
     }
 }

@@ -18,9 +18,11 @@ pub struct Codex {
     publisher: Option<Arc<Publisher>>,
 }
 
-struct Session {
+struct Session<'a> {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    key: u64,
+    events: &'a mpsc::UnboundedSender<SessionEvent>,
     handed_off: bool,
 }
 
@@ -100,12 +102,14 @@ impl Agent for Codex {
             let mut session = Session {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
+                key: run.key,
+                events: &events,
                 handed_off: false,
             };
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
-                result = session.execute(&settings, &run, &events, publisher.as_deref()) => {
+                result = session.execute(&settings, &run, publisher.as_deref()) => {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
@@ -113,10 +117,10 @@ impl Agent for Codex {
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
-            if result == Outcome::Cancelled {
-                result
-            } else if handed_off {
+            if handed_off {
                 Outcome::HandedOff
+            } else if result == Outcome::Cancelled {
+                result
             } else if status.as_ref().ok().and_then(|status| status.code()) == Some(127) {
                 Outcome::Permanent("agent_command_unavailable")
             } else {
@@ -154,7 +158,7 @@ async fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     child.wait().await
 }
 
-impl Session {
+impl Session<'_> {
     async fn send(&mut self, value: Value) -> Result<(), Outcome> {
         let mut bytes =
             serde_json::to_vec(&value).map_err(|_| Outcome::Permanent("agent_encoding_error"))?;
@@ -181,7 +185,10 @@ impl Session {
         if line.len() as u64 > MAX_MESSAGE || line.last() != Some(&b'\n') {
             return Err(Outcome::Permanent("invalid_agent_frame"));
         }
-        serde_json::from_slice(&line).map_err(|_| Outcome::Permanent("invalid_agent_json"))
+        let message =
+            serde_json::from_slice(&line).map_err(|_| Outcome::Permanent("invalid_agent_json"))?;
+        let _ = self.events.send(SessionEvent::Activity { key: self.key });
+        Ok(message)
     }
 
     async fn reject(&mut self, message: &Value) -> Result<bool, Outcome> {
@@ -230,7 +237,6 @@ impl Session {
         &mut self,
         settings: &CodexSettings,
         run: &Run,
-        events: &mpsc::UnboundedSender<SessionEvent>,
         publisher: Option<&Publisher>,
     ) -> Result<(), Outcome> {
         let read = Duration::from_millis(settings.read_timeout_ms);
@@ -292,16 +298,16 @@ impl Session {
             let turn = turn["turn"]["id"]
                 .as_str()
                 .ok_or(Outcome::Permanent("agent_turn_missing"))?;
-            let _ = events.send(SessionEvent::Started {
-                key: run.key,
+            let _ = self.events.send(SessionEvent::Started {
+                key: self.key,
                 session_id: format!("{thread}-{turn}"),
             });
             self.wait_for_turn(thread, turn, silence, run, publisher)
                 .await?;
             let (reply, refreshed) = oneshot::channel();
-            events
+            self.events
                 .send(SessionEvent::TurnCompleted {
-                    key: run.key,
+                    key: self.key,
                     reply,
                 })
                 .map_err(|_| Outcome::Cancelled)?;

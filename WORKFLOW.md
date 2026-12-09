@@ -23,6 +23,7 @@ codex:
   command: codex app-server
   read_timeout_ms: 5000
   turn_timeout_ms: 3600000
+  stall_timeout_ms: 300000
 ---
 
 Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dans sa copie de travail.

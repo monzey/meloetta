@@ -201,6 +201,7 @@ impl Fixture {
                 command: format!("bash '{script}'"),
                 read_timeout_ms: 2_000,
                 turn_timeout_ms: 10_000,
+                ..CodexSettings::default()
             },
             "MELOETTA_TEST_SECRET".into(),
         )
@@ -226,12 +227,21 @@ impl Fixture {
     }
 
     async fn run(&self, calls: &[Value], expected: Outcome) -> Vec<Value> {
+        self.run_with_stop(calls, expected, false).await
+    }
+
+    async fn run_with_stop(
+        &self,
+        calls: &[Value],
+        expected: Outcome,
+        stop_after_turn: bool,
+    ) -> Vec<Value> {
         for name in ["tool-results", "protocol-received"] {
             let _ = std::fs::remove_file(self.cwd.join(name));
         }
         let frames: String = calls.iter().map(|call| format!("{call}\n")).collect();
         std::fs::write(self.cwd.join("tool-calls"), frames).unwrap();
-        let (_stop, receiver) = watch::channel(false);
+        let (stop, receiver) = watch::channel(false);
         let (events, mut received) = mpsc::unbounded_channel();
         let run = self.agent.run(
             Run {
@@ -253,7 +263,11 @@ impl Fixture {
         let (result, ()) = tokio::join!(run, async {
             while let Some(event) = received.recv().await {
                 if let SessionEvent::TurnCompleted { reply, .. } = event {
-                    reply.send(Ok(())).unwrap();
+                    if stop_after_turn {
+                        stop.send(true).unwrap();
+                    } else {
+                        reply.send(Ok(())).unwrap();
+                    }
                     return;
                 }
             }
@@ -282,6 +296,15 @@ impl Fixture {
             .map(|reply| reply["result"].clone())
             .collect()
     }
+}
+
+#[tokio::test]
+async fn publish_keeps_the_handoff_when_the_worker_is_stopped() {
+    let fixture = Fixture::new();
+    let replies = fixture
+        .run_with_stop(&[fixture.call(7)], Outcome::HandedOff, true)
+        .await;
+    assert_eq!(replies[0]["success"], true);
 }
 
 fn text(result: &Value) -> &str {

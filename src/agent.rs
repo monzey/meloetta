@@ -20,6 +20,9 @@ pub struct Run {
 }
 
 pub enum SessionEvent {
+    Activity {
+        key: u64,
+    },
     Started {
         key: u64,
         session_id: String,
