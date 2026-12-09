@@ -75,6 +75,35 @@ fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
 }
 
 #[test]
+fn codex_stall_timeout_defaults_and_accepts_signed_integers() {
+    let parse = |value: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!("codex:\n  stall_timeout_ms: {value}\nworkspace:"),
+        ))
+    };
+    assert_eq!(
+        Workflow::parse(CONFIG)
+            .unwrap()
+            .settings
+            .codex
+            .stall_timeout_ms,
+        300_000
+    );
+    for value in [250, 0, -1, i64::MIN, i64::MAX] {
+        assert_eq!(
+            parse(&value.to_string())
+                .unwrap()
+                .settings
+                .codex
+                .stall_timeout_ms,
+            value
+        );
+    }
+    assert!(parse("1.5").is_err());
+}
+
+#[test]
 fn publish_instructions_are_opt_in() {
     let content = include_str!("../WORKFLOW.md");
     let (_, template) = content.split_once("\n---\n").unwrap();

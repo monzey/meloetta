@@ -32,10 +32,22 @@ async fn launches_protocol_in_workspace_and_rejects_approval() {
         events,
     );
     let (result, ()) = tokio::join!(attempt, async {
+        for _ in 0..3 {
+            assert!(matches!(
+                received.recv().await,
+                Some(SessionEvent::Activity { key: 4 })
+            ));
+        }
         assert!(
             matches!(received.recv().await, Some(SessionEvent::Started { key: 4, session_id })
         if session_id == "fixture-thread-fixture-turn")
         );
+        for _ in 0..2 {
+            assert!(matches!(
+                received.recv().await,
+                Some(SessionEvent::Activity { key: 4 })
+            ));
+        }
         let Some(SessionEvent::TurnCompleted { key: 4, reply }) = received.recv().await else {
             panic!("missing tracker refresh request");
         };
