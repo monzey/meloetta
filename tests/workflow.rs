@@ -4,6 +4,28 @@ use std::{fs, os::unix::fs::symlink};
 const CONFIG: &str = "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [Meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\n---\n";
 
 #[test]
+fn dashboard_port_is_optional_and_accepts_zero() {
+    assert_eq!(Workflow::parse(CONFIG).unwrap().settings.server.port, None);
+    for port in [0, 4100, u16::MAX] {
+        let config = CONFIG.replace(
+            "workspace:",
+            &format!("server:\n  port: {port}\nworkspace:"),
+        );
+        assert_eq!(
+            Workflow::parse(&config).unwrap().settings.server.port,
+            Some(port)
+        );
+    }
+    for port in ["-1", "65536", "1.5"] {
+        let config = CONFIG.replace(
+            "workspace:",
+            &format!("server:\n  port: {port}\nworkspace:"),
+        );
+        assert!(Workflow::parse(&config).is_err());
+    }
+}
+
+#[test]
 fn loaded_root_is_relative_to_the_selected_workflow_entry() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();

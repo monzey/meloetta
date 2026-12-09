@@ -1,11 +1,15 @@
 use super::{
     BRANCH_NAMESPACE, Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha,
 };
-use crate::tracker::{Ticket, normalized};
+use crate::{
+    agent::{CiStatus, ReviewObservation},
+    tracker::{Ticket, normalized},
+};
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
+use time::OffsetDateTime;
 
 pub const FEEDBACK_TOOL: &str = "github_review_feedback";
 pub const HANDOFF_TOOL: &str = "github_handoff";
@@ -48,8 +52,9 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         args: &Value,
+        mut observe: impl FnMut(ReviewObservation) + Send,
     ) -> Result<String, String> {
-        let result = self.handoff_in_scope(ticket, cwd, args).await;
+        let result = self.handoff_in_scope(ticket, cwd, args, &mut observe).await;
         match &result {
             Ok(url) => {
                 tracing::info!(event = "review_ready", issue_id = %ticket.id, issue_identifier = %ticket.identifier, %url)
@@ -66,6 +71,7 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         args: &Value,
+        observe: &mut (impl FnMut(ReviewObservation) + Send),
     ) -> Result<String, String> {
         let review = self.review.as_ref().ok_or("request: review is disabled")?;
         let Handoff { commit } =
@@ -82,8 +88,18 @@ impl Publisher {
             .ok_or("find_pr: no published pull request")?;
         let pull = self.read_review_pull(number, &branch).await?;
         require_published_commit(&pull, commit)?;
-        self.verify_ci(&review.workflow, &branch, number, commit)
-            .await?;
+        let pull_url = self.pull_url(number);
+        let observation = |awaiting_review, ci| ReviewObservation {
+            pull_url: pull_url.clone(),
+            commit: commit.into(),
+            awaiting_review,
+            ci,
+        };
+        observe(observation(true, None));
+        self.verify_ci(&review.workflow, &branch, number, commit, |status| {
+            observe(observation(true, Some((status, OffsetDateTime::now_utc()))));
+        })
+        .await?;
         let pull = self.read_review_pull(number, &branch).await?;
         require_published_commit(&pull, commit)?;
         if pull["draft"] == true {
@@ -92,7 +108,8 @@ impl Publisher {
             return Err("ready_pr: invalid draft state".into());
         }
         self.remove_label(ticket, issue, &review.label).await?;
-        Ok(self.pull_url(number))
+        observe(observation(false, None));
+        Ok(pull_url)
     }
 
     async fn read_review_pull(&self, number: u64, branch: &str) -> Result<Value, String> {
@@ -119,6 +136,7 @@ impl Publisher {
         branch: &str,
         number: u64,
         commit: &str,
+        observe: impl FnOnce(CiStatus) + Send,
     ) -> Result<(), String> {
         let mut url = self.url(&["actions", "workflows", workflow, "runs"]);
         url.query_pairs_mut().extend_pairs([
@@ -148,6 +166,14 @@ impl Publisher {
             .max_by_key(|(id, _)| *id)
             .ok_or("ci: no run for this pull request and commit yet")?;
         let run_url = format!("https://github.com/{}/actions/runs/{id}", self.repository);
+        observe(match (run["status"].as_str(), run["conclusion"].as_str()) {
+            (Some("completed"), Some("success")) => CiStatus::Success,
+            (Some("completed"), Some(_)) => CiStatus::Failed,
+            (Some("queued" | "requested" | "pending" | "waiting" | "in_progress"), _) => {
+                CiStatus::Pending
+            }
+            _ => CiStatus::Unknown,
+        });
         if run["status"] != "completed" {
             return Err(format!("ci: workflow is still running ({run_url})"));
         }
@@ -273,7 +299,12 @@ impl Publisher {
             })
     }
 
-    pub async fn feedback(&self, ticket: &Ticket, args: &Value) -> Result<String, String> {
+    pub async fn feedback(
+        &self,
+        ticket: &Ticket,
+        args: &Value,
+        observe: impl FnOnce(ReviewObservation) + Send,
+    ) -> Result<String, String> {
         if !self.review_enabled() || !args.as_object().is_some_and(|args| args.is_empty()) {
             return Err("request: review feedback expects an empty object".into());
         }
@@ -287,6 +318,13 @@ impl Publisher {
             .as_str()
             .filter(|sha| valid_sha(sha))
             .ok_or("read_pr: missing or invalid pull request head SHA")?;
+        let pull_url = self.pull_url(number);
+        observe(ReviewObservation {
+            pull_url: pull_url.clone(),
+            commit: commit.into(),
+            awaiting_review: pull["draft"] == true,
+            ci: None,
+        });
         let mut reviews = self
             .pull_feedback(
                 number,
@@ -315,7 +353,7 @@ impl Publisher {
             threads.push(thread);
         }
         Ok(json!({
-            "pull_request": self.pull_url(number),
+            "pull_request": pull_url,
             "commit": commit,
             "publication_verified": require_published_commit(&pull, commit).is_ok(),
             "draft": pull["draft"],

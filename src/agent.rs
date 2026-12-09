@@ -1,6 +1,8 @@
 use crate::tracker::Ticket;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -29,6 +31,22 @@ pub struct TokenUsage {
     pub total_tokens: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiStatus {
+    Unknown,
+    Pending,
+    Success,
+    Failed,
+}
+
+pub struct ReviewObservation {
+    pub pull_url: String,
+    pub commit: String,
+    pub awaiting_review: bool,
+    pub ci: Option<(CiStatus, OffsetDateTime)>,
+}
+
 pub enum SessionEvent {
     Activity {
         key: u64,
@@ -48,6 +66,10 @@ pub enum SessionEvent {
     },
     HandoffFailed {
         key: u64,
+    },
+    ReviewObserved {
+        key: u64,
+        observation: ReviewObservation,
     },
     TurnCompleted {
         key: u64,

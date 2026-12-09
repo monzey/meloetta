@@ -1,6 +1,11 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::Request,
+};
 use meloetta::{
     adapters::codex::Codex,
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{Agent, CiStatus, Outcome, ReviewObservation, Run, SessionEvent, TokenUsage},
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
     workflow::{CodexSettings, Workflow},
@@ -18,6 +23,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, advance, timeout},
 };
+use tower::ServiceExt;
 
 #[derive(Default)]
 struct State {
@@ -449,6 +455,118 @@ async fn step(ms: u64) {
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
+}
+
+async fn dashboard_json(router: &Router, path: &str) -> Value {
+    let response = router
+        .clone()
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
+    let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![Ticket {
+        url: Some("https://github.com/test/project/issues/1?credential=fixture-secret".into()),
+        description: Some("private prompt text".into()),
+        ..ticket("GH-1", 1)
+    }];
+    let (launches, pending) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches,
+            announce_session: true,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, pending, runner);
+    let launch = fixture.launch().await;
+    let observe = |launch: &Launch, commit: &str, ci| {
+        launch
+            .events
+            .send(SessionEvent::ReviewObserved {
+                key: launch.run.key,
+                observation: ReviewObservation {
+                    pull_url: "https://github.com/test/project/pull/42".into(),
+                    commit: commit.repeat(40),
+                    awaiting_review: true,
+                    ci,
+                },
+            })
+            .unwrap();
+    };
+    observe(
+        &launch,
+        "a",
+        Some((CiStatus::Pending, time::OffsetDateTime::now_utc())),
+    );
+    launch
+        .events
+        .send(SessionEvent::Metrics {
+            key: launch.run.key,
+            usage: TokenUsage {
+                total_tokens: Some(12),
+                ..TokenUsage::default()
+            },
+            rate_limits: json!({"raw": "fixture-secret"}).as_object().cloned(),
+        })
+        .unwrap();
+    step(1000).await;
+    let active = dashboard_json(&router, "/api/v1/state").await;
+    let row = &active["running"][0];
+    assert_eq!(row["issue_identifier"], "GH-1");
+    assert_eq!(row["issue_url"], "https://github.com/test/project/issues/1");
+    assert_eq!(row["turn_count"], 1);
+    assert_eq!(
+        row["review"]["pull_url"],
+        "https://github.com/test/project/pull/42"
+    );
+    assert_eq!(row["review"]["ci"]["status"], "pending");
+    for date in [
+        &row["review"]["ci"]["observed_at"],
+        &row["last_event"]["at"],
+    ] {
+        assert!(meloetta::tracker::parse_date(date.as_str().unwrap()).is_some());
+    }
+    assert_eq!(active["codex_totals"]["total_tokens"], 12);
+    assert!(active["codex_totals"]["seconds_running"].as_f64().unwrap() >= 1.0);
+    assert!(!active.to_string().contains("fixture-secret"));
+    assert!(!active.to_string().contains("private prompt text"));
+    observe(&launch, "b", None);
+    launch
+        .finish
+        .send(Outcome::Transient("review_handoff_pending"))
+        .unwrap();
+    step(0).await;
+
+    let waiting = dashboard_json(&router, "/api/v1/GH-1").await;
+    assert_eq!(waiting["retry"]["reason"], "review_handoff_pending");
+    assert_eq!(waiting["retry"]["delay_ms"], 10_000);
+    assert_eq!(waiting["review"]["awaiting_review"], true);
+    assert!(waiting["review"]["ci"].is_null());
+    assert!(waiting["running"].is_null());
+
+    step(10_000).await;
+    let retry = fixture.launch().await;
+    retry
+        .finish
+        .send(Outcome::Permanent("agent_turn_failed"))
+        .unwrap();
+    step(0).await;
+    let failed = dashboard_json(&router, "/api/v1/GH-1").await;
+    assert!(failed["retry"].is_null());
+    assert_eq!(failed["last_result"]["event"], "failed");
+    assert_eq!(failed["last_result"]["reason"], "agent_turn_failed");
+    assert!(meloetta::tracker::parse_date(failed["last_result"]["at"].as_str().unwrap()).is_some());
+    fixture.stop().await;
 }
 
 #[derive(Clone, Default)]

@@ -80,6 +80,36 @@ d’exécution cumulé et la dernière limite de débit reçue. Le
 [contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
 décrit les valeurs et leur unité.
 
+## Consulter le tableau de bord local
+
+Lance `meloetta --port 8080` et ouvre `http://127.0.0.1:8080`. Tu peux aussi
+définir le port dans l’en-tête YAML de `WORKFLOW.md`.
+
+```yaml
+server:
+  port: 8080
+```
+
+`--port` prime sur `server.port` et le port `0` laisse le système choisir un
+port libre. L’événement JSON `dashboard_listening` donne l’adresse effective.
+L’écoute est limitée à `127.0.0.1` et se configure au démarrage. Sans port
+configuré, l’orchestrateur fonctionne sans serveur.
+
+La page affiche les tentatives actives, les relances, les derniers résultats
+et les métriques Codex. L’état CI correspond à la dernière observation faite
+pendant une demande de remise en revue pour le commit connu. Les données sont
+conservées en mémoire jusqu’au redémarrage. L’API de lecture est documentée
+dans le [contrat du tableau de bord](specs/011-live-dashboard/contracts/dashboard.md).
+
+Les paquets Nix et binaires publiés embarquent la page compilée. Depuis les
+sources, construis-la dans devenv avant de lancer Cargo.
+
+```sh
+npm --prefix dashboard ci
+npm --prefix dashboard run build
+cargo run --locked -- --port 0
+```
+
 ## Passer un ticket en revue
 
 Décommente `github_publish` dans le workflow et renseigne `base` avec la branche

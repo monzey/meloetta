@@ -168,7 +168,7 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         arguments: &Value,
-    ) -> Result<String, String> {
+    ) -> Result<crate::agent::ReviewObservation, String> {
         let result = self.publish_in_scope(ticket, cwd, arguments).await;
         match &result {
             Ok(url) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
@@ -176,7 +176,15 @@ impl Publisher {
             Err(error) => tracing::warn!(event = "publication_failed", issue_id = %ticket.id,
                 issue_identifier = %ticket.identifier, %error),
         }
-        result
+        result.map(|pull_url| crate::agent::ReviewObservation {
+            pull_url,
+            commit: arguments["commit"]
+                .as_str()
+                .expect("verified publication SHA")
+                .into(),
+            awaiting_review: self.review_enabled(),
+            ci: None,
+        })
     }
 
     async fn publish_in_scope(

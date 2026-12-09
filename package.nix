@@ -2,6 +2,8 @@
   lib,
   rustPlatform,
   makeWrapper,
+  nodejs_22,
+  importNpmLock,
   bash,
   git,
 }:
@@ -18,7 +20,13 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
+      ./build.rs
       ./WORKFLOW.md
+      ./dashboard/index.html
+      ./dashboard/package.json
+      ./dashboard/package-lock.json
+      ./dashboard/src
+      ./dashboard/vite.config.js
       ./src
       ./tests
     ];
@@ -26,8 +34,15 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ./Cargo.lock;
 
-  nativeBuildInputs = [ makeWrapper ];
+  nativeBuildInputs = [ makeWrapper nodejs_22 importNpmLock.npmConfigHook ];
   nativeCheckInputs = [ bash git ];
+
+  npmRoot = "dashboard";
+  npmDeps = importNpmLock { npmRoot = ./dashboard; };
+
+  preBuild = ''
+    npm --prefix dashboard run build
+  '';
 
   postPatch = ''
     patchShebangs tests
