@@ -75,6 +75,11 @@ explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le t
 Tant que le ticket reste actif et routable et que le plafond le permet, le tour
 suivant se déroule dans le même processus et le même thread Codex.
 
+Les journaux JSON `session_metrics` indiquent le cumul des tokens, le temps
+d’exécution cumulé et la dernière limite de débit reçue. Le
+[contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
+décrit les valeurs et leur unité.
+
 ## Passer un ticket en revue
 
 Décommente `github_publish` dans le workflow et renseigne `base` avec la branche

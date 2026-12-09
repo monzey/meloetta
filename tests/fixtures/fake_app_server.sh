@@ -17,10 +17,23 @@ printf '%s\n' "$message" >> "$log_dir/fixture-turn-requests"
 case "$message" in *'"id":"turn-1"'*) ;; *) exit 2 ;; esac
 case "$message" in *'"method":"turn/start"'*'"text":"fixture prompt"'*) ;; *) exit 2 ;; esac
 printf 'fixture-turn\n' >> "$log_dir/fixture-turns"
+if [ "${1:-}" = metrics ]; then
+    printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"fixture-thread","tokenUsage":{"total":{"inputTokens":12,"outputTokens":3,"totalTokens":15},"last":{"inputTokens":99}}}}'
+fi
 printf '%s\n' '{"id":"turn-1","result":{"turn":{"id":"fixture-turn"}}}'
 printf '%s\n' '{"id":7,"method":"item/commandExecution/requestApproval","params":{}}'
 IFS= read -r message
 case "$message" in *'"id":7'*'"decision":"decline"'*) ;; *) exit 2 ;; esac
+if [ "${1:-}" = metrics ]; then
+    printf '%s\n' \
+        '{"method":"codex/event/token_count","params":{"conversationId":"fixture-thread","msg":{"info":{"total_token_usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15},"last_token_usage":{"input_tokens":99}},"rate_limits":{"primary":{"used_percent":10}}}}}' \
+        '{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":20}}}}' \
+        '{"method":"thread/tokenUsage/updated","params":{"threadId":"fixture-thread","tokenUsage":{"total":{"input_tokens":15,"outputTokens":-1,"totalTokens":"bad"}}}}' \
+        '{"method":"thread/tokenUsage/updated","params":{"threadId":"fixture-thread","tokenUsage":{"last":{"inputTokens":99}}}}' \
+        '{"method":"thread/tokenUsage/updated","params":{"threadId":"other-thread","tokenUsage":{"total":{"inputTokens":99}}}}' \
+        '{"method":"codex/event/token_count","params":{"msg":{"info":{"last_token_usage":{"input_tokens":99}},"rate_limits":null}}}' \
+        '{"method":"item/completed","params":{"usage":{"input_tokens":99}}}'
+fi
 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
 turn_number=1
 while IFS= read -r message; do

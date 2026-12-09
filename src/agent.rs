@@ -1,6 +1,8 @@
 use crate::tracker::Ticket;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -20,6 +22,13 @@ pub struct Run {
     pub max_turns: u64,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
 pub enum SessionEvent {
     Activity {
         key: u64,
@@ -27,6 +36,11 @@ pub enum SessionEvent {
     Started {
         key: u64,
         session_id: String,
+    },
+    Metrics {
+        key: u64,
+        usage: TokenUsage,
+        rate_limits: Option<Map<String, Value>>,
     },
     HandoffStarted {
         key: u64,
@@ -42,6 +56,7 @@ pub enum SessionEvent {
     Finished {
         key: u64,
         outcome: Outcome,
+        finished_at: Instant,
     },
 }
 

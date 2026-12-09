@@ -1,19 +1,20 @@
 use meloetta::{
     adapters::codex::Codex,
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     workflow::CodexSettings,
 };
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 #[tokio::test]
-async fn launches_protocol_in_workspace_and_rejects_approval() {
+async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
     let dir = tempfile::tempdir().unwrap();
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake_app_server.sh"
     );
     let settings = CodexSettings {
-        command: format!("bash '{script}'"),
+        command: format!("bash '{script}' metrics"),
         ..CodexSettings::default()
     };
     let agent = Codex::new(settings, "MELOETTA_TEST_SECRET".into());
@@ -32,17 +33,59 @@ async fn launches_protocol_in_workspace_and_rejects_approval() {
         events,
     );
     let (result, ()) = tokio::join!(attempt, async {
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(matches!(
                 received.recv().await,
                 Some(SessionEvent::Activity { key: 4 })
             ));
         }
+        let total = TokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            total_tokens: Some(15),
+        };
+        assert!(matches!(
+            received.recv().await,
+            Some(SessionEvent::Metrics { key: 4, usage, rate_limits: None }) if usage == total
+        ));
+        assert!(matches!(
+            received.recv().await,
+            Some(SessionEvent::Activity { key: 4 })
+        ));
         assert!(
             matches!(received.recv().await, Some(SessionEvent::Started { key: 4, session_id })
         if session_id == "fixture-thread-fixture-turn")
         );
-        for _ in 0..2 {
+        assert!(matches!(
+            received.recv().await,
+            Some(SessionEvent::Activity { key: 4 })
+        ));
+        for (expected_usage, expected_limits) in [
+            (total, Some(json!({"primary":{"used_percent":10}}))),
+            (
+                TokenUsage::default(),
+                Some(json!({"primary":{"usedPercent":20}})),
+            ),
+            (
+                TokenUsage {
+                    input_tokens: Some(15),
+                    ..TokenUsage::default()
+                },
+                None,
+            ),
+        ] {
+            let Some(SessionEvent::Metrics {
+                key: 4,
+                usage,
+                rate_limits,
+            }) = received.recv().await
+            else {
+                panic!("missing metrics");
+            };
+            assert_eq!(usage, expected_usage);
+            assert_eq!(rate_limits.map(serde_json::Value::Object), expected_limits);
+        }
+        for _ in 0..5 {
             assert!(matches!(
                 received.recv().await,
                 Some(SessionEvent::Activity { key: 4 })
