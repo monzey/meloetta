@@ -1,6 +1,8 @@
 use crate::tracker::{Ticket, normalized};
 use serde::Deserialize;
 use std::{
+    env,
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -134,11 +136,64 @@ pub(crate) fn valid_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+fn expand_local_path(path: &Path, field: &str) -> Result<PathBuf, String> {
+    let value = path
+        .to_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{field} requires a nonempty path"))?;
+    let mut parts = value.split('$');
+    let mut expanded = OsString::from(parts.next().unwrap_or_default());
+    for part in parts {
+        if !matches!(
+            part.as_bytes().first(),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        ) {
+            expanded.push("$");
+            expanded.push(part);
+            continue;
+        }
+        let end = part
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(part.len());
+        let (name, suffix) = part.split_at(end);
+        let value = env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                format!("{field} references unset or empty environment variable ${name}")
+            })?;
+        expanded.push(value);
+        expanded.push(suffix);
+    }
+
+    let path = PathBuf::from(expanded);
+    if let Ok(suffix) = path.strip_prefix("~") {
+        let home = env::home_dir()
+            .filter(|home| home.is_absolute())
+            .ok_or_else(|| format!("cannot resolve home directory for {field}"))?;
+        return Ok(home.join(suffix));
+    }
+    Ok(path)
+}
+
 impl Workflow {
     pub fn load(path: &Path) -> Result<Self, String> {
         let content =
             fs::read_to_string(path).map_err(|error| format!("cannot read workflow: {error}"))?;
-        Self::parse(&content)
+        let mut workflow = Self::parse(&content)?;
+        let workspace = &mut workflow.settings.workspace;
+        workspace.root = expand_local_path(&workspace.root, "workspace.root")?;
+        workspace.source = expand_local_path(&workspace.source, "workspace.source")?;
+        if workspace.root.is_relative() {
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            // Resolve the workflow directory alone so workspace validation can still inspect the root.
+            workspace.root = fs::canonicalize(directory)
+                .map_err(|error| format!("cannot resolve workflow directory: {error}"))?
+                .join(&workspace.root);
+        }
+        Ok(workflow)
     }
 
     pub fn parse(content: &str) -> Result<Self, String> {

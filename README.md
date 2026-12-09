@@ -64,8 +64,10 @@ Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
 2. Charge un jeton GitHub limité à la lecture des Issues du dépôt dans
    `MELOETTA_GITHUB_TOKEN`. Applique l’étiquette de routage aux tickets voulus.
 3. Depuis la racine du clone, lance `meloetta`. Pour utiliser un autre fichier,
-   lance `meloetta --workflow /chemin/vers/WORKFLOW.md`. Une source relative
-   dans le workflow est résolue depuis le répertoire courant.
+   lance `meloetta --workflow /chemin/vers/WORKFLOW.md`. Une racine relative
+   est résolue depuis le dossier du fichier sélectionné. Une source relative est
+   résolue depuis le répertoire courant. Les deux chemins acceptent `~` en tête
+   et les références d’environnement `$VAR`.
 
 `agent.max_turns` fixe le nombre maximal de tours Codex par tentative. Il accepte
 un entier strictement positif et vaut 20 par défaut. Le workflow du dépôt fixe
