@@ -7,6 +7,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -14,11 +15,14 @@ use tokio::{
     time::{self, Instant},
 };
 
-struct Running {
+struct Running<T> {
     key: u64,
     ticket: Ticket,
     attempt: Option<u32>,
     path: PathBuf,
+    workspaces: Workspaces,
+    scope: String,
+    tracker: Arc<T>,
     session: Option<String>,
     last_activity: Instant,
     stop: watch::Sender<bool>,
@@ -33,19 +37,29 @@ enum StopReason {
 
 struct Retry {
     ticket: Ticket,
+    workspaces: Workspaces,
     attempt: u32,
     due: Instant,
 }
 
+type Configure<T, A> = dyn Fn(&Workflow) -> Result<(Workspaces, T, A), String> + Send;
+
+struct WorkflowSource<T, A> {
+    path: PathBuf,
+    content: String,
+    configure: Box<Configure<T, A>>,
+}
+
 pub struct Orchestrator<T, A> {
+    source: Option<WorkflowSource<T, A>>,
     workflow: Workflow,
     workspaces: Workspaces,
-    tracker: T,
+    tracker: Arc<T>,
     agent: A,
-    running: Option<Running>,
+    running: Option<Running<T>>,
     pending: HashMap<String, Retry>,
     blocked: HashSet<String>,
-    cleanup_pending: HashSet<String>,
+    cleanup_pending: HashMap<String, Workspaces>,
     next_key: u64,
     events: mpsc::UnboundedSender<SessionEvent>,
     receiver: mpsc::UnboundedReceiver<SessionEvent>,
@@ -55,31 +69,98 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     pub fn new(workflow: Workflow, workspaces: Workspaces, tracker: T, agent: A) -> Self {
         let (events, receiver) = mpsc::unbounded_channel();
         Self {
+            source: None,
             workflow,
             workspaces,
-            tracker,
+            tracker: Arc::new(tracker),
             agent,
             running: None,
             pending: HashMap::new(),
             blocked: HashSet::new(),
-            cleanup_pending: HashSet::new(),
+            cleanup_pending: HashMap::new(),
             next_key: 0,
             events,
             receiver,
         }
     }
 
+    pub fn from_workflow(
+        path: PathBuf,
+        configure: impl Fn(&Workflow) -> Result<(Workspaces, T, A), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let content = Workflow::read(&path)?;
+        let workflow = Workflow::parse_at(&path, &content)?;
+        let (workspaces, tracker, agent) = configure(&workflow)?;
+        let mut orchestrator = Self::new(workflow, workspaces, tracker, agent);
+        orchestrator.source = Some(WorkflowSource {
+            path,
+            content,
+            configure: Box::new(configure),
+        });
+        Ok(orchestrator)
+    }
+
+    fn reload_workflow(&mut self) -> bool {
+        let Some(source) = &mut self.source else {
+            return true;
+        };
+        let reload = || {
+            let content = Workflow::read(&source.path)?;
+            if content == source.content {
+                return Ok::<_, String>(None);
+            }
+            let workflow = Workflow::parse_at(&source.path, &content)?;
+            let integrations = (source.configure)(&workflow)?;
+            Ok(Some((content, workflow, integrations)))
+        };
+        match reload() {
+            Ok(None) => true,
+            Ok(Some((content, workflow, (workspaces, tracker, agent)))) => {
+                let settings = &workflow.settings.tracker;
+                let previous = &self.workflow.settings.tracker;
+                if !settings.matches_scope(previous.scope()) {
+                    self.pending.clear();
+                }
+                if settings.provider != previous.provider {
+                    self.tracker = Arc::new(tracker);
+                }
+                if let Some(run) = &mut self.running
+                    && settings.matches_scope(&run.scope)
+                {
+                    run.tracker = self.tracker.clone();
+                }
+                source.content = content;
+                self.workflow = workflow;
+                self.workspaces = workspaces;
+                self.agent = agent;
+                tracing::info!(event = "workflow_reloaded", path = %source.path.display());
+                true
+            }
+            Err(reason) => {
+                tracing::error!(event = "workflow_reload_failed", path = %source.path.display(), %reason);
+                false
+            }
+        }
+    }
+
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         let mut ticks = time::interval(self.workflow.poll_interval());
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut dispatch_allowed = true;
         loop {
-            let due = self.pending.values().map(|retry| retry.due).min();
+            // An overdue retry would wake the loop continuously until a poll validates the workflow.
+            let due = if dispatch_allowed {
+                self.pending.values().map(|retry| retry.due).min()
+            } else {
+                None
+            };
             tokio::select! {
                 biased;
                 _ = cancelled(&mut shutdown) => break,
                 Some(event) = self.receiver.recv() => match event {
                     SessionEvent::TurnCompleted { key, reply } => {
                         if self.running.as_ref().is_some_and(|run| run.key == key && run.stop_reason.is_none()) {
+                            dispatch_allowed = self.reload_workflow();
                             let result = tokio::select! {
                                 biased;
                                 _ = cancelled(&mut shutdown) => break,
@@ -88,14 +169,28 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             let _ = reply.send(result);
                         }
                     }
-                    event => self.event(event),
+                    event => {
+                        if matches!(event, SessionEvent::Finished { .. }) {
+                            dispatch_allowed = self.reload_workflow();
+                        }
+                        self.event(event);
+                    }
                 },
                 _ = wait_until(due) => {
-                    tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.retry_due() => {} }
+                    dispatch_allowed = self.reload_workflow();
+                    if dispatch_allowed {
+                        tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.retry_due() => {} }
+                    }
                 },
                 _ = ticks.tick() => {
-                    tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.poll() => {} }
+                    dispatch_allowed = self.reload_workflow();
+                    tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.poll(dispatch_allowed) => {} }
                 },
+            }
+            let period = self.workflow.poll_interval();
+            if ticks.period() != period {
+                ticks = time::interval_at(Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             }
         }
         if let Some(run) = &self.running {
@@ -116,7 +211,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         else {
             return Err(Outcome::Cancelled);
         };
-        match self.tracker.refresh(&run.ticket).await {
+        match run.tracker.refresh(&run.ticket).await {
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 run.ticket = ticket;
                 Ok(())
@@ -143,10 +238,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    async fn poll(&mut self) {
+    async fn poll(&mut self, dispatch_allowed: bool) {
         if self.running.is_some() {
             self.stop_stalled();
             let _ = self.refresh_running().await;
+            return;
+        }
+        if !dispatch_allowed {
             return;
         }
         match self.tracker.candidates().await {
@@ -161,7 +259,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     .collect();
                 candidates.sort_by(|left, right| left.rank().cmp(&right.rank()));
                 for ticket in candidates {
-                    if self.cleanup_pending.contains(&ticket.id) && !self.cleanup(&ticket) {
+                    if !self.cleanup_before_start(&ticket) {
                         continue;
                     }
                     self.start(ticket, None);
@@ -195,9 +293,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     fn start(&mut self, ticket: Ticket, attempt: Option<u32>) {
-        if self.cleanup_pending.contains(&ticket.id) && !self.cleanup(&ticket) {
-            return;
-        }
         let prompt = match self.workflow.render(&ticket, attempt) {
             Ok(prompt) => prompt,
             Err(reason) => {
@@ -230,6 +325,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             ticket: ticket.clone(),
             attempt,
             path,
+            workspaces: workspace.clone(),
+            scope: self.workflow.settings.tracker.scope().into(),
+            tracker: self.tracker.clone(),
             session: None,
             last_activity: Instant::now(),
             stop,
@@ -293,14 +391,18 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     session_id = run.session.as_deref(), path = %run.path.display(), ?outcome);
                 if let Some(StopReason::Withdrawn { terminal }) = run.stop_reason {
                     if terminal {
-                        self.cleanup(&run.ticket);
+                        self.cleanup(&run.ticket, run.workspaces);
                     }
+                    return;
+                }
+                if !self.workflow.settings.tracker.matches_scope(&run.scope) {
                     return;
                 }
                 let attempt = run.attempt.unwrap_or(0).saturating_add(1);
                 match outcome {
                     Outcome::Completed => self.queue(
                         run.ticket,
+                        run.workspaces,
                         attempt,
                         Duration::from_secs(1),
                         "continuation",
@@ -308,6 +410,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     ),
                     Outcome::Transient(reason) => self.queue(
                         run.ticket,
+                        run.workspaces,
                         attempt,
                         self.backoff(attempt),
                         reason,
@@ -325,11 +428,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn cleanup(&mut self, ticket: &Ticket) -> bool {
-        if let Err(error) = self.workspaces.cleanup(ticket) {
+    fn cleanup_before_start(&mut self, ticket: &Ticket) -> bool {
+        self.cleanup_pending
+            .remove(&ticket.id)
+            .is_none_or(|workspaces| self.cleanup(ticket, workspaces))
+    }
+
+    fn cleanup(&mut self, ticket: &Ticket, workspaces: Workspaces) -> bool {
+        if let Err(error) = workspaces.cleanup(ticket) {
             tracing::warn!(event = "cleanup_failed", issue_id = %ticket.id,
-                path = %self.workspaces.path(ticket).display(), %error);
-            self.cleanup_pending.insert(ticket.id.clone());
+                path = %workspaces.path(ticket).display(), %error);
+            self.cleanup_pending.insert(ticket.id.clone(), workspaces);
             false
         } else {
             self.cleanup_pending.remove(&ticket.id);
@@ -350,6 +459,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     fn queue(
         &mut self,
         ticket: Ticket,
+        workspaces: Workspaces,
         attempt: u32,
         delay: Duration,
         reason: &str,
@@ -363,6 +473,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             ticket.id.clone(),
             Retry {
                 ticket,
+                workspaces,
                 attempt,
                 due,
             },
@@ -381,14 +492,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         match self.tracker.refresh(&retry.ticket).await {
             Ok(Some(ticket)) if self.workflow.terminal(&ticket) => {
-                self.cleanup(&ticket);
+                self.cleanup(&ticket, retry.workspaces);
             }
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 if self.running.is_none() {
-                    self.start(ticket, Some(retry.attempt));
+                    if self.cleanup_before_start(&ticket) {
+                        self.start(ticket, Some(retry.attempt));
+                    }
                 } else {
                     self.queue(
                         ticket,
+                        retry.workspaces,
                         retry.attempt,
                         self.backoff(retry.attempt),
                         "slot_unavailable",
@@ -399,6 +513,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Ok(_) => {}
             Err(reason) => self.queue(
                 retry.ticket,
+                retry.workspaces,
                 retry.attempt,
                 self.backoff(retry.attempt),
                 &reason,

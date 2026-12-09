@@ -49,12 +49,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), String> {
-    let Some(path) = workflow_arg()? else {
-        println!("Usage: meloetta [--workflow <path>]");
-        return Ok(());
-    };
-    let workflow = Workflow::load(&path)?;
+fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, Codex), String> {
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
     let tracker_token = config.tracker.provider.token()?;
@@ -76,6 +71,15 @@ async fn run() -> Result<(), String> {
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?;
+    Ok((workspaces, tracker, agent))
+}
+
+async fn run() -> Result<(), String> {
+    let Some(path) = workflow_arg()? else {
+        println!("Usage: meloetta [--workflow <path>]");
+        return Ok(());
+    };
+    let orchestrator = Orchestrator::from_workflow(path, configure)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let (shutdown, receiver) = watch::channel(false);
@@ -83,9 +87,25 @@ async fn run() -> Result<(), String> {
         tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
         let _ = shutdown.send(true);
     });
-    Orchestrator::new(workflow, workspaces, tracker, agent)
-        .run(receiver)
-        .await;
+    orchestrator.run(receiver).await;
     listener.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_preflight_rejects_an_unresolved_tracker_credential_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("WORKFLOW.md");
+        std::fs::write(
+            &path,
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\n---\n",
+        )
+        .unwrap();
+        let error = Orchestrator::from_workflow(path, configure).err().unwrap();
+        assert_eq!(error, "tracker credential is missing");
+    }
 }

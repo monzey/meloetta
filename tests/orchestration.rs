@@ -7,7 +7,7 @@ use meloetta::{
     workspace::Workspaces,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     time::Duration,
@@ -171,10 +171,12 @@ fn workspace_fixture(poll_ms: u64, max_turns: u64) -> (tempfile::TempDir, Worksp
     );
     let root = temp.path().join("workspaces");
     let workspaces = Workspaces::new(&root, &source).unwrap();
-    let workflow = Workflow::parse(&format!(
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    std::fs::write(&workflow_path, format!(
             "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: {poll_ms}\nagent:\n  max_retry_backoff_ms: 12000\n  max_turns: {max_turns}\n---\n{{{{ issue.description }}}}",
             root.display(), source.display()
         )).unwrap();
+    let workflow = Workflow::load(&workflow_path).unwrap();
     (temp, workspaces, workflow)
 }
 
@@ -191,7 +193,6 @@ impl Fixture {
         let tracker = FakeTracker::default();
         tracker.0.lock().unwrap().tickets = tickets;
         let (launch, launches) = mpsc::unbounded_channel();
-        let (shutdown, receiver) = watch::channel(false);
         let runner = Orchestrator::new(
             workflow,
             workspaces.clone(),
@@ -201,6 +202,17 @@ impl Fixture {
                 announce_session: stall_timeout_ms.is_none(),
             },
         );
+        Self::spawn(temp, workspaces, tracker, launches, runner)
+    }
+
+    fn spawn(
+        temp: tempfile::TempDir,
+        workspaces: Workspaces,
+        tracker: FakeTracker,
+        launches: mpsc::UnboundedReceiver<Launch>,
+        runner: Orchestrator<FakeTracker, FakeAgent>,
+    ) -> Self {
+        let (shutdown, receiver) = watch::channel(false);
         let task = tokio::spawn(runner.run(receiver));
         Self {
             _temp: temp,
@@ -210,6 +222,51 @@ impl Fixture {
             shutdown,
             task,
         }
+    }
+
+    fn with_reload(tickets: Vec<Ticket>) -> (Self, FakeTracker) {
+        let (temp, workspaces, _) = workspace_fixture(100, 1);
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = tickets;
+        let other = FakeTracker::default();
+        let first = tracker.clone();
+        let second = other.clone();
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner =
+            Orchestrator::from_workflow(temp.path().join("WORKFLOW.md"), move |workflow| {
+                let settings = &workflow.settings;
+                let workspaces =
+                    Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+                        .map_err(|error| format!("invalid workspace configuration: {error}"))?;
+                let tracker = if settings.tracker.provider.repository == "test/project" {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
+                Ok((
+                    workspaces,
+                    tracker,
+                    FakeAgent {
+                        launches: launch.clone(),
+                        announce_session: false,
+                    },
+                ))
+            })
+            .unwrap();
+        (
+            Self::spawn(temp, workspaces, tracker, launches, runner),
+            other,
+        )
+    }
+
+    fn workflow_path(&self) -> PathBuf {
+        self._temp.path().join("WORKFLOW.md")
+    }
+
+    fn replace_workflow(&self, content: &str) {
+        let replacement = self.workflow_path().with_extension("new");
+        std::fs::write(&replacement, content).unwrap();
+        std::fs::rename(replacement, self.workflow_path()).unwrap();
     }
 
     async fn launch(&mut self) -> Launch {
@@ -363,6 +420,150 @@ async fn step(ms: u64) {
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn workflow_reload_applies_prompt_cadence_and_settings_to_new_attempts() {
+    let mut first = ticket("first", 1);
+    first.labels.push("updated".into());
+    let mut second = ticket("second", 2);
+    second.labels = vec!["updated".into()];
+    let (mut fixture, _) = Fixture::with_reload(vec![first, second]);
+    let first = fixture.launch().await;
+    assert_eq!(first.run.prompt, "change first");
+    assert_eq!(first.run.max_turns, 1);
+
+    let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+    let updated = content
+        .replace("/workspaces\n", "/updated\n")
+        .replace("[meloetta]", "[updated]")
+        .replace("interval_ms: 100", "interval_ms: 10")
+        .replace("max_turns: 1", "max_turns: 3")
+        .replace("max_retry_backoff_ms: 12000", "max_retry_backoff_ms: 50")
+        .replace(
+            "{{ issue.description }}",
+            "updated {{ issue.identifier }} {{ attempt }}",
+        );
+    fixture.replace_workflow(&updated);
+    step(100).await;
+    assert!(!*first.stop.borrow());
+    let refreshes = fixture.tracker.0.lock().unwrap().refreshes;
+    step(10).await;
+    assert_eq!(fixture.tracker.0.lock().unwrap().refreshes, refreshes + 1);
+
+    first.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(10).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, "second");
+    assert_eq!(second.run.prompt, "updated second ");
+    assert_eq!(second.run.max_turns, 3);
+    assert_eq!(second.run.cwd, fixture._temp.path().join("updated/second"));
+    second.finish.send(Outcome::Transient("fixture")).unwrap();
+    step(0).await;
+    step(49).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.prompt, "updated second 1");
+    retry.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn workflow_reload_reconciles_origin_after_repository_and_root_change() {
+    let (mut fixture, other) = Fixture::with_reload(vec![ticket("first", 1), ticket("running", 2)]);
+    other.0.lock().unwrap().tickets = vec![ticket("other", 1)];
+    let first = fixture.launch().await;
+    first.finish.send(Outcome::Transient("fixture")).unwrap();
+    step(0).await;
+    step(100).await;
+    let running = fixture.launch().await;
+    let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+    fixture.replace_workflow(
+        &content
+            .replace("test/project", "test/other")
+            .replace("/workspaces\n", "/other\n"),
+    );
+    fixture.tracker.0.lock().unwrap().tickets[1].state = "closed".into();
+    step(100).await;
+    assert!(*running.stop.borrow());
+    running.finish.send(Outcome::Cancelled).unwrap();
+    step(0).await;
+    assert!(!running.run.cwd.exists());
+
+    step(100).await;
+    let next = fixture.launch().await;
+    assert_eq!(next.run.ticket.id, "other");
+    assert_eq!(next.run.cwd, fixture._temp.path().join("other/other"));
+    next.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(10_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert_eq!(other.0.lock().unwrap().refreshes, 0);
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn workflow_reload_suspends_dispatch_but_reconciles_until_original_file_returns() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .finish(),
+    );
+    let (mut fixture, _) = Fixture::with_reload(vec![ticket("first", 1), ticket("second", 2)]);
+    let first = fixture.launch().await;
+    let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+
+    fixture.replace_workflow(&content.replace("kind: github", "kind: unsupported"));
+    fixture.tracker.0.lock().unwrap().on_refresh = Some(Withdrawal::Terminal);
+    step(100).await;
+    assert!(*first.stop.borrow());
+    first.finish.send(Outcome::Cancelled).unwrap();
+    step(100).await;
+    assert!(!first.run.cwd.exists());
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(!fixture.workspaces.path(&ticket("second", 2)).exists());
+    let errors = std::fs::read_to_string(log.path()).unwrap();
+    assert!(errors.contains("workflow_reload_failed"));
+    assert!(errors.contains("expected GitHub tracker"));
+
+    std::fs::remove_file(fixture.workflow_path()).unwrap();
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(
+        std::fs::read_to_string(log.path())
+            .unwrap()
+            .contains("cannot read workflow")
+    );
+
+    fixture.replace_workflow(&content);
+    step(100).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, "second");
+    second.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn workflow_reload_checks_retry_when_due_and_keeps_it_during_validation_failure() {
+    let (mut fixture, _) = Fixture::with_reload(vec![ticket("first", 1)]);
+    let first = fixture.launch().await;
+    first.finish.send(Outcome::Transient("fixture")).unwrap();
+    step(0).await;
+    let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+    fixture.replace_workflow(&content.replace("/source\n", "/missing-source\n"));
+    step(10_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert_eq!(fixture.tracker.0.lock().unwrap().refreshes, 0);
+
+    fixture.replace_workflow(&content.replace("{{ issue.description }}", "retry {{ attempt }}"));
+    step(100).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.prompt, "retry 1");
+    assert_eq!(retry.run.cwd, first.run.cwd);
+    retry.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
