@@ -101,6 +101,64 @@ de routage décide de l'éligibilité comme pour les autres tickets.
 
 [Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md)
 
+## Valider un commit sur l’hôte
+
+Active `validation` dans le workflow chargé par le service. Place le lanceur,
+son workflow et ses dépendances dans des emplacements administrés en dehors de
+`workspace.root`. Meloetta lance la commande avec un environnement vide et
+ajoute deux arguments, le chemin de la copie et le SHA courant. Codex garde
+sa politique réseau et reçoit le résultat via `validate_ticket`. Une publication
+exige alors une validation réussie pour le même SHA dans la tentative.
+
+Sur un hôte Linux avec Nix et les espaces de noms nécessaires à Bubblewrap,
+récupère les dépendances avant de lancer Meloetta. Depuis le dépôt source
+approuvé, utilise `devenv shell` puis exécute ces commandes dans ce shell.
+Choisis un dossier opérateur extérieur aux copies.
+
+```sh
+validation_dir="$HOME/.local/share/meloetta-validation"
+mkdir -p "$validation_dir"
+install -m 0644 scripts/validate-meloetta.sh "$validation_dir/validate-meloetta.sh"
+cargo vendor --locked "$validation_dir/vendor"
+printf 'bash=%s\nbwrap=%s\ntools=%s\n' "$(command -v bash)" "$(command -v bwrap)" "$PATH"
+```
+
+Reporte les chemins absolus affichés dans cette configuration. Le chemin des
+outils doit inclure, sous `/nix/store`, Bash, Git, Python, Cargo, Rustc, Rustfmt et
+le compilateur C. Le répertoire fourni à la validation contient les
+dépendances préparées par `cargo vendor`.
+
+```yaml
+validation:
+  command:
+    - /nix/store/…/bin/bash
+    - /home/…/meloetta-validation/validate-meloetta.sh
+    - /nix/store/…/bin/bwrap
+    - "/nix/store/…/bin:/nix/store/…/bin"
+    - /home/…/meloetta-validation/vendor
+  timeout_ms: 900000
+```
+
+Le lanceur extrait le commit dans un espace jetable. Bubblewrap fournit une
+boucle TCP locale, un espace réseau isolé et un accès en lecture aux sources
+ainsi qu’aux dépendances. La suite exécute le contrôle de formatage et tous
+les tests Cargo, dont `tests/github_contract.rs`.
+
+Un empêchement du lanceur ou de la boucle locale apparaît dans le journal
+`validation_blocked` avec le ticket, la commande et la cause. Les arguments de
+lancement et le premier diagnostic d’erreur du lanceur doivent être dépourvus
+de secrets puisqu’ils figurent dans les journaux. Le blocage libère le
+créneau et suspend les relances, y compris après redémarrage. Après correction
+de la cause, exécute la commande suivante avec la même configuration et depuis
+le même répertoire de lancement si la configuration contient des chemins relatifs.
+
+```sh
+meloetta --workflow /chemin/vers/WORKFLOW.md --resume GH-16
+```
+
+Pour le parcours réel jusqu’à la PR et son compte rendu, suis la
+[recette GH-16](specs/005-validate-ticket/quickstart.md).
+
 ## Publier une version
 
 Le [workflow de release](.github/workflows/release.yml) se déclenche lorsqu’un

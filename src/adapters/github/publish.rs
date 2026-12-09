@@ -1,5 +1,8 @@
 use super::http_client;
-use crate::tracker::Ticket;
+use crate::{
+    tracker::Ticket,
+    workspace::{git, git_head},
+};
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -152,10 +155,23 @@ impl Publisher {
         cwd: &Path,
         arguments: &Value,
     ) -> Result<String, String> {
-        let result = self.publish_in_scope(ticket, cwd, arguments).await;
+        self.publish_with_validation(ticket, cwd, arguments, false)
+            .await
+    }
+
+    pub(crate) async fn publish_with_validation(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        arguments: &Value,
+        host_validated: bool,
+    ) -> Result<String, String> {
+        let result = self
+            .publish_in_scope(ticket, cwd, arguments, host_validated)
+            .await;
         match &result {
             Ok(url) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
-                issue_identifier = %ticket.identifier, %url),
+                issue_identifier = %ticket.identifier, commit = arguments["commit"].as_str(), %url),
             Err(error) => tracing::warn!(event = "publication_failed", issue_id = %ticket.id,
                 issue_identifier = %ticket.identifier, %error),
         }
@@ -167,6 +183,7 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         arguments: &Value,
+        host_validated: bool,
     ) -> Result<String, String> {
         let number = ticket
             .native_ref
@@ -195,8 +212,13 @@ impl Publisher {
         let branch = format!("{BRANCH_NAMESPACE}/GH-{number}");
         let existing = self.find_pull(&branch).await?;
         self.push(cwd, request.commit, &branch).await?;
+        let host_check = if host_validated {
+            "\n\nValidation Meloetta : suite hôte réussie."
+        } else {
+            ""
+        };
         let review = format!(
-            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit vérifié: `{}`\n\n## Résumé\n\n{}\n\n## Vérifications\n\n{}\n{REVIEW_END}",
+            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit vérifié: `{}`\n\n## Résumé\n\n{}\n\n## Vérifications\n\n{}{host_check}\n{REVIEW_END}",
             self.repository,
             request.commit,
             request.summary.replace("<!--", "&lt;!--"),
@@ -416,48 +438,6 @@ impl Publisher {
         )
         .await
     }
-}
-
-fn git(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["--no-replace-objects", "-c", "core.hooksPath=/dev/null"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command
-}
-
-async fn git_head(cwd: &Path) -> Result<String, String> {
-    let mut command = git(cwd);
-    if !std::fs::symlink_metadata(cwd.join(".git")).is_ok_and(|meta| meta.is_dir()) {
-        return Err("workspace: expected the ticket Git directory".into());
-    }
-    let output = timeout(
-        Duration::from_secs(10),
-        command
-            .arg("--git-dir=.git")
-            .args(["rev-parse", "--verify", "HEAD^{commit}"])
-            .stdout(Stdio::piped())
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|output| output.status.success())
-    .ok_or("workspace: cannot resolve the current HEAD")?;
-    String::from_utf8(output.stdout).map_err(|_| "workspace: invalid Git output".into())
 }
 
 async fn git_status(command: &mut Command, reason: &'static str) -> Result<(), String> {

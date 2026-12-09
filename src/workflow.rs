@@ -18,6 +18,19 @@ pub struct Settings {
     #[serde(default)]
     pub codex: CodexSettings,
     pub github_publish: Option<GitHubPublishSettings>,
+    pub validation: Option<ValidationSettings>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationSettings {
+    pub command: Vec<String>,
+    #[serde(default = "validation_timeout")]
+    pub timeout_ms: u64,
+}
+
+fn validation_timeout() -> u64 {
+    900_000
 }
 
 #[derive(Deserialize)]
@@ -208,6 +221,16 @@ impl Workflow {
                     .into(),
             );
         }
+        if let Some(validation) = &settings.validation
+            && (validation.timeout_ms == 0
+                || !validation
+                    .command
+                    .first()
+                    .is_some_and(|path| Path::new(path).is_absolute())
+                || validation.command.iter().any(|arg| arg.contains('\0')))
+        {
+            return Err("validation requires an absolute executable and a positive timeout".into());
+        }
         let prompt = lines.collect::<Vec<_>>().join("\n");
         let body = if prompt.trim().is_empty() {
             "You are working on an issue from the configured tracker."
@@ -225,7 +248,8 @@ impl Workflow {
         let variables = liquid::object!({
             "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
             "attempt": attempt,
-            "publication_base": self.settings.github_publish.as_ref().map(|settings| &settings.base)
+            "publication_base": self.settings.github_publish.as_ref().map(|settings| &settings.base),
+            "host_validation": self.settings.validation.is_some()
         });
         self.template
             .render(&variables)

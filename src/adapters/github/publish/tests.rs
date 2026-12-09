@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     adapters::codex::Codex,
     agent::{Agent, Outcome, Run, SessionEvent},
-    workflow::CodexSettings,
+    workflow::{CodexSettings, ValidationSettings},
 };
 use std::{fs::File, sync::Mutex};
 use tokio::{
@@ -284,6 +284,173 @@ impl Fixture {
 
 fn text(result: &Value) -> &str {
     result["contentItems"][0]["text"].as_str().unwrap()
+}
+
+impl Fixture {
+    fn with_validation(mut self, code: u8) -> (Self, Vec<String>) {
+        std::fs::write(self.cwd.join("expect-validation"), "").unwrap();
+        let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("bash"))
+            .find_map(|file| file.canonicalize().ok().filter(|file| file.is_file()))
+            .unwrap();
+        let command = vec![
+            bash.to_str().unwrap().into(),
+            "-c".into(),
+            format!(
+                "test \"$PWD\" = / && test -z \"${{MELOETTA_TEST_SECRET+x}}\" && test \"$1\" = '{}' && test \"$2\" = '{}' || exit 125; exit {code}",
+                self.cwd.display(),
+                self.commit
+            ),
+            "fixture".into(),
+        ];
+        self.agent = self.agent.with_validation(ValidationSettings {
+            command: command.clone(),
+            timeout_ms: 2_000,
+        });
+        (self, command)
+    }
+
+    fn validate(&self, id: u64) -> Value {
+        let mut call = self.call(id);
+        call["params"]["tool"] = json!("validate_ticket");
+        call["params"]["arguments"] = json!({"commit": self.commit});
+        call
+    }
+}
+
+#[tokio::test]
+async fn validation_gates_publication_on_the_current_commit() {
+    let (fixture, _) = Fixture::new().with_validation(0);
+    let log_path = fixture.temp.path().join("validation.log");
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(Mutex::new(File::create(&log_path).unwrap()))
+            .finish(),
+    );
+    let mut other_sha = fixture.call(4);
+    other_sha["params"]["arguments"]["commit"] = json!("0".repeat(40));
+    let mut wrong_turn = fixture.validate(8);
+    wrong_turn["params"]["turnId"] = json!("other-turn");
+    let mut extra_arg = fixture.validate(9);
+    extra_arg["params"]["arguments"]["command"] = json!("/invalid");
+    let mut wrong_head = fixture.validate(10);
+    wrong_head["params"]["arguments"]["commit"] = json!("0".repeat(40));
+    let replies = fixture
+        .run(
+            &[
+                wrong_turn,
+                extra_arg,
+                wrong_head,
+                fixture.call(2),
+                fixture.validate(3),
+                other_sha,
+                fixture.call(5),
+            ],
+            Outcome::HandedOff,
+        )
+        .await;
+    assert_eq!(
+        replies
+            .iter()
+            .map(|reply| reply["success"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, false, false, false, true, false, true]
+    );
+    assert!(text(&replies[2]).contains("current HEAD"));
+    assert!(text(&replies[4]).contains(&fixture.commit));
+    assert_eq!(text(&replies[6]), "https://github.com/test/project/pull/27");
+    {
+        let state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.create_attempts, 1);
+        assert_eq!(state.requests, 4);
+        assert!(
+            state.pull.as_ref().unwrap()["body"]
+                .as_str()
+                .unwrap()
+                .contains("suite hôte réussie")
+        );
+    }
+    assert_eq!(
+        git_ref(&fixture.github.remote, HEAD_BRANCH),
+        Some(fixture.commit.clone())
+    );
+    let reused = fixture
+        .run(
+            &[fixture.call(6), fixture.validate(7), fixture.call(8)],
+            Outcome::HandedOff,
+        )
+        .await;
+    assert_eq!(reused[0]["success"], false);
+    assert_eq!(text(&reused[2]), text(&replies[6]));
+    assert_eq!(fixture.github.state.lock().unwrap().create_attempts, 1);
+    let logs = std::fs::read_to_string(log_path).unwrap();
+    let published = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|log| log["fields"]["event"] == "publication_ready")
+        .collect::<Vec<_>>();
+    assert_eq!(published.len(), 2);
+    for log in published {
+        assert_eq!(log["fields"]["commit"], fixture.commit);
+        assert_eq!(log["fields"]["url"], text(&replies[6]));
+    }
+}
+
+#[tokio::test]
+async fn validation_distinguishes_test_failure_and_loopback_blockage() {
+    let (fixture, _) = Fixture::new().with_validation(1);
+    let failed = fixture
+        .run(&[fixture.validate(3), fixture.call(4)], Outcome::Completed)
+        .await;
+    assert_eq!(failed[0]["success"], false);
+    assert!(text(&failed[0]).contains("exit 1"));
+    assert_eq!(failed[1]["success"], false);
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+
+    let (mut fixture, mut command) = Fixture::new().with_validation(126);
+    command[2] = "printf '%s\\n' 'Operation not permitted' 'extra diagnostic' >&2; exit 126".into();
+    fixture.agent = fixture.agent.with_validation(ValidationSettings {
+        command: command.clone(),
+        timeout_ms: 2_000,
+    });
+    let outcome = || Outcome::ValidationBlocked {
+        command: command.clone(),
+        reason: "TCP loopback probe blocked (exit 126). Operation not permitted".into(),
+    };
+    let blocked = fixture
+        .run(&[fixture.validate(3), fixture.call(4)], outcome())
+        .await;
+    assert_eq!(blocked[0]["success"], false);
+    assert!(text(&blocked[0]).contains("Operation not permitted"));
+    assert!(!text(&blocked[0]).contains("extra diagnostic"));
+    assert_eq!(blocked[1]["success"], false);
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+    std::fs::write(fixture.cwd.join("close-input"), "127").unwrap();
+    fixture.run(&[fixture.validate(3)], outcome()).await;
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+}
+
+#[tokio::test]
+async fn validation_timeout_blocks_publication() {
+    let (mut fixture, mut command) = Fixture::new().with_validation(0);
+    command[2] = "kill -STOP $$".into();
+    fixture.agent = fixture.agent.with_validation(ValidationSettings {
+        command: command.clone(),
+        timeout_ms: 100,
+    });
+    let replies = fixture
+        .run(
+            &[fixture.validate(3), fixture.call(4)],
+            Outcome::ValidationBlocked {
+                command,
+                reason: "validation runner timed out".into(),
+            },
+        )
+        .await;
+    assert!(text(&replies[0]).contains("timed out"));
+    assert_eq!(replies[1]["success"], false);
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
 }
 
 #[tokio::test]
