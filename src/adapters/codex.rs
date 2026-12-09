@@ -1,6 +1,6 @@
 use crate::{
     adapters::github::publish::{FEEDBACK_TOOL, HANDOFF_TOOL, Publisher, TOOL_NAME},
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     workflow::CodexSettings,
 };
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ struct Session<'a> {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     key: u64,
+    thread_id: Option<String>,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
     handed_off: Option<Outcome>,
     review_retry: Option<&'static str>,
@@ -104,6 +105,7 @@ impl Agent for Codex {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 key: run.key,
+                thread_id: None,
                 events: &events,
                 handed_off: None,
                 review_retry: None,
@@ -189,8 +191,54 @@ impl Session<'_> {
         }
         let message =
             serde_json::from_slice(&line).map_err(|_| Outcome::Permanent("invalid_agent_json"))?;
-        let _ = self.events.send(SessionEvent::Activity { key: self.key });
+        let event = self
+            .metrics_event(&message)
+            .unwrap_or(SessionEvent::Activity { key: self.key });
+        let _ = self.events.send(event);
         Ok(message)
+    }
+
+    fn metrics_event(&self, message: &Value) -> Option<SessionEvent> {
+        if message.get("id").is_some() {
+            return None;
+        }
+        let params = &message["params"];
+        let (totals, rate_limits) = match message["method"].as_str()? {
+            "thread/tokenUsage/updated"
+                if self.thread_id.is_some()
+                    && params["threadId"].as_str() == self.thread_id.as_deref() =>
+            {
+                (&params["tokenUsage"]["total"], &Value::Null)
+            }
+            "codex/event/token_count" => {
+                let event = &params["msg"];
+                let thread = params["conversationId"].as_str();
+                let totals = match self.thread_id.as_deref() {
+                    Some(active) if thread.is_none_or(|thread| thread == active) => {
+                        &event["info"]["total_token_usage"]
+                    }
+                    _ => &Value::Null,
+                };
+                (totals, &event["rate_limits"])
+            }
+            "account/rateLimits/updated" => (&Value::Null, &params["rateLimits"]),
+            _ => return None,
+        };
+        let count = |fields: &[&str]| fields.iter().find_map(|field| totals[*field].as_u64());
+        let usage = TokenUsage {
+            input_tokens: count(&["inputTokens", "input_tokens", "prompt_tokens"]),
+            output_tokens: count(&["outputTokens", "output_tokens", "completion_tokens"]),
+            total_tokens: count(&["totalTokens", "total_tokens"]),
+        };
+        let rate_limits = rate_limits.as_object().cloned();
+        if usage == TokenUsage::default() && rate_limits.is_none() {
+            return None;
+        }
+        Some(SessionEvent::Metrics {
+            key: self.key,
+            usage,
+            rate_limits,
+        })
     }
 
     async fn reject(&mut self, message: &Value) -> Result<bool, Outcome> {
@@ -275,6 +323,7 @@ impl Session<'_> {
         let thread = thread["thread"]["id"]
             .as_str()
             .ok_or(Outcome::Permanent("agent_thread_missing"))?;
+        self.thread_id = Some(thread.to_owned());
         for turn_number in 1..=run.max_turns {
             let prompt = if turn_number == 1 {
                 &run.prompt

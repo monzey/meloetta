@@ -1,20 +1,22 @@
 use meloetta::{
     adapters::codex::Codex,
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
     workflow::{CodexSettings, Workflow},
     workspace::Workspaces,
 };
+use serde_json::{Value, json};
 use std::{
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{advance, timeout},
+    time::{Instant, advance, timeout},
 };
 
 #[derive(Default)]
@@ -420,6 +422,150 @@ async fn step(ms: u64) {
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogCapture {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_logs() -> &'static LogCapture {
+    static CAPTURE: OnceLock<LogCapture> = OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_metrics_aggregate_tokens_runtime_and_rate_limits() {
+    let capture = capture_logs();
+    let issue = "metrics-fixture";
+    let mut fixture = Fixture::new(vec![ticket(issue, 1)]);
+    let first = fixture.launch().await;
+    let first_key = first.run.key;
+    let first_events = first.events.clone();
+    let send_usage = |launch: &Launch, input, output, total, limit: Option<Value>| {
+        launch
+            .events
+            .send(SessionEvent::Metrics {
+                key: launch.run.key,
+                usage: TokenUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    total_tokens: total,
+                },
+                rate_limits: limit.map(|value| value.as_object().unwrap().clone()),
+            })
+            .unwrap();
+    };
+    let old_limit = json!({"primary":{"usedPercent":10}});
+    let new_limit = json!({"primary":{"usedPercent":20}});
+    send_usage(&first, Some(12), Some(3), Some(15), None);
+    send_usage(&first, Some(12), Some(3), Some(15), Some(old_limit.clone()));
+    send_usage(&first, Some(8), None, Some(10), None);
+    first_events
+        .send(SessionEvent::Started {
+            key: first_key,
+            session_id: "second-turn".into(),
+        })
+        .unwrap();
+    send_usage(&first, Some(15), None, Some(18), None);
+    step(0).await;
+    step(2000).await;
+    let first_finished_at = Instant::now();
+    first.finish.send(Outcome::Completed).unwrap();
+    step(0).await;
+    step(1000).await;
+
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, issue);
+    first_events
+        .send(SessionEvent::Metrics {
+            key: first_key,
+            usage: TokenUsage {
+                input_tokens: Some(99),
+                ..TokenUsage::default()
+            },
+            rate_limits: Some(
+                json!({"primary":{"usedPercent":99}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        })
+        .unwrap();
+    first_events
+        .send(SessionEvent::Finished {
+            key: first_key,
+            outcome: Outcome::Completed,
+            finished_at: first_finished_at,
+        })
+        .unwrap();
+    step(1000).await;
+    send_usage(&second, Some(4), Some(1), Some(5), Some(new_limit.clone()));
+    send_usage(&second, None, Some(2), None, None);
+    step(0).await;
+    step(2000).await;
+    fixture.shutdown.send(true).unwrap();
+    step(0).await;
+    assert!(*second.stop.borrow());
+    second.finish.send(Outcome::Cancelled).unwrap();
+    fixture.stop().await;
+
+    let fields: Vec<Value> = String::from_utf8(capture.0.lock().unwrap().clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .filter(|fields| fields["issue_id"] == issue)
+        .collect();
+    let metrics: Vec<_> = fields
+        .iter()
+        .filter(|event| event["event"] == "session_metrics")
+        .collect();
+    assert_eq!(metrics.len(), 8);
+    for (event, (input, output, total, seconds)) in metrics.iter().zip([
+        (12, 3, 15, 0.0),
+        (12, 3, 15, 0.0),
+        (12, 3, 15, 0.0),
+        (15, 3, 18, 0.0),
+        (15, 3, 18, 2.0),
+        (19, 4, 23, 3.0),
+        (19, 5, 23, 3.0),
+        (19, 5, 23, 5.0),
+    ]) {
+        assert_eq!(event["input_tokens"], input);
+        assert_eq!(event["output_tokens"], output);
+        assert_eq!(event["total_tokens"], total);
+        assert_eq!(event["seconds_running"], seconds);
+        assert_eq!(event["issue_identifier"], issue);
+    }
+    assert_eq!(metrics[3]["session_id"], "second-turn");
+    assert_eq!(metrics[4]["rate_limits"], old_limit.to_string());
+    assert_eq!(metrics[7]["rate_limits"], new_limit.to_string());
+    let finished: Vec<_> = fields
+        .iter()
+        .filter(|event| event["event"] == "attempt_finished")
+        .collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0]["duration_seconds"], 2.0);
+    assert_eq!(finished[1]["duration_seconds"], 3.0);
+    assert_eq!(finished[1]["outcome"], "Cancelled");
 }
 
 #[tokio::test(start_paused = true)]
@@ -855,25 +1001,7 @@ async fn finds_terminal_ticket_at_retry_deadline_and_cleans_without_launch() {
 
 #[tokio::test(start_paused = true)]
 async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
-    use std::io::{self, Write};
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl Write for Capture {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let capture = Capture::default();
-    let writer = capture.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let capture = capture_logs();
     let mut first_ticket = ticket("logging-fixture", 1);
     first_ticket.description = Some("fixture private ticket body".into());
     let mut fixture = Fixture::new(vec![first_ticket]);

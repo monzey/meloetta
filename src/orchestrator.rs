@@ -4,6 +4,7 @@ use crate::{
     workflow::Workflow,
     workspace::Workspaces,
 };
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -24,10 +25,56 @@ struct Running<T> {
     scope: String,
     tracker: Arc<T>,
     session: Option<String>,
+    started_at: Instant,
     last_activity: Instant,
+    reported_tokens: TokenCounts,
     stop: watch::Sender<bool>,
     stop_reason: Option<StopReason>,
     handing_off: bool,
+}
+
+#[derive(Default)]
+struct TokenCounts {
+    input: u64,
+    output: u64,
+    total: u64,
+}
+
+fn accumulate_tokens(total: &mut u64, previous: &mut u64, reported: Option<u64>) {
+    if let Some(reported) = reported
+        && reported > *previous
+    {
+        *total = total.saturating_add(reported - *previous);
+        *previous = reported;
+    }
+}
+
+#[derive(Default)]
+struct SessionMetrics {
+    tokens: TokenCounts,
+    ended_runtime: Duration,
+    rate_limits: Option<Map<String, Value>>,
+}
+
+impl SessionMetrics {
+    fn log<T>(&self, run: &Running<T>, active_runtime: Duration) {
+        let rate_limits = self
+            .rate_limits
+            .as_ref()
+            .map(|limits| serde_json::to_string(limits).expect("serializable JSON object"));
+        tracing::info!(
+            event = "session_metrics",
+            issue_id = %run.ticket.id,
+            issue_identifier = %run.ticket.identifier,
+            attempt_key = run.key,
+            session_id = run.session.as_deref(),
+            input_tokens = self.tokens.input,
+            output_tokens = self.tokens.output,
+            total_tokens = self.tokens.total,
+            seconds_running = self.ended_runtime.saturating_add(active_runtime).as_secs_f64(),
+            rate_limits = rate_limits.as_deref(),
+        );
+    }
 }
 
 enum StopReason {
@@ -57,6 +104,7 @@ pub struct Orchestrator<T, A> {
     tracker: Arc<T>,
     agent: A,
     running: Option<Running<T>>,
+    metrics: SessionMetrics,
     pending: HashMap<String, Retry>,
     blocked: HashSet<String>,
     cleanup_pending: HashMap<String, Workspaces>,
@@ -75,6 +123,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             tracker: Arc::new(tracker),
             agent,
             running: None,
+            metrics: SessionMetrics::default(),
             pending: HashMap::new(),
             blocked: HashSet::new(),
             cleanup_pending: HashMap::new(),
@@ -320,6 +369,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         );
         tracing::info!(event = "attempt_launched", issue_id = %ticket.id, issue_identifier = %ticket.identifier,
             attempt, attempt_key = key);
+        let started_at = Instant::now();
         self.running = Some(Running {
             key,
             ticket: ticket.clone(),
@@ -329,7 +379,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             scope: self.workflow.settings.tracker.scope().into(),
             tracker: self.tracker.clone(),
             session: None,
-            last_activity: Instant::now(),
+            started_at,
+            last_activity: started_at,
+            reported_tokens: TokenCounts::default(),
             stop,
             stop_reason: None,
             handing_off: false,
@@ -343,7 +395,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
                 _ => Outcome::Permanent("workspace_preparation_failed"),
             };
-            let _ = events.send(SessionEvent::Finished { key, outcome });
+            let _ = events.send(SessionEvent::Finished {
+                key,
+                outcome,
+                finished_at: Instant::now(),
+            });
         });
     }
 
@@ -351,6 +407,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let key = match &event {
             SessionEvent::Activity { key }
             | SessionEvent::Started { key, .. }
+            | SessionEvent::Metrics { key, .. }
             | SessionEvent::HandoffStarted { key, .. }
             | SessionEvent::HandoffFailed { key }
             | SessionEvent::Finished { key, .. }
@@ -361,6 +418,25 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         match event {
             SessionEvent::Activity { .. } => run.last_activity = Instant::now(),
+            SessionEvent::Metrics {
+                usage, rate_limits, ..
+            } => {
+                let now = Instant::now();
+                run.last_activity = now;
+                let previous = &mut run.reported_tokens;
+                let tokens = &mut self.metrics.tokens;
+                accumulate_tokens(&mut tokens.input, &mut previous.input, usage.input_tokens);
+                accumulate_tokens(
+                    &mut tokens.output,
+                    &mut previous.output,
+                    usage.output_tokens,
+                );
+                accumulate_tokens(&mut tokens.total, &mut previous.total, usage.total_tokens);
+                if let Some(rate_limits) = rate_limits {
+                    self.metrics.rate_limits = Some(rate_limits);
+                }
+                self.metrics.log(run, now - run.started_at);
+            }
             SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::HandoffStarted { ready, .. } => {
                 if run.stop_reason.is_none() && ready.send(()).is_ok() {
@@ -376,8 +452,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     issue_identifier = %run.ticket.identifier, attempt_key = key, %session_id);
                 run.session = Some(session_id);
             }
-            SessionEvent::Finished { outcome, .. } => {
+            SessionEvent::Finished {
+                outcome,
+                finished_at,
+                ..
+            } => {
                 let run = self.running.take().expect("checked active run");
+                let duration = finished_at.saturating_duration_since(run.started_at);
+                self.metrics.ended_runtime = self.metrics.ended_runtime.saturating_add(duration);
                 let outcome = match (&run.stop_reason, outcome) {
                     (Some(StopReason::Stalled), outcome)
                         if !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady) =>
@@ -388,7 +470,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 };
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
-                    session_id = run.session.as_deref(), path = %run.path.display(), ?outcome);
+                    session_id = run.session.as_deref(), path = %run.path.display(), ?outcome,
+                    duration_seconds = duration.as_secs_f64());
+                self.metrics.log(&run, Duration::ZERO);
                 if let Some(StopReason::Withdrawn { terminal }) = run.stop_reason {
                     if terminal {
                         self.cleanup(&run.ticket, run.workspaces);
