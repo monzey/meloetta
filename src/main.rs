@@ -65,12 +65,11 @@ async fn run() -> Result<(), String> {
     let agent = if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
-        agent.with_publisher(Publisher::new(
-            repository,
-            &publication.base,
-            token,
-            &tracker_token,
-        )?)
+        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
+        if let Some(review) = &publication.review {
+            publisher = publisher.with_review(review.clone());
+        }
+        agent.with_publisher(publisher)
     } else {
         agent
     };

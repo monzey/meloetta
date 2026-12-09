@@ -26,6 +26,14 @@ pub struct Settings {
 #[serde(deny_unknown_fields)]
 pub struct GitHubPublishSettings {
     pub base: String,
+    pub review: Option<GitHubReviewSettings>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubReviewSettings {
+    pub label: String,
+    pub workflow: String,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +260,22 @@ impl Workflow {
         if tracker.active_states != ["open"] || tracker.terminal_states != ["closed"] {
             return Err("GitHub tracker requires open and closed states".into());
         }
+        if let Some(review) = settings
+            .github_publish
+            .as_mut()
+            .and_then(|publication| publication.review.as_mut())
+        {
+            review.label = normalized(&review.label);
+            if !tracker.required_labels.contains(&review.label)
+                || !valid_segment(&review.workflow)
+                || !review
+                    .workflow
+                    .rsplit_once('.')
+                    .is_some_and(|(name, ext)| !name.is_empty() && matches!(ext, "yml" | "yaml"))
+            {
+                return Err("GitHub review requires a routing label and a CI workflow file".into());
+            }
+        }
         if settings.agent.max_concurrent_agents != 1
             || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0
@@ -279,10 +303,14 @@ impl Workflow {
     }
 
     pub fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
+        let publication = self.settings.github_publish.as_ref();
+        let review = publication.and_then(|settings| settings.review.as_ref());
         let variables = liquid::object!({
             "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
             "attempt": attempt,
-            "publication_base": self.settings.github_publish.as_ref().map(|settings| &settings.base)
+            "publication_base": publication.map(|settings| &settings.base),
+            "review_label": review.map(|settings| &settings.label),
+            "review_workflow": review.map(|settings| &settings.workflow)
         });
         self.template
             .render(&variables)

@@ -1,5 +1,5 @@
 use super::http_client;
-use crate::tracker::Ticket;
+use crate::{tracker::Ticket, workflow::GitHubReviewSettings};
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,12 +8,15 @@ use tokio::{process::Command, time::timeout};
 
 pub const TOKEN_ENV: &str = "MELOETTA_GITHUB_PUBLISH_TOKEN";
 pub const TOOL_NAME: &str = "github_publish";
+pub use review::{FEEDBACK_TOOL, HANDOFF_TOOL};
 const BRANCH_NAMESPACE: &str = "meloetta";
 const MAX_TEXT: usize = 4000;
 const REVIEW_START: &str = "<!-- meloetta:review -->";
 const REVIEW_END: &str = "<!-- /meloetta:review -->";
 const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
 const GIT_CREDENTIAL_HELPER: &str = "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' \"$MELOETTA_GIT_PUSH_CREDENTIAL\"; fi; }; f";
+
+mod review;
 
 pub struct Publisher {
     repository: String,
@@ -22,6 +25,7 @@ pub struct Publisher {
     remote: String,
     token: Arc<str>,
     api: Arc<dyn Api>,
+    review: Option<GitHubReviewSettings>,
 }
 
 type ApiResult<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -126,7 +130,17 @@ impl Publisher {
             remote: format!("https://github.com/{repository}.git"),
             token,
             api,
+            review: None,
         })
+    }
+
+    pub fn with_review(mut self, review: GitHubReviewSettings) -> Self {
+        self.review = Some(review);
+        self
+    }
+
+    pub fn review_enabled(&self) -> bool {
+        self.review.is_some()
     }
 
     pub fn tool_spec() -> Value {
@@ -171,19 +185,10 @@ impl Publisher {
         cwd: &Path,
         arguments: &Value,
     ) -> Result<String, String> {
-        let number = ticket
-            .native_ref
-            .as_ref()
-            .and_then(|reference| reference["number"].as_u64())
-            .filter(|number| *number > 0 && ticket.identifier == format!("GH-{number}"))
-            .ok_or("request: invalid GitHub ticket scope")?;
+        let number = ticket_number(ticket)?;
         let request = Publication::deserialize(arguments)
             .map_err(|_| "request: expected commit, summary, checks and optional draft")?;
-        if request.commit.len() != 40
-            || !request
-                .commit
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        if !valid_sha(request.commit)
             || [request.summary, request.checks]
                 .into_iter()
                 .any(|text| text.trim().is_empty() || text.chars().count() > MAX_TEXT)
@@ -197,20 +202,31 @@ impl Publisher {
         self.validate_destination().await?;
         let branch = format!("{BRANCH_NAMESPACE}/GH-{number}");
         let existing = self.find_pull(&branch).await?;
-        if let Some(number) = existing.filter(|_| request.draft) {
+        let require_draft = request.draft && !self.review_enabled();
+        if let Some(number) = existing.filter(|_| require_draft || self.review_enabled()) {
             let pull = self
                 .api
                 .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
                 .await
                 .map_err(|error| format!("read_pr: {error}"))?;
-            if self.pull_number(&pull, &branch) != Some(number) || pull["draft"] != true {
+            if self.review_enabled() && self.pull_number(&pull, &branch) != Some(number) {
+                return Err(
+                    "update_pr: pull request is outside the configured destination or is closed"
+                        .into(),
+                );
+            }
+            if require_draft
+                && (self.pull_number(&pull, &branch) != Some(number) || pull["draft"] != true)
+            {
                 return Err(
                     "read_pr: cannot publish pending checks to a non-draft pull request".into(),
                 );
             }
         }
         self.push(cwd, request.commit, &branch).await?;
-        let validation_status = if request.draft {
+        let validation_status = if self.review_enabled() {
+            "CI requise avant la remise en revue."
+        } else if request.draft {
             "Validation complète en attente de la CI."
         } else {
             "Vérifications requises terminées."
@@ -224,7 +240,7 @@ impl Publisher {
         );
         if let Some(number) = existing {
             return self
-                .reuse_pull(number, &branch, request.commit, &review, request.draft)
+                .reuse_pull(number, &branch, request.commit, &review, require_draft)
                 .await;
         }
         let payload = json!({
@@ -232,7 +248,7 @@ impl Publisher {
             "body": review,
             "head": branch,
             "base": self.base,
-            "draft": request.draft
+            "draft": request.draft || self.review_enabled()
         });
         let pull = match self
             .api
@@ -243,7 +259,7 @@ impl Publisher {
             Err(error) => {
                 if let Ok(Some(number)) = self.find_pull(&branch).await {
                     return self
-                        .reuse_pull(number, &branch, request.commit, &review, request.draft)
+                        .reuse_pull(number, &branch, request.commit, &review, require_draft)
                         .await;
                 }
                 return Err(format!("create_pr: {error}"));
@@ -252,7 +268,7 @@ impl Publisher {
         let number = self
             .pull_number(&pull, &branch)
             .ok_or("create_pr: unexpected GitHub pull request")?;
-        if request.draft && pull["draft"] != true {
+        if (request.draft || self.review_enabled()) && pull["draft"] != true {
             return Err("create_pr: expected a draft pull request".into());
         }
         if pull["head"]["sha"] != request.commit {
@@ -302,8 +318,9 @@ impl Publisher {
             .expect("validated repository")
             .0;
         let mut url = self.url(&["pulls"]);
+        let state = if self.review_enabled() { "all" } else { "open" };
         url.query_pairs_mut()
-            .extend_pairs([("state", "open"), ("head", &format!("{owner}:{branch}"))]);
+            .extend_pairs([("state", state), ("head", &format!("{owner}:{branch}"))]);
         let pulls = self
             .api
             .request(Method::GET, url, None)
@@ -311,9 +328,18 @@ impl Publisher {
             .map_err(|error| format!("find_pr: {error}"))?;
         match pulls.as_array().map(Vec::as_slice) {
             Some([]) => Ok(None),
-            Some([pull]) => self.pull_number(pull, branch).map(Some).ok_or_else(|| {
-                "find_pr: existing pull request is outside the configured destination".into()
-            }),
+            Some([pull]) => {
+                let number = self.scoped_pull_number(pull, branch).ok_or(
+                    "find_pr: existing pull request is outside the configured destination",
+                )?;
+                if pull["state"] != "open" {
+                    return Err(format!(
+                        "find_pr: {} is closed or merged",
+                        self.pull_url(number)
+                    ));
+                }
+                Ok(Some(number))
+            }
             _ => Err("find_pr: ambiguous GitHub pull request response".into()),
         }
     }
@@ -375,9 +401,13 @@ impl Publisher {
     }
 
     fn pull_number(&self, pull: &Value, branch: &str) -> Option<u64> {
+        self.scoped_pull_number(pull, branch)
+            .filter(|_| pull["state"] == "open")
+    }
+
+    fn scoped_pull_number(&self, pull: &Value, branch: &str) -> Option<u64> {
         pull["number"].as_u64().filter(|number| {
             *number > 0
-                && pull["state"] == "open"
                 && pull["head"]["ref"] == branch
                 && pull["base"]["ref"] == self.base
                 && self.matches_repository(&pull["head"]["repo"])
@@ -444,6 +474,22 @@ impl Publisher {
         )
         .await
     }
+}
+
+fn ticket_number(ticket: &Ticket) -> Result<u64, String> {
+    ticket
+        .native_ref
+        .as_ref()
+        .and_then(|reference| reference["number"].as_u64())
+        .filter(|number| *number > 0 && ticket.identifier == format!("GH-{number}"))
+        .ok_or_else(|| "request: invalid GitHub ticket scope".into())
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn git(cwd: &Path) -> Command {

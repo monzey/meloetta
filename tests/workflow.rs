@@ -118,6 +118,8 @@ fn publish_instructions_are_opt_in() {
             .unwrap()
     };
     assert!(render(content).contains("Changement vérifiable"));
+    assert!(render(content).contains("`github_review_feedback`"));
+    assert!(render(content).contains("`github_handoff`"));
     assert!(!render(&format!("{CONFIG}{template}")).contains("`github_publish`"));
     let enabled = CONFIG.replace(
         "workspace:",
@@ -126,5 +128,20 @@ fn publish_instructions_are_opt_in() {
     let prompt = render(&format!("{enabled}{template}"));
     assert!(prompt.contains("`github_publish`"));
     assert!(prompt.contains("release/stable"));
+    assert!(!prompt.contains("`github_handoff`"));
     assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));
+}
+
+#[test]
+fn review_requires_a_routing_label_and_a_workflow_file() {
+    let parse = |label: &str, file: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!("github_publish:\n  base: main\n  review:\n    label: '{label}'\n    workflow: '{file}'\nworkspace:"),
+        ))
+    };
+    assert!(parse(" MELOETTA ", "nix.yml").is_ok());
+    assert!(parse("elsewhere", "nix.yml").is_err());
+    assert!(parse("meloetta", "../nix.yml").is_err());
+    assert!(parse("meloetta", "").is_err());
 }

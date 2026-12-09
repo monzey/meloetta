@@ -1,5 +1,5 @@
 use crate::{
-    adapters::github::publish::{Publisher, TOOL_NAME},
+    adapters::github::publish::{FEEDBACK_TOOL, HANDOFF_TOOL, Publisher, TOOL_NAME},
     agent::{Agent, Outcome, Run, SessionEvent},
     workflow::CodexSettings,
 };
@@ -23,7 +23,8 @@ struct Session<'a> {
     output: BufReader<ChildStdout>,
     key: u64,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
-    handed_off: bool,
+    handed_off: Option<Outcome>,
+    review_retry: Option<&'static str>,
 }
 
 impl Codex {
@@ -104,7 +105,8 @@ impl Agent for Codex {
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 key: run.key,
                 events: &events,
-                handed_off: false,
+                handed_off: None,
+                review_retry: None,
             };
             let result = tokio::select! {
                 biased;
@@ -113,12 +115,12 @@ impl Agent for Codex {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
-            let handed_off = session.handed_off;
+            let handed_off = session.handed_off.take();
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
-            if handed_off {
-                Outcome::HandedOff
+            if let Some(outcome) = handed_off {
+                outcome
             } else if result == Outcome::Cancelled {
                 result
             } else if status.as_ref().ok().and_then(|status| status.code()) == Some(127) {
@@ -259,8 +261,12 @@ impl Session<'_> {
             "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write", "ephemeral": true
         });
         let mut writable_roots = vec![run.cwd.clone()];
-        if publisher.is_some() {
-            thread_params["dynamicTools"] = json!([Publisher::tool_spec()]);
+        if let Some(publisher) = publisher {
+            let mut tools = vec![Publisher::tool_spec()];
+            if publisher.review_enabled() {
+                tools.extend(Publisher::review_tool_specs());
+            }
+            thread_params["dynamicTools"] = json!(tools);
             writable_roots.push(run.cwd.join(".git"));
         }
         let thread = self
@@ -304,6 +310,9 @@ impl Session<'_> {
             });
             self.wait_for_turn(thread, turn, silence, run, publisher)
                 .await?;
+            if self.handed_off == Some(Outcome::ReviewReady) {
+                return Ok(());
+            }
             let (reply, refreshed) = oneshot::channel();
             self.events
                 .send(SessionEvent::TurnCompleted {
@@ -312,11 +321,12 @@ impl Session<'_> {
                 })
                 .map_err(|_| Outcome::Cancelled)?;
             refreshed.await.map_err(|_| Outcome::Cancelled)??;
-            if self.handed_off {
+            if self.handed_off.is_some() || self.review_retry.is_some() {
                 break;
             }
         }
-        Ok(())
+        self.review_retry
+            .map_or(Ok(()), |reason| Err(Outcome::Transient(reason)))
     }
 
     async fn wait_for_turn(
@@ -337,21 +347,20 @@ impl Session<'_> {
                 && message["method"] == "item/tool/call"
                 && params["threadId"] == thread
                 && params["turnId"] == turn
-                && params["tool"] == TOOL_NAME
                 && params["namespace"].is_null()
+                && let Some(tool) = params["tool"].as_str().filter(|tool| {
+                    *tool == TOOL_NAME
+                        || publisher.review_enabled()
+                            && matches!(*tool, FEEDBACK_TOOL | HANDOFF_TOOL)
+                })
             {
-                let result = if self.handed_off {
-                    Err("request: publication already handed off".into())
-                } else {
-                    publisher
-                        .publish(&run.ticket, &run.cwd, &params["arguments"])
-                        .await
-                };
+                let result = self
+                    .call_tool(publisher, run, tool, &params["arguments"])
+                    .await;
                 let (success, text) = match result {
                     Ok(url) => (true, url),
                     Err(error) => (false, error),
                 };
-                self.handed_off |= success;
                 timeout(silence, self.send(tool_reply(id, success, &text)))
                     .await
                     .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
@@ -384,6 +393,61 @@ impl Session<'_> {
                     _ => Err(Outcome::Permanent("agent_turn_failed")),
                 };
             }
+        }
+    }
+
+    async fn call_tool(
+        &mut self,
+        publisher: &Publisher,
+        run: &Run,
+        tool: &str,
+        args: &Value,
+    ) -> Result<String, String> {
+        if self.handed_off.is_some() {
+            return Err("request: publication already handed off".into());
+        }
+        match tool {
+            TOOL_NAME => {
+                let url = publisher.publish(&run.ticket, &run.cwd, args).await?;
+                if publisher.review_enabled() {
+                    self.review_retry = Some("review_handoff_pending");
+                } else {
+                    self.handed_off = Some(Outcome::HandedOff);
+                }
+                Ok(url)
+            }
+            FEEDBACK_TOOL => {
+                let result = publisher.feedback(&run.ticket, args).await;
+                if result.is_err() {
+                    self.review_retry.get_or_insert("review_feedback_failed");
+                } else if self.review_retry == Some("review_feedback_failed") {
+                    self.review_retry = None;
+                }
+                result
+            }
+            HANDOFF_TOOL => {
+                let (ready, acknowledged) = oneshot::channel();
+                self.events
+                    .send(SessionEvent::HandoffStarted {
+                        key: self.key,
+                        ready,
+                    })
+                    .map_err(|_| "request: inactive attempt")?;
+                acknowledged
+                    .await
+                    .map_err(|_| "request: inactive attempt")?;
+                let result = publisher.handoff(&run.ticket, &run.cwd, args).await;
+                if result.is_ok() {
+                    self.handed_off = Some(Outcome::ReviewReady);
+                } else {
+                    self.review_retry = Some("review_handoff_pending");
+                    let _ = self
+                        .events
+                        .send(SessionEvent::HandoffFailed { key: self.key });
+                }
+                result
+            }
+            _ => unreachable!("tool name was checked"),
         }
     }
 }

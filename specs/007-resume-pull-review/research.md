@@ -1,0 +1,5 @@
+# Recherche — GH-15
+
+- **Remise distincte de la publication.** Une PR brouillon permet à la CI de s’exécuter avant le transfert. L’outil de remise vérifie la dernière exécution du workflow pour la PR et son SHA via [GitHub Actions](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow), marque la PR prête et retire le label. Un nouveau push pour rejouer uniquement le retrait serait superflu.
+- **Routage GitHub.** La réponse de [suppression de label](https://docs.github.com/en/rest/issues/labels#remove-a-label-from-an-issue) confirme les labels restants. Une relecture de l’issue confirme une suppression dont la réponse a été perdue. Un état local de remise serait redondant.
+- **PR existante et fils.** Rechercher tous les états pour détecter la fermeture ou fusion de la PR. L’API [GraphQL PullRequest](https://docs.github.com/en/graphql/reference/pulls) expose la résolution et les positions de fil, ainsi que l’opération de remise d’un brouillon. Une lecture REST des seuls commentaires de revue perd l’état de résolution.
