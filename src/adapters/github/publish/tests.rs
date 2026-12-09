@@ -75,6 +75,7 @@ impl Api for FakeGitHub {
                     assert_eq!(payload["head"], "meloetta/GH-12");
                     let mut pull = pull("release/stable");
                     pull["body"] = payload["body"].clone();
+                    pull["draft"] = payload["draft"].clone();
                     state.pull = Some(pull.clone());
                     if std::mem::take(&mut state.lose_creation_reply) {
                         return Err("GitHub request failed".into());
@@ -92,6 +93,7 @@ impl Api for FakeGitHub {
                     assert!(body.contains(&git_ref(&self.remote, HEAD_BRANCH).unwrap()));
                     let pull = state.pull.as_mut().unwrap();
                     pull["body"] = payload["body"].clone();
+                    pull["draft"] = payload["draft"].clone();
                     pull.clone()
                 }
                 _ => panic!("unexpected GitHub request: {url}"),
@@ -284,6 +286,24 @@ impl Fixture {
 
 fn text(result: &Value) -> &str {
     result["contentItems"][0]["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn publish_opens_a_draft_with_validation_pending() {
+    let fixture = Fixture::new();
+    let mut call = fixture.call(7);
+    call["params"]["arguments"]["draft"] = json!(true);
+    let replies = fixture.run(&[call], Outcome::HandedOff).await;
+    assert_eq!(replies[0]["success"], true);
+    let state = fixture.github.state.lock().unwrap();
+    let pull = state.pull.as_ref().unwrap();
+    assert_eq!(pull["draft"], true);
+    assert!(
+        pull["body"]
+            .as_str()
+            .unwrap()
+            .contains("Validation complète en attente de la CI.")
+    );
 }
 
 #[tokio::test]
@@ -504,7 +524,7 @@ async fn publish_requires_the_pull_to_point_to_the_validated_commit() {
         assert_eq!(replies[0]["success"], false);
         assert_eq!(
             text(&replies[0]),
-            format!("{stage}: pull request does not point to the validated commit")
+            format!("{stage}: pull request does not point to the requested commit")
         );
         {
             let mut state = fixture.github.state.lock().unwrap();

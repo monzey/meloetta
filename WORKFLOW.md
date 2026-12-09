@@ -71,13 +71,20 @@ ticket qui sortent de ce périmètre.
 {% if publication_base %}
 ## Passage en revue
 
-Quand le cycle est complet et que toutes les vérifications requises passent, relis le diff,
-prépare le commit dans cette copie et vérifie que son contenu correspond aux changements validés.
-Appelle alors `github_publish` avec le SHA complet de HEAD, le résumé des changements et celui
-des vérifications réussies. La PR cible `{{ publication_base }}`. Utilise le lien renvoyé dans
-ton compte rendu. Laisse l'issue ouverte et confie la publication à cet outil.
+Quand le cycle est complet, relis le diff et exécute les vérifications disponibles.
+Pour Meloetta, lance les tests Cargo, en excluant uniquement la cible `github_contract`
+si le bac à sable refuse l'ouverture d'un socket TCP local. Dans ce cas, exécute toutes
+les autres cibles et consigne précisément ce contrôle reporté. Corrige tout échec
+de test effectif avant publication. Si un autre contrôle requis est bloqué, indique-le
+sans publier.
 
-Si un contrôle requis est bloqué ou échoue, indique-le sans demander de publication.
+Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
+avec le SHA complet de HEAD, le résumé des changements et le bilan des vérifications.
+Pour ce dépôt, passe `draft: true` afin que GitHub Actions exécute la suite complète
+sur la PR brouillon, y compris les tests HTTP locaux. Le passage en revue se fait
+après réussite de la CI. La PR cible `{{ publication_base }}`. Utilise le lien renvoyé
+dans ton compte rendu et laisse l'issue ouverte.
+
 Après une erreur de publication, conserve le commit pour pouvoir rejouer la demande et indique
 l'étape en échec. Sur une reprise avec un commit déjà prêt, vérifie ce commit avant de réutiliser
 son SHA.

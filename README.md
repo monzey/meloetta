@@ -99,6 +99,10 @@ L'issue reste ouverte pour la revue. Une remise réussie suspend le routage
 de ce ticket pendant la vie du processus Meloetta. Au redémarrage, l'étiquette
 de routage décide de l'éligibilité comme pour les autres tickets.
 
+Le workflow de Meloetta ouvre une PR brouillon. GitHub Actions y exécute la suite
+complète, y compris les tests qui utilisent un socket local. Quand la CI est verte,
+la personne qui révise peut marquer la PR prête pour revue.
+
 [Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md)
 
 ## Publier une version
