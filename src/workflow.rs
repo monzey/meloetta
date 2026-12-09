@@ -48,7 +48,17 @@ pub struct TrackerSettings {
     pub terminal_states: Vec<String>,
 }
 
-#[derive(Deserialize)]
+impl TrackerSettings {
+    pub(crate) fn scope(&self) -> &str {
+        &self.provider.repository
+    }
+
+    pub(crate) fn matches_scope(&self, scope: &str) -> bool {
+        self.scope().eq_ignore_ascii_case(scope)
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub repository: String,
@@ -187,9 +197,15 @@ fn expand_local_path(path: &Path, field: &str) -> Result<PathBuf, String> {
 
 impl Workflow {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let content =
-            fs::read_to_string(path).map_err(|error| format!("cannot read workflow: {error}"))?;
-        let mut workflow = Self::parse(&content)?;
+        Self::parse_at(path, &Self::read(path)?)
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<String, String> {
+        fs::read_to_string(path).map_err(|error| format!("cannot read workflow: {error}"))
+    }
+
+    pub(crate) fn parse_at(path: &Path, content: &str) -> Result<Self, String> {
+        let mut workflow = Self::parse(content)?;
         let workspace = &mut workflow.settings.workspace;
         workspace.root = expand_local_path(&workspace.root, "workspace.root")?;
         workspace.source = expand_local_path(&workspace.source, "workspace.source")?;
