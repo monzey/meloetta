@@ -24,6 +24,7 @@ struct State {
     tickets: Vec<Ticket>,
     refreshes: usize,
     fail_reads: bool,
+    terminal_read_error: Option<&'static str>,
     on_refresh: Option<Withdrawal>,
 }
 
@@ -40,12 +41,22 @@ enum Withdrawal {
 struct FakeTracker(Arc<Mutex<State>>);
 
 impl Tracker for FakeTracker {
-    async fn candidates(&self) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
         let state = self.0.lock().unwrap();
         if state.fail_reads {
             return Err("unavailable".into());
         }
-        Ok(state.tickets.clone())
+        if let Some(reason) = state.terminal_read_error
+            && states == ["closed"]
+        {
+            return Err(reason.into());
+        }
+        Ok(state
+            .tickets
+            .iter()
+            .filter(|ticket| states.contains(&ticket.state))
+            .cloned()
+            .collect())
     }
     async fn refresh(&self, ticket: &Ticket) -> Result<Option<Ticket>, String> {
         let mut state = self.0.lock().unwrap();
@@ -194,6 +205,22 @@ impl Fixture {
         }
         let tracker = FakeTracker::default();
         tracker.0.lock().unwrap().tickets = tickets;
+        Self::with_tracker(
+            temp,
+            workspaces,
+            workflow,
+            tracker,
+            stall_timeout_ms.is_none(),
+        )
+    }
+
+    fn with_tracker(
+        temp: tempfile::TempDir,
+        workspaces: Workspaces,
+        workflow: Workflow,
+        tracker: FakeTracker,
+        announce_session: bool,
+    ) -> Self {
         let (launch, launches) = mpsc::unbounded_channel();
         let runner = Orchestrator::new(
             workflow,
@@ -201,7 +228,7 @@ impl Fixture {
             tracker.clone(),
             FakeAgent {
                 launches: launch,
-                announce_session: stall_timeout_ms.is_none(),
+                announce_session,
             },
         );
         Self::spawn(temp, workspaces, tracker, launches, runner)
@@ -897,6 +924,81 @@ async fn publish_handoff_keeps_the_copy_and_releases_the_slot() {
     assert!(first.run.cwd.exists());
     assert_eq!(fixture.tracker.0.lock().unwrap().tickets[0].state, "open");
     fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_cleans_only_owned_terminal_workspaces() {
+    let capture = capture_logs();
+    let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+    let mut closed = ticket("startup-terminal", 1);
+    closed.state = "closed".into();
+    closed.labels.clear();
+    let mut foreign = ticket("startup-foreign", 1);
+    foreign.state = "closed".into();
+    let mut absent = ticket("startup-absent", 1);
+    absent.state = "closed".into();
+    let open = ticket("startup-open", 1);
+    let (_stop, mut receiver) = watch::channel(false);
+    let terminal_copy = workspaces.prepare(&closed, &mut receiver).await.unwrap();
+    let foreign_copy = workspaces.prepare(&foreign, &mut receiver).await.unwrap();
+    let open_copy = workspaces.prepare(&open, &mut receiver).await.unwrap();
+    std::fs::write(foreign_copy.join(".git/meloetta-owner"), "other-ticket").unwrap();
+    std::fs::write(open_copy.join("sample.txt"), "work in progress").unwrap();
+    let absent_copy = workspaces.path(&absent);
+
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![foreign, absent, closed, open];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, true);
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.cwd, open_copy);
+    assert_eq!(
+        std::fs::read_to_string(open_copy.join("sample.txt")).unwrap(),
+        "work in progress"
+    );
+    assert!(!terminal_copy.exists());
+    assert!(!absent_copy.exists());
+    assert!(foreign_copy.exists());
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.lines().any(|line| {
+        let record: Value = serde_json::from_str(line).unwrap();
+        record["level"] == "WARN"
+            && record["fields"]["event"] == "cleanup_failed"
+            && record["fields"]["issue_id"] == "startup-foreign"
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_polls_after_a_terminal_read_error() {
+    let capture = capture_logs();
+    let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+    let mut closed = ticket("startup-read-error-terminal", 1);
+    closed.state = "closed".into();
+    let (_stop, mut receiver) = watch::channel(false);
+    let terminal_copy = workspaces.prepare(&closed, &mut receiver).await.unwrap();
+    let tracker = FakeTracker::default();
+    {
+        let mut state = tracker.0.lock().unwrap();
+        state.tickets = vec![closed, ticket("startup-read-error-open", 1)];
+        state.terminal_read_error = Some("fixture terminal listing unavailable");
+    }
+
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, true);
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.ticket.id, "startup-read-error-open");
+    assert!(terminal_copy.exists());
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.lines().any(|line| {
+        let record: Value = serde_json::from_str(line).unwrap();
+        record["level"] == "WARN"
+            && record["fields"]["event"] == "startup_terminal_read_failed"
+            && record["fields"]["reason"] == "fixture terminal listing unavailable"
+    }));
 }
 
 #[tokio::test(start_paused = true)]

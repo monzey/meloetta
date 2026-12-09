@@ -51,7 +51,10 @@ pub fn normalized(value: &str) -> String {
 }
 
 pub trait Tracker {
-    fn candidates(&self) -> impl Future<Output = Result<Vec<Ticket>, String>> + Send;
+    fn issues_by_states(
+        &self,
+        states: &[String],
+    ) -> impl Future<Output = Result<Vec<Ticket>, String>> + Send;
     fn refresh(
         &self,
         ticket: &Ticket,
