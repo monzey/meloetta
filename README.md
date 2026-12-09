@@ -93,7 +93,8 @@ server:
 `--port` prime sur `server.port` et le port `0` laisse le système choisir un
 port libre. L’événement JSON `dashboard_listening` donne l’adresse effective.
 L’écoute est limitée à `127.0.0.1` et se configure au démarrage. Sans port
-configuré, l’orchestrateur fonctionne sans serveur.
+configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
+échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
 La page affiche les tentatives actives, les relances, les derniers résultats
 et les métriques Codex. L’état CI correspond à la dernière observation faite

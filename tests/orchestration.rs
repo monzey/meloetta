@@ -540,7 +540,6 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
     assert!(active["codex_totals"]["seconds_running"].as_f64().unwrap() >= 1.0);
     assert!(!active.to_string().contains("fixture-secret"));
     assert!(!active.to_string().contains("private prompt text"));
-    observe(&launch, "b", None);
     launch
         .finish
         .send(Outcome::Transient("review_handoff_pending"))
@@ -551,11 +550,12 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
     assert_eq!(waiting["retry"]["reason"], "review_handoff_pending");
     assert_eq!(waiting["retry"]["delay_ms"], 10_000);
     assert_eq!(waiting["review"]["awaiting_review"], true);
-    assert!(waiting["review"]["ci"].is_null());
+    assert_eq!(waiting["review"]["ci"], row["review"]["ci"]);
     assert!(waiting["running"].is_null());
 
     step(10_000).await;
     let retry = fixture.launch().await;
+    observe(&retry, "b", None);
     retry
         .finish
         .send(Outcome::Permanent("agent_turn_failed"))
@@ -563,6 +563,8 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
     step(0).await;
     let failed = dashboard_json(&router, "/api/v1/GH-1").await;
     assert!(failed["retry"].is_null());
+    assert_eq!(failed["review"]["commit"], "b".repeat(40));
+    assert!(failed["review"]["ci"].is_null());
     assert_eq!(failed["last_result"]["event"], "failed");
     assert_eq!(failed["last_result"]["reason"], "agent_turn_failed");
     assert!(meloetta::tracker::parse_date(failed["last_result"]["at"].as_str().unwrap()).is_some());

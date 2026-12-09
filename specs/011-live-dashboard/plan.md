@@ -10,6 +10,8 @@ Un canal Tokio `watch` retient uniquement la dernière projection partagée. Axu
 
 Le frontend utilise Svelte 5, Vite et le composant Collapsible d’Ark UI. Les builds distribués compilent le frontend et intègrent les fichiers produits à l’exécutable. Une compilation Cargo seule permet les tests de l’API sans outils JavaScript.
 
+Le démarrage journalise un éventuel échec d’ouverture de l’écoute et poursuit l’orchestration sans serveur, conformément à Symphony §14.2.
+
 ## Constitution
 
 - I. Les comportements respectent Symphony §13.3–13.7. Les choix facultatifs sont décrits dans [research.md](research.md).

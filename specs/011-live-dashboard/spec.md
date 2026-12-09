@@ -37,13 +37,14 @@ L’opérateur choisit le port via sa configuration de travail ou la ligne de co
 - La liste est vide avant la première tentative.
 - Un ticket inconnu renvoie une erreur structurée avec le statut 404.
 - Un client lent peut sauter des états intermédiaires et reçoit le dernier état disponible.
+- Si l’adresse d’écoute est indisponible, Meloetta journalise l’erreur et poursuit l’orchestration.
 - Les données sont conservées en mémoire pour la durée du processus. Après un changement de dépôt, la vue montre les tickets du dépôt courant et la tentative encore active, s’il en reste une.
 
 ## Exigences
 
 ### Exigences fonctionnelles
 
-- **FR-001** — L’écoute est désactivée par défaut, limitée à la boucle locale si activée, configurable au démarrage et peut utiliser un port éphémère. Le port de la ligne de commande prime.
+- **FR-001** — L’écoute est désactivée par défaut, limitée à la boucle locale si activée, configurable au démarrage et peut utiliser un port éphémère. Le port de la ligne de commande prime. Une erreur d’ouverture laisse l’orchestration continuer.
 - **FR-002** — La page et l’instantané global exposent les tentatives actives, les relances avec délai et motif, le dernier résultat par ticket traité et son dernier événement horodaté. Les liens vers l’issue et la PR sont disponibles lorsqu’ils sont connus.
 - **FR-003** — La page et l’instantané exposent les totaux de tokens et de durée issus des métriques de l’orchestrateur, y compris la durée des tentatives actives.
 - **FR-004** — Le statut CI est celui de la dernière observation applicable au commit connu de la PR. Il est horodaté et explicitement inconnu en l’absence d’observation.

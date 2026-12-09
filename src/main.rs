@@ -11,8 +11,9 @@ use meloetta::{
     workflow::Workflow,
     workspace::Workspaces,
 };
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
 use tokio::{
+    net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::watch,
 };
@@ -93,15 +94,32 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, Codex), String>
     Ok((workspaces, tracker, agent))
 }
 
+fn dashboard_listener(
+    listener: io::Result<Option<TcpListener>>,
+) -> Option<(TcpListener, SocketAddr)> {
+    match listener.and_then(|listener| {
+        listener
+            .map(|listener| {
+                let address = listener.local_addr()?;
+                Ok((listener, address))
+            })
+            .transpose()
+    }) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(event = "dashboard_failed", %error);
+            None
+        }
+    }
+}
+
 async fn run() -> Result<(), String> {
     let Some(args) = args(std::env::args_os().skip(1))? else {
         println!("Usage: meloetta [--workflow <path>] [--port <0..65535>]");
         return Ok(());
     };
     let mut orchestrator = Orchestrator::from_workflow(args.workflow, configure)?;
-    let http = dashboard::bind(args.port.or(orchestrator.dashboard_port()))
-        .await
-        .map_err(|error| format!("cannot bind dashboard listener: {error}"))?;
+    let http = dashboard::bind(args.port.or(orchestrator.dashboard_port())).await;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let (shutdown, receiver) = watch::channel(false);
@@ -109,8 +127,7 @@ async fn run() -> Result<(), String> {
         tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
         let _ = shutdown.send(true);
     });
-    let server = if let Some(http) = http {
-        let address = http.local_addr().map_err(|error| error.to_string())?;
+    let server = if let Some((http, address)) = dashboard_listener(http) {
         let router = orchestrator.enable_dashboard().router();
         tracing::info!(event = "dashboard_listening", url = %format_args!("http://{address}"));
         Some(tokio::spawn(async move {
@@ -132,6 +149,12 @@ async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_bind_error_leaves_the_server_disabled() {
+        let error = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(dashboard_listener(Err(error)).is_none());
+    }
 
     #[tokio::test]
     async fn dashboard_is_disabled_without_a_port() {
