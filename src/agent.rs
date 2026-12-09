@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub enum Outcome {
     Completed,
     HandedOff,
+    ReviewReady,
     Transient(&'static str),
     Permanent(&'static str),
     Cancelled,
@@ -26,6 +27,13 @@ pub enum SessionEvent {
     Started {
         key: u64,
         session_id: String,
+    },
+    HandoffStarted {
+        key: u64,
+        ready: oneshot::Sender<()>,
+    },
+    HandoffFailed {
+        key: u64,
     },
     TurnCompleted {
         key: u64,

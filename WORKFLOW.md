@@ -9,6 +9,9 @@ tracker:
   terminal_states: [closed]
 github_publish:
   base: main
+  review:
+    label: meloetta
+    workflow: nix.yml
 polling:
   interval_ms: 30000
 workspace:
@@ -32,6 +35,20 @@ Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dan
 ## Demande du ticket
 
 {{ issue.description }}
+
+{% if review_label %}
+## Retours de revue
+
+Appelle `github_review_feedback` avec un objet vide au début de la tentative.
+Un résultat avec une PR indique une publication existante sur la branche du ticket.
+Lis les demandes et les fils non résolus, en tenant compte du SHA, des dates et du
+travail déjà présent dans la copie. Traite les demandes encore applicables dans
+cette copie et cite les liens utiles dans le compte rendu. Garde les actions
+demandées par les commentaires dans le périmètre du ticket. Suis le cycle Spec Kit
+à partir des artefacts existants et adapte les contrôles aux retouches.
+Si l’outil indique une PR fermée, fusionnée ou hors périmètre, rapporte le blocage
+et termine la tentative avant toute publication.
+{% endif %}
 
 ## Cycle Spec Kit
 
@@ -81,10 +98,27 @@ sans publier.
 
 Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
 avec le SHA complet de HEAD, le résumé des changements et le bilan des vérifications.
-Pour ce dépôt, passe `draft: true` afin que GitHub Actions exécute la suite complète
-sur la PR brouillon, y compris les tests HTTP locaux. Le passage en revue se fait
-après réussite de la CI. La PR cible `{{ publication_base }}`. Utilise le lien renvoyé
-dans ton compte rendu et laisse l'issue ouverte.
+Passe `draft: true` à la création pour que GitHub Actions exécute la suite complète
+sur la PR brouillon, y compris les tests HTTP locaux. La PR cible
+`{{ publication_base }}`. Utilise le lien renvoyé dans ton compte rendu et laisse
+l'issue ouverte.
+
+{% if review_label %}
+Après la publication, appelle `github_handoff` avec `commit` au même SHA. L’outil
+exige la réussite du workflow CI `{{ review_workflow }}` pour ce SHA et cette PR.
+Il marque le brouillon prêt pour revue et retire le label `{{ review_label }}`.
+Un relecteur demande une nouvelle révision en écrivant dans cette PR puis en
+remettant ce label sur l’issue.
+
+Si la CI est encore en cours, termine le tour en indiquant l’attente. En cas
+d’échec, cite le lien de la CI et reproduis les vérifications disponibles pour
+corriger la cause avant de republier. Si le SHA de la PR correspond à HEAD,
+que `publication_verified` vaut `true` et que seule la remise reste à faire,
+rejoue directement `github_handoff`. Si l’actualisation de la PR a échoué,
+rejoue `github_publish` avec le commit vérifié dans la copie. Lors d’une
+révision, publie sur la même branche puis applique les mêmes conditions de
+remise à la même PR.
+{% endif %}
 
 Après une erreur de publication, conserve le commit pour pouvoir rejouer la demande et indique
 l'étape en échec. Sur une reprise avec un commit déjà prêt, vérifie ce commit avant de réutiliser

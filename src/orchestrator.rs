@@ -23,6 +23,7 @@ struct Running {
     last_activity: Instant,
     stop: watch::Sender<bool>,
     stop_reason: Option<StopReason>,
+    handing_off: bool,
 }
 
 enum StopReason {
@@ -124,6 +125,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 let terminal = ticket
                     .as_ref()
                     .is_some_and(|ticket| self.workflow.terminal(ticket));
+                if run.handing_off && !terminal {
+                    return Ok(());
+                }
                 run.stop_reason = Some(StopReason::Withdrawn { terminal });
                 self.pending.remove(&run.ticket.id);
                 tracing::info!(event = "withdrawn", issue_id = %run.ticket.id,
@@ -176,7 +180,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let Some(run) = self
             .running
             .as_mut()
-            .filter(|run| run.stop_reason.is_none())
+            .filter(|run| run.stop_reason.is_none() && !run.handing_off)
         else {
             return;
         };
@@ -230,6 +234,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             last_activity: Instant::now(),
             stop,
             stop_reason: None,
+            handing_off: false,
         });
         tokio::spawn(async move {
             let outcome = match workspace.prepare(&ticket, &mut cancellation).await {
@@ -248,6 +253,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let key = match &event {
             SessionEvent::Activity { key }
             | SessionEvent::Started { key, .. }
+            | SessionEvent::HandoffStarted { key, .. }
+            | SessionEvent::HandoffFailed { key }
             | SessionEvent::Finished { key, .. }
             | SessionEvent::TurnCompleted { key, .. } => *key,
         };
@@ -257,6 +264,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         match event {
             SessionEvent::Activity { .. } => run.last_activity = Instant::now(),
             SessionEvent::TurnCompleted { .. } => {}
+            SessionEvent::HandoffStarted { ready, .. } => {
+                if run.stop_reason.is_none() && ready.send(()).is_ok() {
+                    run.handing_off = true;
+                }
+            }
+            SessionEvent::HandoffFailed { .. } => {
+                run.handing_off = false;
+                run.last_activity = Instant::now();
+            }
             SessionEvent::Started { session_id, .. } => {
                 tracing::info!(event = "session_started", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key, %session_id);
@@ -265,7 +281,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             SessionEvent::Finished { outcome, .. } => {
                 let run = self.running.take().expect("checked active run");
                 let outcome = match (&run.stop_reason, outcome) {
-                    (Some(StopReason::Stalled), outcome) if outcome != Outcome::HandedOff => {
+                    (Some(StopReason::Stalled), outcome)
+                        if !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady) =>
+                    {
                         Outcome::Transient("agent_stalled")
                     }
                     (_, outcome) => outcome,
@@ -297,6 +315,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     ),
                     Outcome::HandedOff | Outcome::Permanent(_) => {
                         self.blocked.insert(run.ticket.id);
+                    }
+                    Outcome::ReviewReady => {
+                        self.pending.remove(&run.ticket.id);
                     }
                     Outcome::Cancelled => {}
                 }

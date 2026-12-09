@@ -97,15 +97,22 @@ réutilisation de la PR. Meloetta actualise au besoin la section de description
 qui contient le SHA et les vérifications, en conservant les notes de revue
 ajoutées autour. Le résultat donne le lien de la PR ou l'étape en échec.
 La même demande peut être rejouée avec le commit conservé dans la copie.
-L'issue reste ouverte pour la revue. Une remise réussie suspend le routage
-de ce ticket pendant la vie du processus Meloetta. Au redémarrage, l'étiquette
-de routage décide de l'éligibilité comme pour les autres tickets.
 
-Le workflow de Meloetta ouvre une PR brouillon. GitHub Actions y exécute la suite
-complète, y compris les tests qui utilisent un socket local. Quand la CI est verte,
-la personne qui révise peut marquer la PR prête pour revue.
+Le workflow de Meloetta active `github_publish.review` avec le label de
+routage `meloetta` et le fichier de CI `nix.yml`. Pour ce mode, ajoute au jeton
+de publication les permissions `Issues: Read and write` et `Actions: Read`.
+GitHub Actions exécute la suite complète sur la PR brouillon, y compris les tests
+qui utilisent un socket local. `github_handoff` vérifie la réussite de la CI pour
+la PR et le SHA publiés, marque la PR prête pour revue, puis retire le label de
+l'issue. La copie de travail est conservée et le créneau est libéré.
 
-[Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md)
+Pour demander une révision, écris dans la PR et remets le label sur l'issue.
+Le prochain cycle éligible reprend la même copie, même après un redémarrage.
+`github_review_feedback` y fournit les revues, les commentaires et les fils
+non résolus. Une PR fermée ou fusionnée bloque la révision. Si le retrait
+du label échoue, rejoue `github_handoff` avec le même SHA.
+
+[Contrat de publication et de revue](specs/007-resume-pull-review/contracts/github-review.md)
 
 ## Publier une version
 

@@ -2,12 +2,15 @@ use super::*;
 use crate::{
     adapters::codex::Codex,
     agent::{Agent, Outcome, Run, SessionEvent},
-    workflow::CodexSettings,
+    orchestrator::Orchestrator,
+    tracker::Tracker,
+    workflow::{CodexSettings, Workflow},
+    workspace::Workspaces,
 };
 use std::{fs::File, sync::Mutex};
 use tokio::{
     io::AsyncWriteExt,
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 
 const READ_TOKEN: &str = "fake-read-access";
@@ -28,6 +31,15 @@ struct State {
     pull: Option<Value>,
     pull_after_lookup: Option<Value>,
     refresh_response: Option<Value>,
+    ci: Option<&'static str>,
+    label: bool,
+    fail_removal: bool,
+    lose_removal_reply: bool,
+    removals: usize,
+    candidate_reads: usize,
+    refresh_without_label: usize,
+    pause_removal: Option<Arc<Notify>>,
+    graphql_reads: usize,
 }
 
 struct FakeGitHub {
@@ -38,6 +50,19 @@ struct FakeGitHub {
 impl Api for FakeGitHub {
     fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_> {
         Box::pin(async move {
+            let pause = if method == Method::DELETE {
+                let mut state = self.state.lock().unwrap();
+                let pause = state.pause_removal.take();
+                if pause.is_some() {
+                    state.label = false;
+                }
+                pause
+            } else {
+                None
+            };
+            if let Some(pause) = pause {
+                pause.notified().await;
+            }
             let mut state = self.state.lock().unwrap();
             state.requests += 1;
             let mut response = match (method.as_str(), url.path()) {
@@ -49,7 +74,7 @@ impl Api for FakeGitHub {
                 }),
                 ("GET", "/repos/test/project/pulls") => {
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
-                    assert_eq!(query["state"], "open");
+                    assert!(matches!(query["state"].as_ref(), "open" | "all"));
                     assert_eq!(query["head"], "test:meloetta/GH-12");
                     let result = json!(state.pull.iter().collect::<Vec<_>>());
                     if let Some(pull) = state.pull_after_lookup.take() {
@@ -63,6 +88,91 @@ impl Api for FakeGitHub {
                     .or(state.pull.as_ref())
                     .unwrap()
                     .clone(),
+                ("POST", "/graphql") => {
+                    let payload = payload.unwrap();
+                    let query = payload["query"].as_str().unwrap();
+                    let mut scope = json!({
+                        "number": 27, "state": "OPEN", "headRefName": "meloetta/GH-12",
+                        "baseRefName": "release/stable", "repository": {"nameWithOwner": "test/project"},
+                        "headRepository": {"nameWithOwner": "test/project"},
+                        "isDraft": false, "headRefOid": git_ref(&self.remote, HEAD_BRANCH)
+                    });
+                    if query.contains("markPullRequestReadyForReview") {
+                        assert_eq!(payload["variables"]["id"], "PR_27");
+                        state.pull.as_mut().unwrap()["draft"] = json!(false);
+                        json!({"data":{"markPullRequestReadyForReview":{"pullRequest":scope}}})
+                    } else {
+                        state.graphql_reads += 1;
+                        let page = |nodes| json!({"nodes":nodes, "pageInfo":{"hasNextPage":false,"endCursor":null}});
+                        if query.contains("reviewThreads(") {
+                            let open = json!({
+                                "id": "T1", "isResolved": false, "path": "src/lib.rs",
+                                "originalLine": 12, "diffSide": "RIGHT", "isOutdated": true,
+                                "comments": {"nodes":[{"url":"https://github.com/test/project/pull/27#discussion_r1","body":"Corrige ce cas"}],
+                                    "pageInfo":{"hasNextPage":true,"endCursor":"reply-page"}}
+                            });
+                            if payload["variables"]["cursor"].is_null() {
+                                scope["reviewThreads"] = json!({"nodes":[open], "pageInfo":{"hasNextPage":true, "endCursor":"thread-page"}});
+                            } else {
+                                assert_eq!(payload["variables"]["cursor"], "thread-page");
+                                scope["reviewThreads"] = page(
+                                    json!([{"id":"T2","isResolved":true,"path":"resolved.rs"}]),
+                                );
+                            }
+                        } else if query.contains("PullRequestReviewThread") {
+                            assert_eq!(payload["variables"]["id"], "T1");
+                            assert_eq!(payload["variables"]["cursor"], "reply-page");
+                            let comments = page(
+                                json!([{"url":"https://github.com/test/project/pull/27#discussion_r2","body":"Précision"}]),
+                            );
+                            return Ok(
+                                json!({"data":{"node":{"id":"T1","isResolved":false,"pullRequest":scope,"comments":comments}}}),
+                            );
+                        } else if query.contains("reviews(") {
+                            scope["reviews"] = page(json!([
+                                {"state":"CHANGES_REQUESTED","body":"Retouche demandée","url":"https://github.com/test/project/pull/27#pullrequestreview-1"},
+                                {"state":"PENDING","body":"Brouillon privé"}
+                            ]));
+                        } else {
+                            scope["comments"] = page(
+                                json!([{"body":"Retour général","url":"https://github.com/test/project/pull/27#issuecomment-1"}]),
+                            );
+                        }
+                        json!({"data":{"repository":{"pullRequest":scope}}})
+                    }
+                }
+                ("GET", "/repos/test/project/actions/workflows/nix.yml/runs") => {
+                    let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                    assert_eq!(query["event"], "pull_request");
+                    let conclusion = state.ci.map(|ci| {
+                        if matches!(ci, "stale" | "other-pr") {
+                            "success"
+                        } else {
+                            ci
+                        }
+                    });
+                    json!({"workflow_runs": [{
+                        "id": 50, "event": "pull_request", "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+                        "conclusion": conclusion, "head_branch": "meloetta/GH-12",
+                        "head_sha": if state.ci == Some("stale") { "0".repeat(40) } else { query["head_sha"].to_string() },
+                        "pull_requests": [{"number": if state.ci == Some("other-pr") { 28 } else { 27 }}]
+                    }]})
+                }
+                ("GET", "/repos/test/project/issues/12") => json!({
+                    "id": 321, "number": 12, "state": "open",
+                    "labels": if state.label { json!([{"name":"Route"}, {"name":"Keep"}]) } else { json!([{"name":"Keep"}]) }
+                }),
+                ("DELETE", "/repos/test/project/issues/12/labels/Route") => {
+                    state.removals += 1;
+                    if std::mem::take(&mut state.fail_removal) {
+                        return Err("GitHub returned HTTP 503".into());
+                    }
+                    state.label = false;
+                    if std::mem::take(&mut state.lose_removal_reply) {
+                        return Err("GitHub request failed".into());
+                    }
+                    json!([{"name":"Keep"}])
+                }
                 ("POST", "/repos/test/project/pulls") => {
                     state.create_attempts += 1;
                     assert!(git_ref(&self.remote, HEAD_BRANCH).is_some());
@@ -93,12 +203,13 @@ impl Api for FakeGitHub {
                     assert!(body.contains(&git_ref(&self.remote, HEAD_BRANCH).unwrap()));
                     let pull = state.pull.as_mut().unwrap();
                     pull["body"] = payload["body"].clone();
-                    pull["draft"] = payload["draft"].clone();
                     pull.clone()
                 }
                 _ => panic!("unexpected GitHub request: {url}"),
             };
-            if url.path() == "/repos/test/project/pulls/27" || method == Method::POST {
+            if url.path() == "/repos/test/project/pulls/27"
+                || url.path() == "/repos/test/project/pulls" && method == Method::POST
+            {
                 response["head"]["sha"] = if state.wrong_head_on.as_ref() == Some(&method) {
                     json!("0".repeat(40))
                 } else {
@@ -110,9 +221,39 @@ impl Api for FakeGitHub {
     }
 }
 
+impl Tracker for Arc<FakeGitHub> {
+    async fn candidates(&self) -> Result<Vec<Ticket>, String> {
+        let mut state = self.state.lock().unwrap();
+        state.candidate_reads += 1;
+        Ok(vec![review_ticket(state.label)])
+    }
+
+    async fn refresh(&self, _: &Ticket) -> Result<Option<Ticket>, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.label {
+            state.refresh_without_label += 1;
+        }
+        Ok(Some(review_ticket(state.label)))
+    }
+}
+
+fn review_ticket(label: bool) -> Ticket {
+    Ticket {
+        id: "321".into(),
+        identifier: "GH-12".into(),
+        title: "Test GH-12".into(),
+        state: "open".into(),
+        native_ref: Some(json!({"number": 12})),
+        labels: if label { vec!["route".into()] } else { vec![] },
+        dispatchable: true,
+        ..Ticket::default()
+    }
+}
+
 fn pull(base: &str) -> Value {
     json!({
         "number": 27, "state": "open",
+        "node_id": "PR_27",
         "base": {"ref": base, "repo": {"full_name": "test/project"}},
         "head": {"ref": "meloetta/GH-12", "repo": {"full_name": "test/project"}}
     })
@@ -168,6 +309,38 @@ fn commit_fixture(cwd: &Path, message: &str) -> String {
     git_ref(cwd, "HEAD").unwrap()
 }
 
+fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_publish_app_server.sh"
+    );
+    let mut publisher = Publisher::new(
+        "test/project",
+        "release/stable",
+        WRITE_TOKEN.into(),
+        READ_TOKEN,
+    )
+    .unwrap();
+    if review_enabled {
+        publisher = publisher.with_review(crate::workflow::GitHubReviewSettings {
+            label: "route".into(),
+            workflow: "nix.yml".into(),
+        });
+    }
+    publisher.api = github.clone();
+    publisher.remote = github.remote.to_str().unwrap().into();
+    Codex::new(
+        CodexSettings {
+            command: format!("bash '{script}'"),
+            read_timeout_ms: 2_000,
+            turn_timeout_ms: 10_000,
+            ..CodexSettings::default()
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    )
+    .with_publisher(publisher)
+}
+
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -183,29 +356,7 @@ impl Fixture {
             remote: remote.clone(),
             state: Mutex::default(),
         });
-        let mut publisher = Publisher::new(
-            "test/project",
-            "release/stable",
-            WRITE_TOKEN.into(),
-            READ_TOKEN,
-        )
-        .unwrap();
-        publisher.api = github.clone();
-        publisher.remote = remote.to_str().unwrap().into();
-        let script = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/fake_publish_app_server.sh"
-        );
-        let agent = Codex::new(
-            CodexSettings {
-                command: format!("bash '{script}'"),
-                read_timeout_ms: 2_000,
-                turn_timeout_ms: 10_000,
-                ..CodexSettings::default()
-            },
-            "MELOETTA_TEST_SECRET".into(),
-        )
-        .with_publisher(publisher);
+        let agent = fake_app_server(&github, false);
         Self {
             temp,
             cwd,
@@ -226,6 +377,18 @@ impl Fixture {
         })
     }
 
+    fn enable_review(&mut self) {
+        self.agent = fake_app_server(&self.github, true);
+        self.github.state.lock().unwrap().label = true;
+    }
+
+    fn review_call(&self, id: u64, tool: &str, arguments: Value) -> Value {
+        let mut call = self.call(id);
+        call["params"]["tool"] = json!(tool);
+        call["params"]["arguments"] = arguments;
+        call
+    }
+
     async fn run(&self, calls: &[Value], expected: Outcome) -> Vec<Value> {
         self.run_with_stop(calls, expected, false).await
     }
@@ -239,8 +402,7 @@ impl Fixture {
         for name in ["tool-results", "protocol-received"] {
             let _ = std::fs::remove_file(self.cwd.join(name));
         }
-        let frames: String = calls.iter().map(|call| format!("{call}\n")).collect();
-        std::fs::write(self.cwd.join("tool-calls"), frames).unwrap();
+        self.write_calls(calls);
         let (stop, receiver) = watch::channel(false);
         let (events, mut received) = mpsc::unbounded_channel();
         let run = self.agent.run(
@@ -249,26 +411,24 @@ impl Fixture {
                 cwd: self.cwd.clone(),
                 prompt: "fixture".into(),
                 max_turns: if expected == Outcome::HandedOff { 2 } else { 1 },
-                ticket: Ticket {
-                    id: "321".into(),
-                    identifier: "GH-12".into(),
-                    state: "open".into(),
-                    native_ref: Some(json!({"number": 12})),
-                    ..Ticket::default()
-                },
+                ticket: review_ticket(true),
             },
             receiver,
             events,
         );
         let (result, ()) = tokio::join!(run, async {
             while let Some(event) = received.recv().await {
-                if let SessionEvent::TurnCompleted { reply, .. } = event {
-                    if stop_after_turn {
-                        stop.send(true).unwrap();
-                    } else {
-                        reply.send(Ok(())).unwrap();
+                match event {
+                    SessionEvent::HandoffStarted { ready, .. } => ready.send(()).unwrap(),
+                    SessionEvent::TurnCompleted { reply, .. } => {
+                        if stop_after_turn {
+                            stop.send(true).unwrap();
+                        } else {
+                            reply.send(Ok(())).unwrap();
+                        }
+                        return;
                     }
-                    return;
+                    _ => {}
                 }
             }
         });
@@ -295,6 +455,262 @@ impl Fixture {
             .into_iter()
             .map(|reply| reply["result"].clone())
             .collect()
+    }
+
+    fn write_calls(&self, calls: &[Value]) {
+        let frames: String = calls.iter().map(|call| format!("{call}\n")).collect();
+        std::fs::write(self.cwd.join("tool-calls"), frames).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn review_handoff_checks_ci_and_replays_label_removal() {
+    let mut fixture = Fixture::new();
+    fixture.enable_review();
+    let publish = fixture.call(7);
+    let handoff = fixture.review_call(8, "github_handoff", json!({"commit": fixture.commit}));
+    let retry = Outcome::Transient("review_handoff_pending");
+    let replies = fixture.run(&[publish, handoff.clone()], retry).await;
+    assert_eq!(replies[0]["success"], true);
+    assert!(text(&replies[1]).starts_with("ci:"));
+    for ci in ["stale", "other-pr", "failure"] {
+        fixture.github.state.lock().unwrap().ci = Some(ci);
+        let replies = fixture
+            .run(
+                &[handoff.clone()],
+                Outcome::Transient("review_handoff_pending"),
+            )
+            .await;
+        assert!(text(&replies[0]).starts_with("ci:"));
+    }
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.removals, 0);
+        state.ci = Some("success");
+        state.fail_removal = true;
+    }
+    let failed = fixture
+        .run(
+            &[handoff.clone()],
+            Outcome::Transient("review_handoff_pending"),
+        )
+        .await;
+    assert!(text(&failed[0]).starts_with("remove_label:"));
+    assert!(fixture.github.state.lock().unwrap().label);
+    assert_eq!(git_ref(&fixture.cwd, "HEAD"), Some(fixture.commit.clone()));
+    assert_eq!(
+        git_ref(&fixture.github.remote, HEAD_BRANCH),
+        Some(fixture.commit.clone())
+    );
+    fixture.github.state.lock().unwrap().lose_removal_reply = true;
+    for _ in 0..2 {
+        let replies = fixture.run(&[handoff.clone()], Outcome::ReviewReady).await;
+        assert_eq!(text(&replies[0]), "https://github.com/test/project/pull/27");
+    }
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.removals, 2);
+    assert!(!state.label);
+}
+
+#[tokio::test]
+async fn review_rejects_closed_merged_or_out_of_scope_pulls_before_feedback_or_push() {
+    let mut fixture = Fixture::new();
+    fixture.enable_review();
+    fixture
+        .run(
+            &[fixture.call(7)],
+            Outcome::Transient("review_handoff_pending"),
+        )
+        .await;
+    let initial = fixture.commit.clone();
+    fixture.commit = commit_fixture(&fixture.cwd, "unpublished change");
+    for (pull, reason) in [
+        ("state", json!("closed"), "closed or merged"),
+        ("state", json!("closed"), "closed or merged"),
+        (
+            "base",
+            json!({"ref":"other", "repo":{"full_name":"test/project"}}),
+            "outside",
+        ),
+        (
+            "head",
+            json!({"ref":"another-ticket", "repo":{"full_name":"test/project"}}),
+            "outside",
+        ),
+        (
+            "head",
+            json!({"ref":"meloetta/GH-12", "repo":{"full_name":"other/project"}}),
+            "outside",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (field, value, reason))| {
+        let mut pull = pull("release/stable");
+        pull[field] = value;
+        if index == 1 {
+            pull["merged_at"] = json!("2026-12-09T12:00:00Z");
+        }
+        (pull, reason)
+    }) {
+        fixture.github.state.lock().unwrap().pull = Some(pull);
+        let replies = fixture
+            .run(
+                &[
+                    fixture.review_call(8, "github_review_feedback", json!({})),
+                    fixture.call(9),
+                ],
+                Outcome::Transient("review_feedback_failed"),
+            )
+            .await;
+        for reply in replies {
+            assert_eq!(reply["success"], false);
+            assert!(text(&reply).contains(reason));
+        }
+        assert_eq!(
+            git_ref(&fixture.github.remote, HEAD_BRANCH),
+            Some(initial.clone())
+        );
+    }
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.graphql_reads, 0);
+}
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(8), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("review cycle stalled");
+}
+
+#[tokio::test]
+async fn review_cycle_reuses_the_copy_and_pull_with_or_without_restart() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new();
+        let root = fixture.temp.path().join("copies");
+        let workspaces = Workspaces::new(&root, &fixture.cwd).unwrap();
+        fixture.cwd = workspaces
+            .prepare(&review_ticket(true), &mut watch::channel(false).1)
+            .await
+            .unwrap();
+        std::fs::write(fixture.cwd.join("keep-me"), "same workspace").unwrap();
+        let start = || {
+            let workflow = Workflow::parse(
+                "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [route]\nworkspace:\n  root: /unused\n  source: /unused\npolling:\n  interval_ms: 20\nagent:\n  max_turns: 1\n---\nfixture",
+            ).unwrap();
+            let (shutdown, receiver) = watch::channel(false);
+            let runner = Orchestrator::new(
+                workflow,
+                workspaces.clone(),
+                fixture.github.clone(),
+                fake_app_server(&fixture.github, true),
+            );
+            (shutdown, tokio::spawn(runner.run(receiver)))
+        };
+        let pause = Arc::new(Notify::new());
+        {
+            let mut state = fixture.github.state.lock().unwrap();
+            state.ci = Some("success");
+            state.label = true;
+            state.pause_removal = Some(pause.clone());
+        }
+        let calls = |id, commit: &str| {
+            let mut publish = fixture.call(id + 1);
+            publish["params"]["arguments"]["commit"] = json!(commit);
+            publish["params"]["arguments"]["draft"] = json!(true);
+            [
+                fixture.review_call(id, "github_review_feedback", json!({})),
+                publish,
+                fixture.review_call(id + 2, "github_handoff", json!({"commit":commit})),
+            ]
+        };
+        fixture.write_calls(&calls(7, &fixture.commit));
+        let (mut stop, mut running) = start();
+        until(|| fixture.github.state.lock().unwrap().refresh_without_label >= 2).await;
+        let transcript = fixture.cwd.join("protocol-received");
+        let launches = || {
+            std::fs::read_to_string(&transcript)
+                .unwrap_or_default()
+                .matches("\"method\":\"thread/start\"")
+                .count()
+        };
+        assert_eq!(launches(), 1);
+        assert!(fixture.cwd.join("keep-me").is_file());
+        pause.notify_one();
+        until(|| fixture.github.state.lock().unwrap().candidate_reads > 1).await;
+
+        if restart {
+            stop.send(true).unwrap();
+            running.await.unwrap();
+            let candidate_reads = fixture.github.state.lock().unwrap().candidate_reads;
+            (stop, running) = start();
+            until(|| fixture.github.state.lock().unwrap().candidate_reads >= candidate_reads + 2)
+                .await;
+            assert_eq!(launches(), 1);
+        }
+        let revision = commit_fixture(&fixture.cwd, "review requested a change");
+        fixture.write_calls(&calls(17, &revision));
+        fixture.github.state.lock().unwrap().label = true;
+        until(|| {
+            std::fs::read_to_string(fixture.cwd.join("tool-results"))
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.contains("\"id\":19"))
+        })
+        .await;
+        stop.send(true).unwrap();
+        running.await.unwrap();
+        assert_eq!(launches(), 2);
+        let protocol = std::fs::read_to_string(transcript).unwrap();
+        for tool in ["github_review_feedback", "github_handoff"] {
+            assert!(protocol.contains(&format!("\"name\":\"{tool}\"")));
+        }
+        let results: Vec<Value> = std::fs::read_to_string(fixture.cwd.join("tool-results"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(results.len(), 6);
+        assert!(
+            results
+                .iter()
+                .all(|result| result["result"]["success"] == true),
+            "{results:?}"
+        );
+        let first: Value = serde_json::from_str(text(&results[0]["result"])).unwrap();
+        assert!(first["pull_request"].is_null());
+        let feedback: Value = serde_json::from_str(text(&results[3]["result"])).unwrap();
+        assert_eq!(
+            feedback["pull_request"],
+            "https://github.com/test/project/pull/27"
+        );
+        assert_eq!(feedback["publication_verified"], true);
+        assert_eq!(feedback["reviews"].as_array().unwrap().len(), 1);
+        assert!(
+            feedback["reviews"][0]["url"]
+                .as_str()
+                .unwrap()
+                .contains("#pullrequestreview-")
+        );
+        assert_eq!(feedback["comments"][0]["body"], "Retour général");
+        let threads = feedback["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0]["path"], "src/lib.rs");
+        assert_eq!(threads[0]["originalLine"], 12);
+        assert_eq!(threads[0]["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(text(&results[2]["result"]), text(&results[5]["result"]));
+        assert!(fixture.cwd.join("keep-me").is_file());
+        assert_eq!(git_ref(&fixture.github.remote, HEAD_BRANCH), Some(revision));
+        let state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.create_attempts, 1);
+        assert_eq!(state.removals, 2);
+        assert!(!state.label);
+        assert_eq!(state.pull.as_ref().unwrap()["draft"], false);
     }
 }
 
