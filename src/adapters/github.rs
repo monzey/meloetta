@@ -148,11 +148,16 @@ impl GitHub {
 }
 
 impl Tracker for GitHub {
-    async fn candidates(&self) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
+        let state = match states {
+            [] => return Ok(Vec::new()),
+            [state] => state.as_str(),
+            _ => "all",
+        };
         let mut first = self.issues.clone();
         first
             .query_pairs_mut()
-            .extend_pairs([("state", "open"), ("per_page", "100")]);
+            .extend_pairs([("state", state), ("per_page", "100")]);
         let mut next = Some(first);
         let mut seen = HashSet::new();
         let mut result = Vec::new();
@@ -167,7 +172,9 @@ impl Tracker for GitHub {
                 .await
                 .map_err(|_| "invalid GitHub issue page")?;
             for issue in page {
-                if let Some(ticket) = Self::normalize(issue)? {
+                if let Some(ticket) = Self::normalize(issue)?
+                    && states.contains(&normalized(&ticket.state))
+                {
                     result.push(ticket);
                 }
             }

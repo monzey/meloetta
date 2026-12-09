@@ -193,6 +193,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut shutdown) => return,
+            _ = self.cleanup_terminal_workspaces() => {}
+        }
         let mut ticks = time::interval(self.workflow.poll_interval());
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut dispatch_allowed = true;
@@ -296,7 +301,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if !dispatch_allowed {
             return;
         }
-        match self.tracker.candidates().await {
+        match self
+            .tracker
+            .issues_by_states(&self.workflow.settings.tracker.active_states)
+            .await
+        {
             Ok(tickets) => {
                 let mut candidates: Vec<_> = tickets
                     .into_iter()
@@ -509,6 +518,23 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Outcome::Cancelled => {}
                 }
             }
+        }
+    }
+
+    async fn cleanup_terminal_workspaces(&mut self) {
+        match self
+            .tracker
+            .issues_by_states(&self.workflow.settings.tracker.terminal_states)
+            .await
+        {
+            Ok(tickets) => {
+                for ticket in tickets {
+                    if self.workflow.terminal(&ticket) {
+                        self.cleanup(&ticket, self.workspaces.clone());
+                    }
+                }
+            }
+            Err(reason) => tracing::warn!(event = "startup_terminal_read_failed", %reason),
         }
     }
 

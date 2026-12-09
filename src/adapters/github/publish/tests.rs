@@ -222,7 +222,10 @@ impl Api for FakeGitHub {
 }
 
 impl Tracker for Arc<FakeGitHub> {
-    async fn candidates(&self) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
+        if !states.iter().any(|state| state == "open") {
+            return Ok(Vec::new());
+        }
         let mut state = self.state.lock().unwrap();
         state.candidate_reads += 1;
         Ok(vec![review_ticket(state.label)])
