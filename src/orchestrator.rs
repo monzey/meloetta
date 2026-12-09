@@ -148,6 +148,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut dispatch_allowed = true;
         loop {
+            // An overdue retry would wake the loop continuously until a poll validates the workflow.
             let due = if dispatch_allowed {
                 self.pending.values().map(|retry| retry.due).min()
             } else {
