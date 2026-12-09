@@ -41,7 +41,7 @@
 
 - [X] T012 [P] Documenter le lancement et la portée des observations dans `README.md`.
 - [X] T013 [P] Configurer le build frontend et son emballage dans `package.nix`, `.github/workflows/nix.yml` et `.github/workflows/release.yml`.
-- [ ] T014 Valider le contrat, la compilation et les tests décrits dans `specs/011-live-dashboard/quickstart.md`.
+- [X] T014 Valider le contrat, la compilation et les tests décrits dans `specs/011-live-dashboard/quickstart.md`.
 - [X] T015 Couvrir dans `src/main.rs` le traitement d’une erreur d’ouverture et préserver le démarrage de l’orchestrateur. Documenter le comportement dans `README.md` et `specs/011-live-dashboard/contracts/dashboard.md`.
 - [X] T016 Vérifier dans `tests/orchestration.rs` que le statut CI reste visible pendant une relance et redevient inconnu au changement de SHA.
 
@@ -50,3 +50,5 @@
 La projection commune dépend de la préparation. US1 donne une vue exploitable de l’activité. US2 et US3 enrichissent la même vue et se valident séparément. US4 ajoute l’écoute et s’intègre après les routes. Les validations de port et de reconnexion peuvent être préparées sur des fichiers distincts. Documentation et intégration de build sont indépendantes après stabilisation des commandes.
 
 Les corrections T015 et T016 précèdent la validation finale T014.
+
+La compilation et les tests du frontend ainsi que les tests Cargo hors `github_contract` ont réussi localement. `github_contract` reste à vérifier en CI, car le bac à sable refuse l’ouverture d’un socket TCP local.
