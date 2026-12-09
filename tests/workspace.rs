@@ -2,8 +2,15 @@ use meloetta::{
     tracker::Ticket,
     workspace::{Workspaces, key},
 };
-use std::{os::unix::fs::symlink, path::Path, process::Command};
-use tokio::sync::watch;
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+use tokio::{process::Command as AsyncCommand, sync::watch, time};
 
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -19,23 +26,11 @@ fn git(path: &Path, args: &[&str]) {
     );
 }
 
-#[test]
-fn unsafe_identifiers_get_distinct_confined_paths() {
-    assert_ne!(key("a/b"), key("a_b"));
-    assert_ne!(key("a:b"), key("a/b"));
-    assert!(!key("../").contains('/'));
-    assert_ne!(key(".."), "..");
-    assert_ne!(key(".meloetta-cleanup-A"), ".meloetta-cleanup-A");
-}
-
-#[tokio::test]
-async fn refuses_symlinks_and_leaves_no_ready_copy_after_clone_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source");
-    std::fs::create_dir(&source).unwrap();
-    git(&source, &["init", "-q"]);
+fn init_source(source: &Path) {
+    fs::create_dir(source).unwrap();
+    git(source, &["init", "-q"]);
     git(
-        &source,
+        source,
         &[
             "-c",
             "user.name=Test",
@@ -49,6 +44,228 @@ async fn refuses_symlinks_and_leaves_no_ready_copy_after_clone_failure() {
             "test",
         ],
     );
+}
+
+fn write_workflow(path: &Path, root: &str, source: &str) {
+    let root = serde_json::to_string(root).unwrap();
+    let source = serde_json::to_string(source).unwrap();
+    fs::write(
+        path,
+        format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_TEST_TRACKER_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {root}\n  source: {source}\n---\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn meloetta(cwd: &Path, workflow_path: Option<&Path>) -> AsyncCommand {
+    let mut command = AsyncCommand::new(env!("CARGO_BIN_EXE_meloetta"));
+    command
+        .current_dir(cwd)
+        .env("MELOETTA_TEST_TRACKER_TOKEN", "test-token")
+        .env("HTTPS_PROXY", "http://127.0.0.1:0")
+        .env_remove("https_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .kill_on_drop(true);
+    if let Some(path) = workflow_path {
+        command.arg("--workflow").arg(path);
+    }
+    command
+}
+
+async fn assert_root_created(command: &mut AsyncCommand, root: &Path) {
+    let mut child = command.spawn().unwrap();
+    time::timeout(Duration::from_secs(3), async {
+        while !root.is_dir() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Meloetta exited before creating {}",
+                root.display()
+            );
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Meloetta did not create {}", root.display()));
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn cli_resolves_relative_roots_from_the_selected_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("launch");
+    let config = dir.path().join("config");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(&config).unwrap();
+    init_source(&cwd.join("source"));
+
+    let workflow_path = config.join("WORKFLOW.md");
+    for (path, root) in [
+        (Path::new("../config/WORKFLOW.md"), "relative-selection"),
+        (workflow_path.as_path(), "absolute-selection"),
+    ] {
+        write_workflow(&workflow_path, root, "source");
+        assert_root_created(&mut meloetta(&cwd, Some(path)), &config.join(root)).await;
+        assert!(!cwd.join(root).exists());
+    }
+
+    write_workflow(&cwd.join("WORKFLOW.md"), "default-selection", "source");
+    assert_root_created(&mut meloetta(&cwd, None), &cwd.join("default-selection")).await;
+
+    let absolute = dir.path().join("absolute-root");
+    write_workflow(&workflow_path, absolute.to_str().unwrap(), "source");
+    assert_root_created(&mut meloetta(&cwd, Some(&workflow_path)), &absolute).await;
+}
+
+#[tokio::test]
+async fn cli_expands_local_workspace_paths_before_anchoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("launch");
+    let config = dir.path().join("config");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(&config).unwrap();
+    init_source(&cwd.join("source"));
+    let workflow_path = config.join("WORKFLOW.md");
+
+    for (root, source, variable, expected) in [
+        (
+            "~/tilde-root",
+            "~/source",
+            cwd.as_os_str(),
+            cwd.join("tilde-root"),
+        ),
+        (
+            "$MELOETTA_TEST_PATH/absolute-root",
+            "$MELOETTA_TEST_PATH/source",
+            cwd.as_os_str(),
+            cwd.join("absolute-root"),
+        ),
+        (
+            "$MELOETTA_TEST_PATH/expanded-home",
+            "$MELOETTA_TEST_PATH/source",
+            OsStr::new("~"),
+            cwd.join("expanded-home"),
+        ),
+        (
+            "$MELOETTA_TEST_PATH/$MELOETTA_TEST_DIRECTORY",
+            "source",
+            OsStr::new("relative-base"),
+            config.join("relative-base/copies"),
+        ),
+    ] {
+        write_workflow(&workflow_path, root, source);
+        let mut command = meloetta(&cwd, Some(&workflow_path));
+        command
+            .env("HOME", &cwd)
+            .env("MELOETTA_TEST_PATH", variable)
+            .env("MELOETTA_TEST_DIRECTORY", "copies");
+        assert_root_created(&mut command, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn cli_rejects_missing_references_and_unsafe_expanded_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let config = cwd.join("config");
+    let source = cwd.join("source");
+    fs::create_dir(&config).unwrap();
+    init_source(&source);
+    symlink(cwd, config.join("link")).unwrap();
+    let shared = config.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
+    let workflow_path = config.join("WORKFLOW.md");
+
+    for (root, repository, variable, reason) in [
+        (
+            "",
+            "source",
+            None,
+            "workspace.root requires a nonempty path",
+        ),
+        (
+            "copies",
+            "",
+            None,
+            "workspace.source requires a nonempty path",
+        ),
+        (
+            "$MELOETTA_TEST_PATH",
+            "source",
+            None,
+            "workspace.root references unset or empty",
+        ),
+        (
+            "copies",
+            "$MELOETTA_TEST_PATH",
+            Some(""),
+            "workspace.source references unset or empty",
+        ),
+        (
+            "$MELOETTA_TEST_PATH",
+            "source",
+            Some("nested/../escaped"),
+            "workspace root contains a parent component",
+        ),
+        (
+            "$MELOETTA_TEST_PATH",
+            "source",
+            Some("link/escaped"),
+            "symlink in workspace path",
+        ),
+        (
+            "$MELOETTA_TEST_PATH/nested",
+            "source",
+            Some(source.to_str().unwrap()),
+            "workspace root overlaps source",
+        ),
+        (
+            "$MELOETTA_TEST_PATH",
+            "source",
+            Some("shared"),
+            "workspace root is writable by other users",
+        ),
+    ] {
+        write_workflow(&workflow_path, root, repository);
+        let mut command = meloetta(cwd, Some(&workflow_path));
+        if let Some(value) = variable {
+            command.env("MELOETTA_TEST_PATH", value);
+        } else {
+            command.env_remove("MELOETTA_TEST_PATH");
+        }
+        let output = time::timeout(Duration::from_secs(3), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("Meloetta started despite the expected error: {reason}"))
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+
+    assert!(!config.join("copies").exists());
+    assert!(!cwd.join("escaped").exists());
+    assert!(!config.join("escaped").exists());
+    assert!(!source.join("nested").exists());
+}
+
+#[test]
+fn unsafe_identifiers_get_distinct_confined_paths() {
+    assert_ne!(key("a/b"), key("a_b"));
+    assert_ne!(key("a:b"), key("a/b"));
+    assert!(!key("../").contains('/'));
+    assert_ne!(key(".."), "..");
+    assert_ne!(key(".meloetta-cleanup-A"), ".meloetta-cleanup-A");
+}
+
+#[tokio::test]
+async fn refuses_symlinks_and_leaves_no_ready_copy_after_clone_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
     let root = dir.path().join("copies");
     let workspaces = Workspaces::new(&root, &source).unwrap();
     let ticket = Ticket {

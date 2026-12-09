@@ -1,6 +1,33 @@
 use meloetta::{tracker::Ticket, workflow::Workflow};
+use std::{fs, os::unix::fs::symlink};
 
 const CONFIG: &str = "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [Meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\n---\n";
+
+#[test]
+fn loaded_root_is_relative_to_the_selected_workflow_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let config_dir = base.join("config");
+    fs::create_dir(&config_dir).unwrap();
+    let workflow_path = config_dir.join("WORKFLOW.md");
+    let command = "env BASE=~/bin $CODEX_COMMAND";
+    let config = CONFIG.replace("/tmp/copies", "copies").replace(
+        "workspace:",
+        &format!("codex:\n  command: {command}\nworkspace:"),
+    );
+    fs::write(&workflow_path, config).unwrap();
+    let alias = base.join("WORKFLOW.md");
+    symlink(&workflow_path, &alias).unwrap();
+
+    for (path, expected) in [
+        (workflow_path, config_dir.join("copies")),
+        (alias, base.join("copies")),
+    ] {
+        let workflow = Workflow::load(&path).unwrap();
+        assert_eq!(workflow.settings.workspace.root, expected);
+        assert_eq!(workflow.settings.codex.command, command);
+    }
+}
 
 #[test]
 fn template_renders_ticket_and_rejects_unknown_variables() {
