@@ -3,9 +3,12 @@ use crate::workflow::AgentKind;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
+
+pub const MAX_ACTIVITY_SUMMARY_CHARS: usize = 200;
+pub const MAX_TURN_SUMMARY_CHARS: usize = 2_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -119,9 +122,264 @@ pub struct ReviewCheck {
     pub outcome: ReviewOutcome,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Command,
+    File,
+    Tool,
+    Message,
+    Thinking,
+    Lifecycle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ActivityStep {
+    pub kind: ActivityKind,
+    pub summary: String,
+    pub status: Option<ActivityStatus>,
+    pub at: String,
+}
+
+impl ActivityStep {
+    pub fn new(kind: ActivityKind, summary: &str, status: Option<ActivityStatus>) -> Option<Self> {
+        let summary = sanitize_summary(summary, MAX_ACTIVITY_SUMMARY_CHARS)?;
+        Some(Self {
+            kind,
+            summary,
+            status,
+            at: now_rfc3339(),
+        })
+    }
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("UTC timestamp in RFC 3339 range")
+}
+
+pub fn sanitize_summary(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let cleaned = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let redacted = redact_secrets(&cleaned);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, max_chars))
+}
+
+pub fn sanitize_turn_summary(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = Vec::new();
+    for line in normalized.lines() {
+        let cleaned = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect::<String>();
+        let redacted = redact_secrets(&cleaned);
+        lines.push(redacted.trim_end().to_owned());
+    }
+    let joined = lines.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_TURN_SUMMARY_CHARS))
+}
+
+pub fn relative_path_summary(raw: &str, cwd: Option<&Path>) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let normalized = if path.is_absolute() {
+        let stripped = cwd.and_then(|root| {
+            path.strip_prefix(root).ok().or_else(|| {
+                root.canonicalize()
+                    .ok()
+                    .and_then(|canonical| path.strip_prefix(&canonical).ok())
+            })
+        });
+        match stripped {
+            Some(rel) => rel.to_string_lossy().into_owned(),
+            None => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())?,
+        }
+    } else {
+        let mut s = trimmed;
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        if Path::new(s)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            Path::new(s)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())?
+        } else {
+            s.to_owned()
+        }
+    };
+    sanitize_summary(&normalized, MAX_ACTIVITY_SUMMARY_CHARS)
+}
+
+pub(crate) fn extract_agent_tool_name(command: &str) -> Option<&'static str> {
+    if !command.contains("agent-tool") {
+        return None;
+    }
+    [
+        "github_publish",
+        "github_handoff",
+        "github_review_feedback",
+    ]
+    .into_iter()
+    .find(|tool| command.contains(tool))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".into();
+    }
+    let prefix: String = text.chars().take(max_chars - 1).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn redact_secrets(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut redact_next_word = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            output.push(ch);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if next_ch.is_whitespace() {
+                break;
+            }
+            end = next_idx + next_ch.len_utf8();
+            chars.next();
+        }
+        let token = &text[start..end];
+        if redact_next_word {
+            output.push_str("[REDACTED]");
+            redact_next_word = false;
+            continue;
+        }
+        let stripped = token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+        });
+        if stripped.eq_ignore_ascii_case("bearer")
+            || stripped.eq_ignore_ascii_case("basic")
+            || stripped.eq_ignore_ascii_case("authorization:")
+        {
+            output.push_str(token);
+            if stripped.eq_ignore_ascii_case("bearer") || stripped.eq_ignore_ascii_case("basic") {
+                redact_next_word = true;
+            }
+            continue;
+        }
+        output.push_str(&redact_token(token));
+    }
+    output
+}
+
+fn redact_token(token: &str) -> String {
+    // URLs with embedded userinfo (e.g. https://user:secret@host/path)
+    if let Some(scheme_pos) = token.find("://") {
+        let rest = &token[scheme_pos + 3..];
+        let path_start = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..path_start];
+        if let Some(at_pos) = authority.rfind('@') {
+            let prefix = &token[..scheme_pos + 3];
+            let suffix = &rest[at_pos..];
+            return format!("{prefix}[REDACTED]{suffix}");
+        }
+    }
+
+    // KEY=VALUE or --flag=VALUE assignments with sensitive key names
+    if let Some(eq_pos) = token.find('=') {
+        let key = &token[..eq_pos];
+        let value = &token[eq_pos + 1..];
+        if !value.is_empty() && is_sensitive_key(key) {
+            return format!("{key}=[REDACTED]");
+        }
+    }
+
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+    });
+    if is_known_secret_value(trimmed) {
+        return "[REDACTED]".into();
+    }
+
+    token.to_owned()
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let upper = key.trim_start_matches(['-', '\'', '"']).to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "API-KEY",
+        "AUTH",
+        "CREDENTIAL",
+        "COOKIE",
+        "PRIVATE_KEY",
+        "PRIVATE-KEY",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+fn is_known_secret_value(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "xai-",
+        "AKIA",
+    ];
+    PREFIXES
+        .iter()
+        .any(|prefix| value.starts_with(prefix) && value.len() >= prefix.len() + 6)
+}
+
 pub enum SessionEvent {
     Activity {
         key: u64,
+        step: Option<ActivityStep>,
+        turn_summary: Option<String>,
     },
     Started {
         key: u64,
@@ -158,6 +416,32 @@ pub enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    pub fn activity(key: u64) -> Self {
+        Self::Activity {
+            key,
+            step: None,
+            turn_summary: None,
+        }
+    }
+
+    pub fn activity_step(key: u64, step: ActivityStep) -> Self {
+        Self::Activity {
+            key,
+            step: Some(step),
+            turn_summary: None,
+        }
+    }
+
+    pub fn activity_summary(key: u64, step: Option<ActivityStep>, turn_summary: String) -> Self {
+        Self::Activity {
+            key,
+            step,
+            turn_summary: Some(turn_summary),
+        }
+    }
+}
+
 pub trait Agent {
     fn supports_publication(&self, _kind: AgentKind) -> bool {
         false
@@ -178,4 +462,76 @@ pub trait Agent {
         stop: watch::Receiver<bool>,
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> impl Future<Output = Outcome> + Send + 'static;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_summary_normalizes_truncates_utf8_and_redacts_secrets() {
+        let input = "  MELOETTA_GITHUB_TOKEN=ghp_1234567890abcdef curl -H 'Authorization: Bearer secret_jwt_token' https://alice:topsecret@example.com/repo   cargo\ttest\n--locked  ";
+        let summary = sanitize_summary(input, MAX_ACTIVITY_SUMMARY_CHARS).unwrap();
+        assert!(!summary.contains("ghp_1234567890abcdef"));
+        assert!(!summary.contains("secret_jwt_token"));
+        assert!(!summary.contains("topsecret"));
+        assert!(summary.contains("MELOETTA_GITHUB_TOKEN=[REDACTED]"));
+        assert!(summary.contains("Bearer [REDACTED]"));
+        assert!(summary.contains("https://[REDACTED]@example.com/repo"));
+        assert!(summary.contains("cargo test --locked"));
+
+        let long = "é".repeat(250);
+        let truncated = sanitize_summary(&long, MAX_ACTIVITY_SUMMARY_CHARS).unwrap();
+        assert_eq!(truncated.chars().count(), MAX_ACTIVITY_SUMMARY_CHARS);
+        assert!(truncated.ends_with('…'));
+
+        assert_eq!(sanitize_summary("   \n\t  ", MAX_ACTIVITY_SUMMARY_CHARS), None);
+    }
+
+    #[test]
+    fn sanitize_turn_summary_preserves_lines_redacts_and_bounds_length() {
+        let input = "Ligne 1\r\nAPI_KEY=sk-1234567890abcdef\r\nLigne 3";
+        let sanitized = sanitize_turn_summary(input).unwrap();
+        assert_eq!(sanitized, "Ligne 1\nAPI_KEY=[REDACTED]\nLigne 3");
+
+        let huge = "a".repeat(MAX_TURN_SUMMARY_CHARS + 500);
+        let bounded = sanitize_turn_summary(&huge).unwrap();
+        assert_eq!(bounded.chars().count(), MAX_TURN_SUMMARY_CHARS);
+        assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn relative_path_summary_strips_workspace_and_hides_external_paths() {
+        let cwd = Path::new("/tmp/workspaces/GH-40");
+        assert_eq!(
+            relative_path_summary("/tmp/workspaces/GH-40/src/dashboard.rs", Some(cwd)).as_deref(),
+            Some("src/dashboard.rs")
+        );
+        assert_eq!(
+            relative_path_summary("./src/orchestrator.rs", Some(cwd)).as_deref(),
+            Some("src/orchestrator.rs")
+        );
+        assert_eq!(
+            relative_path_summary("/etc/shadow", Some(cwd)).as_deref(),
+            Some("shadow")
+        );
+        assert_eq!(
+            relative_path_summary("../../secrets/key.pem", Some(cwd)).as_deref(),
+            Some("key.pem")
+        );
+    }
+
+    #[test]
+    fn extract_agent_tool_name_identifies_publication_tools() {
+        assert_eq!(
+            extract_agent_tool_name(
+                "'/usr/bin/meloetta' agent-tool '/tmp/mlt-123/rpc' github_publish '{\"commit\":\"abc\"}'"
+            ),
+            Some("github_publish")
+        );
+        assert_eq!(
+            extract_agent_tool_name("cargo test --locked"),
+            None
+        );
+    }
 }

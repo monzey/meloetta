@@ -410,7 +410,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         match run.tracker.refresh(&run.ticket).await {
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
-                if ticket.url != run.ticket.url
+                if (ticket.url != run.ticket.url || ticket.title != run.ticket.title)
                     && let Some(dashboard) = &mut self.dashboard
                 {
                     dashboard.record(&ticket, "ticket_updated", None, false);
@@ -648,7 +648,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             attempt, attempt_key = key, ?agent_kind);
         let started_at = Instant::now();
         if let Some(dashboard) = &mut self.dashboard {
-            dashboard.record(&ticket, "attempt_launched", None, false);
+            dashboard.record_launch(
+                &ticket,
+                agent_kind,
+                context.resume.map(|resume| resume.from),
+                workspace.clone(),
+            );
         }
         self.running = Some(Running {
             key,
@@ -693,7 +698,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 
     fn event(&mut self, event: SessionEvent) {
         let key = match &event {
-            SessionEvent::Activity { key }
+            SessionEvent::Activity { key, .. }
             | SessionEvent::Started { key, .. }
             | SessionEvent::Metrics { key, .. }
             | SessionEvent::HandoffStarted { key, .. }
@@ -707,13 +712,21 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             return;
         };
         match event {
-            SessionEvent::Activity { .. } => {
+            SessionEvent::Activity {
+                step, turn_summary, ..
+            } => {
                 run.last_activity = Instant::now();
-                if matches!(run.agent_kind, AgentKind::Antigravity | AgentKind::Grok)
-                    && run.stop_reason.is_none()
+                if run.stop_reason.is_none()
                     && let Some(dashboard) = &mut self.dashboard
                 {
-                    dashboard.record(&run.ticket, "agent_activity", None, false);
+                    if let Some(step) = step {
+                        dashboard.record_activity(&run.ticket, step);
+                    } else if matches!(run.agent_kind, AgentKind::Antigravity | AgentKind::Grok) {
+                        dashboard.record(&run.ticket, "agent_activity", None, false);
+                    }
+                    if let Some(summary) = turn_summary {
+                        dashboard.record_turn_summary(&run.ticket, summary);
+                    }
                 }
             }
             SessionEvent::Metrics {
@@ -1073,6 +1086,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             reason = retry.reason, session_id, agent_kind = ?retry.next_agent, due_at = %retry.due_at);
         if let Some(dashboard) = &mut self.dashboard {
             dashboard.record(&retry.ticket, "retry_scheduled", Some(retry.reason), false);
+            dashboard.attach_workspace(&retry.ticket, retry.context.workspaces.clone());
         }
         self.pending.insert(retry.ticket.id.clone(), retry);
     }

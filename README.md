@@ -214,12 +214,26 @@ configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
 La page affiche les cumuls de tokens et de durée pour l’ensemble du service,
-puis par agent. Chaque tentative active affiche sa durée en direct et ses
-compteurs dès qu’ils sont disponibles. La page affiche aussi les relances et
-les derniers résultats. Pour chaque publication suivie, elle indique le dernier
-état CI observé, son horodatage et le lien du run GitHub Actions dès qu’il est
-disponible. Le suivi continue entre les tentatives. Les données sont conservées
-en mémoire jusqu’au redémarrage. [Contrat du tableau de bord](specs/016-solid-dashboard/contracts/dashboard.md) ·
+puis par agent. Chaque carte (tentatives actives, relances et derniers résultats)
+affiche le titre du ticket aux côtés de son identifiant. Chaque tentative active
+affiche sa durée en direct, ses compteurs dès qu’ils sont disponibles ainsi que
+l’action normalisée en cours (`Commande`, `Fichier`, `Outil`, `Message`,
+`Réflexion` ou `Cycle de vie`), mise à jour en direct via SSE quel que soit
+l’agent (`Codex`, `Antigravity` ou `Grok`). Pour chaque publication suivie, elle
+indique le dernier état CI observé, son horodatage et le lien du run GitHub
+Actions dès qu’il est disponible.
+
+Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
+`GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
+l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou
+de la relance, le dernier compte rendu de fin de tour borné, la timeline
+d’activité bornée aux 50 dernières étapes ainsi qu’un aperçu Git en lecture seule
+de la copie de travail (branche courante, SHA de `HEAD`, commits locaux en avance
+et fichiers modifiés en chemins relatifs ; `null` sans erreur lorsque la copie
+est absente, en préparation ou nettoyée). Aucune donnée brute d’intégration,
+variable d’environnement, jeton ou sortie brute de commande n’est exposée. Le
+suivi continue entre les tentatives et les données restent en mémoire jusqu’au
+redémarrage. [Contrat du tableau de bord](specs/018-dashboard-activity-git-detail/contracts/dashboard.md) ·
 [Suivi de la CI](specs/015-follow-pull-request-ci/contracts/ci-follow-up.md)
 
 Vite compile l’interface Solid avant son intégration aux paquets Nix et aux

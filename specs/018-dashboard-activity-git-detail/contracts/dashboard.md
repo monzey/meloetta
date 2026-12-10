@@ -1,0 +1,72 @@
+# Contrat — Fil d’activité en direct et détail Git du tableau de bord
+
+Ce contrat étend le [contrat HTTP/SSE](../../011-live-dashboard/contracts/dashboard.md) et le [contrat Solid](../../016-solid-dashboard/contracts/dashboard.md) en préservant tous les champs v1 existants.
+
+## Routes HTTP / SSE
+
+| Méthode et route | Réponse |
+| --- | --- |
+| `GET /` | Document HTML Solid compilé |
+| `GET /assets/{name}` | Ressources JavaScript et CSS embarquées |
+| `GET /api/v1/state` | Instantané global JSON (`generated_at`, `counts`, `running`, `retrying`, `issues`, `agent_totals`, `metrics_by_agent`, `codex_totals`) |
+| `GET /api/v1/events` | Flux SSE `event: state` portant le même format JSON que `GET /api/v1/state` |
+| `GET /api/v1/{issue_identifier}` | Détail JSON du ticket avec `activity`, `last_turn_summary`, `git`, `running` et `retry` (ou 404 JSON si inconnu) |
+
+## Champs ajoutés aux projections de tickets
+
+Chaque objet ticket présent dans `issues[]`, aplati dans `running[]` et `retrying[]`, ainsi que dans `GET /api/v1/{issue_identifier}`, expose :
+
+- `issue_title` (`string`) : titre courant du ticket.
+- `current_activity` (`object | null`) : dernière étape normalisée enregistrée :
+  ```json
+  {
+    "kind": "command",
+    "summary": "cargo test --locked",
+    "status": "running",
+    "at": "2026-12-10T21:00:00Z"
+  }
+  ```
+  - `kind` ∈ `{"command", "file", "tool", "message", "thinking", "lifecycle"}`
+  - `summary` : résumé court sanitizé (<= 200 caractères)
+  - `status` ∈ `{"running", "completed", "failed", null}`
+  - `at` : date UTC RFC 3339
+
+## Réponse `GET /api/v1/{issue_identifier}`
+
+En plus des champs du ticket (`issue_id`, `issue_identifier`, `issue_title`, `issue_url`, `last_event`, `last_result`, `review`, `current_activity`) et des champs `running` / `retry` existants, la réponse expose :
+
+- `activity` (`array<ActivityStep>`) : jusqu’aux 50 dernières étapes normalisées du ticket, classées de la plus ancienne à la plus récente.
+- `last_turn_summary` (`string | null`) : dernier compte rendu de fin de tour sanitizé (<= 2 000 caractères), ou `null`.
+- `git` (`object | null`) : aperçu lecture seule de la copie de travail calculé à la demande, ou `null` si la copie n’existe pas encore, est en cours de préparation, a été nettoyée ou ne peut pas être vérifiée :
+  ```json
+  {
+    "branch": "meloetta/GH-40",
+    "head_sha": "0123456789abcdef0123456789abcdef01234567",
+    "head_short_sha": "0123456",
+    "base_ref": "origin/main",
+    "commits_ahead": [
+      { "sha": "0123456", "subject": "feat(dashboard): expose live activity feed" }
+    ],
+    "commits_ahead_total": 1,
+    "files": [
+      { "path": "src/dashboard.rs", "status": "modified", "additions": 42, "deletions": 8 }
+    ],
+    "files_total": 1,
+    "dirty": true
+  }
+  ```
+
+Un ticket inconnu renvoie toujours `404 Not Found` avec `{"error":{"code":"issue_not_found","message":"Issue not found"}}`.
+
+## Garanties de sécurité et confidentialité
+
+- Aucun payload brut d’intégration, variable d’environnement, jeton, identifiant secret, chemin de socket interne ou sortie brute de commande n’est exposé sur `/api/v1/state`, `/api/v1/events` ou `/api/v1/{issue_identifier}`.
+- Les chemins de `git.files` sont strictement relatifs à la copie de travail.
+- L’inspection Git n’exécute aucun hook (`core.hooksPath=/dev/null`), ne prend aucun verrou optionnel (`GIT_OPTIONAL_LOCKS=0`), utilise un environnement vide hors `PATH` et est bornée par un délai court (3 s).
+
+## Comportement de l’interface tableau de bord
+
+- Toutes les cartes (tentatives actives, relances, derniers résultats) affichent `issue_title` aux côtés de `issue_identifier`.
+- Les cartes actives affichent en direct `current_activity` (libellé français de `kind` · `summary`, statut éventuel et horodatage).
+- Chaque carte propose un déclencheur accessible au clavier ouvrant la vue détail du ticket (`GET /api/v1/{issue_identifier}`).
+- Tant que la vue détail est ouverte, chaque événement SSE `state` déclenche un rafraîchissement non bloquant du détail du ticket sélectionné. La vue détail se ferme via son bouton ou la touche `Escape`.

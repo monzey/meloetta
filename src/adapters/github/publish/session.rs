@@ -1,5 +1,5 @@
 use super::{FEEDBACK_TOOL, HANDOFF_TOOL, Publisher, TOOL_NAME};
-use crate::agent::{Outcome, Run, SessionEvent};
+use crate::agent::{ActivityKind, ActivityStatus, ActivityStep, Outcome, Run, SessionEvent};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,6 +23,11 @@ impl PublicationSession {
             return Err("request: publication already handed off".into());
         }
         let key = run.key;
+        let emit_tool = |status: ActivityStatus| {
+            if let Some(step) = ActivityStep::new(ActivityKind::Tool, tool, Some(status)) {
+                let _ = events.send(SessionEvent::activity_step(key, step));
+            }
+        };
         let observe = |observation| {
             let _ = events.send(SessionEvent::ReviewObserved { key, observation });
         };
@@ -31,42 +36,62 @@ impl PublicationSession {
         };
         match tool {
             TOOL_NAME => {
+                emit_tool(ActivityStatus::Running);
                 self.publication_requested = true;
-                let target = publisher.publish(&run.ticket, &run.cwd, args).await?;
-                let url = target.pull_url.clone();
-                observe(target.observation(publisher.review_enabled(), None));
-                if publisher.review_enabled() {
-                    track(target);
-                    self.review_retry = Some("review_handoff_pending");
-                } else {
-                    self.handed_off = Some(Outcome::HandedOff);
+                let result = publisher.publish(&run.ticket, &run.cwd, args).await;
+                match result {
+                    Ok(target) => {
+                        emit_tool(ActivityStatus::Completed);
+                        let url = target.pull_url.clone();
+                        observe(target.observation(publisher.review_enabled(), None));
+                        if publisher.review_enabled() {
+                            track(target);
+                            self.review_retry = Some("review_handoff_pending");
+                        } else {
+                            self.handed_off = Some(Outcome::HandedOff);
+                        }
+                        Ok(url)
+                    }
+                    Err(error) => {
+                        emit_tool(ActivityStatus::Failed);
+                        Err(error)
+                    }
                 }
-                Ok(url)
             }
             FEEDBACK_TOOL if publisher.review_enabled() => {
+                emit_tool(ActivityStatus::Running);
                 let result = publisher.feedback(&run.ticket, args, observe).await;
                 if result.is_err() {
+                    emit_tool(ActivityStatus::Failed);
                     self.review_retry.get_or_insert("review_feedback_failed");
-                } else if self.review_retry == Some("review_feedback_failed") {
-                    self.review_retry = None;
+                } else {
+                    emit_tool(ActivityStatus::Completed);
+                    if self.review_retry == Some("review_feedback_failed") {
+                        self.review_retry = None;
+                    }
                 }
                 result
             }
             HANDOFF_TOOL if publisher.review_enabled() => {
+                emit_tool(ActivityStatus::Running);
                 self.publication_requested = true;
                 let (ready, acknowledged) = oneshot::channel();
-                events
+                if events
                     .send(SessionEvent::HandoffStarted { key, ready })
-                    .map_err(|_| "request: inactive attempt")?;
-                acknowledged
-                    .await
-                    .map_err(|_| "request: inactive attempt")?;
+                    .is_err()
+                    || acknowledged.await.is_err()
+                {
+                    emit_tool(ActivityStatus::Failed);
+                    return Err("request: inactive attempt".into());
+                }
                 let result = publisher
                     .handoff(&run.ticket, &run.cwd, args, track, observe)
                     .await;
                 if result.is_ok() {
+                    emit_tool(ActivityStatus::Completed);
                     self.handed_off = Some(Outcome::ReviewReady);
                 } else {
+                    emit_tool(ActivityStatus::Failed);
                     self.review_retry = Some("review_handoff_pending");
                     let _ = events.send(SessionEvent::HandoffFailed { key });
                 }

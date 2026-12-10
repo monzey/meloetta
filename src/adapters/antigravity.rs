@@ -3,7 +3,10 @@ use crate::{
         github::publish::{PublicationSession, Publisher},
         publication, resolve_executable, terminate,
     },
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+    },
     workflow::{AgentKind, AntigravitySettings},
 };
 use serde_json::{Value, json};
@@ -220,7 +223,7 @@ async fn exchange(
             message.push(b'\n');
             input.write_all(&message).await
         },
-        read_stream(stdout, run.key, events),
+        read_stream(stdout, run.key, &run.cwd, events),
         read_diagnostics(stderr),
     );
     let status = child
@@ -398,6 +401,7 @@ async fn read_diagnostics(
 async fn read_stream(
     mut stdout: impl AsyncBufRead + Unpin,
     key: u64,
+    cwd: &Path,
     events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<(), Outcome> {
     let mut buffer = Vec::new();
@@ -432,7 +436,12 @@ async fn read_stream(
                         );
                     }
                 }
-                let _ = events.send(SessionEvent::Activity { key });
+                let activity = extract_step_activity(step, cwd);
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step: activity,
+                    turn_summary: None,
+                });
                 if let Some(tokens) = token_usage(&step["usage"]) {
                     usage.step(step["step_index"].as_u64(), &tokens);
                     let _ = events.send(SessionEvent::Metrics {
@@ -446,12 +455,19 @@ async fn read_stream(
                 let result = &message["result"];
                 let error = &result["error"];
                 blocked = blocked.max(error.as_str().and_then(blockage));
+                let ok = result["status"].as_str() == Some("SUCCESS")
+                    && (error.is_null() || error.as_str() == Some(""));
                 terminal = Some(match result["status"].as_str() {
                     Some("SUCCESS") if error.is_null() || error.as_str() == Some("") => Ok(()),
                     Some("WAITING") => Err(Outcome::Permanent("antigravity_waiting_for_input")),
                     _ => Err(Outcome::Transient("antigravity_result_failed")),
                 });
-                let _ = events.send(SessionEvent::Activity { key });
+                let (activity, turn_summary) = extract_result_activity(result, ok);
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step: activity,
+                    turn_summary,
+                });
                 if let Some(usage) = token_usage(&result["usage"]) {
                     // The result already includes usage reported by individual steps.
                     let _ = events.send(SessionEvent::Metrics {
@@ -473,6 +489,191 @@ async fn read_stream(
         return Err(Outcome::Transient("antigravity_tool_failed"));
     }
     Ok(())
+}
+
+fn step_status(step: &Value) -> Option<ActivityStatus> {
+    if !step["tool_info"]["error"].is_null() {
+        return Some(ActivityStatus::Failed);
+    }
+    match step["state"]
+        .as_str()
+        .or_else(|| step["status"].as_str())
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        Some("ACTIVE" | "RUNNING" | "IN_PROGRESS" | "PENDING" | "STARTED") => {
+            Some(ActivityStatus::Running)
+        }
+        Some("DONE" | "COMPLETED" | "SUCCESS" | "FINISHED") => Some(ActivityStatus::Completed),
+        Some("ERROR" | "FAILED" | "CANCELLED") => Some(ActivityStatus::Failed),
+        _ => None,
+    }
+}
+
+fn extract_step_activity(step: &Value, cwd: &Path) -> Option<ActivityStep> {
+    let status = step_status(step);
+    let tool_info = &step["tool_info"];
+    if tool_info.is_object() {
+        let name = tool_info["name"]
+            .as_str()
+            .or_else(|| tool_info["tool_name"].as_str())
+            .or_else(|| tool_info["tool"].as_str())
+            .unwrap_or("");
+        let lower_name = name.to_ascii_lowercase();
+        let command = first_str(&[
+            &tool_info["command"],
+            &tool_info["args"]["command"],
+            &tool_info["args"]["CommandLine"],
+            &tool_info["args"]["cmd"],
+            &tool_info["input"]["command"],
+            &tool_info["input"]["CommandLine"],
+            &tool_info["parameters"]["command"],
+            &tool_info["parameters"]["CommandLine"],
+        ]);
+        let path = first_str(&[
+            &tool_info["path"],
+            &tool_info["file_path"],
+            &tool_info["target_file"],
+            &tool_info["args"]["path"],
+            &tool_info["args"]["Path"],
+            &tool_info["args"]["file_path"],
+            &tool_info["args"]["TargetFile"],
+            &tool_info["args"]["AbsolutePath"],
+            &tool_info["input"]["path"],
+            &tool_info["input"]["Path"],
+            &tool_info["input"]["file_path"],
+            &tool_info["parameters"]["path"],
+            &tool_info["parameters"]["Path"],
+        ]);
+        let error_label = tool_info["error"]["type"]
+            .as_str()
+            .or_else(|| tool_info["error"]["message"].as_str())
+            .or_else(|| tool_info["error"].as_str());
+
+        if let Some(cmd) = command {
+            if let Some(pub_tool) = extract_agent_tool_name(cmd) {
+                return ActivityStep::new(ActivityKind::Tool, pub_tool, status);
+            }
+            return ActivityStep::new(ActivityKind::Command, cmd, status);
+        }
+        if let Some(raw_path) = path
+            && let Some(rel) = relative_path_summary(raw_path, Some(cwd))
+        {
+            return ActivityStep::new(ActivityKind::File, &rel, status);
+        }
+        if is_command_tool(&lower_name) {
+            let label = first_str(&[&tool_info["summary"], &tool_info["title"]]).unwrap_or(name);
+            return ActivityStep::new(ActivityKind::Command, label, status);
+        }
+        if is_file_tool(&lower_name) {
+            let label = first_str(&[&tool_info["summary"], &tool_info["title"]]).unwrap_or(name);
+            return ActivityStep::new(ActivityKind::File, label, status);
+        }
+        if !name.is_empty() {
+            let label = match error_label {
+                Some(err) if !err.trim().is_empty() => format!("{name} — {err}"),
+                _ => name.to_owned(),
+            };
+            return ActivityStep::new(ActivityKind::Tool, &label, status);
+        }
+        if let Some(err) = error_label {
+            return ActivityStep::new(ActivityKind::Tool, err, Some(ActivityStatus::Failed));
+        }
+    }
+
+    let step_type = step["step_type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match step_type.as_str() {
+        "thinking" | "thought" | "reasoning" => {
+            let text = first_str(&[&step["summary"], &step["text"], &step["thought"]])
+                .unwrap_or("Réflexion");
+            ActivityStep::new(ActivityKind::Thinking, text, status)
+        }
+        "message" | "assistant" | "response" | "text" => {
+            let text = first_str(&[&step["text"], &step["message"], &step["summary"]])?;
+            ActivityStep::new(ActivityKind::Message, text, status)
+        }
+        "command" => {
+            let cmd = first_str(&[&step["command"], &step["summary"]])?;
+            if let Some(pub_tool) = extract_agent_tool_name(cmd) {
+                return ActivityStep::new(ActivityKind::Tool, pub_tool, status);
+            }
+            ActivityStep::new(ActivityKind::Command, cmd, status)
+        }
+        "file" => {
+            let raw_path = first_str(&[&step["path"], &step["file"], &step["summary"]])?;
+            let rel = relative_path_summary(raw_path, Some(cwd))?;
+            ActivityStep::new(ActivityKind::File, &rel, status)
+        }
+        _ => {
+            let text = first_str(&[&step["summary"], &step["title"]])?;
+            ActivityStep::new(ActivityKind::Tool, text, status)
+        }
+    }
+}
+
+fn extract_result_activity(result: &Value, ok: bool) -> (Option<ActivityStep>, Option<String>) {
+    let text = first_str(&[
+        &result["summary"],
+        &result["response"],
+        &result["text"],
+        &result["message"],
+        &result["output"],
+        &result["content"],
+    ]);
+    let status = if ok {
+        ActivityStatus::Completed
+    } else {
+        ActivityStatus::Failed
+    };
+    if let Some(text) = text {
+        let step = ActivityStep::new(ActivityKind::Message, text, Some(status));
+        let summary = sanitize_turn_summary(text);
+        return (step, summary);
+    }
+    if !ok
+        && let Some(err) = result["error"].as_str()
+        && !err.trim().is_empty()
+    {
+        return (
+            ActivityStep::new(ActivityKind::Lifecycle, err, Some(ActivityStatus::Failed)),
+            None,
+        );
+    }
+    (None, None)
+}
+
+fn first_str<'a>(values: &[&'a Value]) -> Option<&'a str> {
+    values
+        .iter()
+        .find_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn is_command_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "run_command" | "shell" | "bash" | "exec" | "terminal" | "execute_command" | "command"
+    )
+}
+
+fn is_file_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "view_file"
+            | "write_file"
+            | "write_to_file"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "create_file"
+            | "delete_file"
+            | "grep_search"
+            | "find_by_name"
+            | "list_dir"
+    )
 }
 
 fn token_usage(usage: &Value) -> Option<TokenUsage> {

@@ -107,6 +107,15 @@ case "$scenario" in
         printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"grok-test-1","usage":{"output_tokens":0,"total_tokens":25}}'
         exit 0
         ;;
+    activity)
+        printf '%s\n' \
+            '{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test --locked XAI_API_KEY=xai-secret123456"}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"editToolCall":{"args":{"path":"'"$actual_cwd"'/src/dashboard.rs"}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{"shellToolCall":{"args":{"command":"'\''/usr/bin/meloetta'\'' agent-tool '\''/tmp/mlt-secret/rpc'\'' github_handoff '\''{}'\''"}}},"session_id":"grok-test-1"}' \
+            '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Modifications terminées"}]},"session_id":"grok-test-1"}' \
+            '{"type":"result","subtype":"success","is_error":false,"result":"Tour Grok réussi.","session_id":"grok-test-1"}'
+        exit 0
+        ;;
     success)
         printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}},"session_id":"grok-test-1"}'
         printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"},"result":{"failure":{"command":"cargo test","exitCode":1,"stdout":"1 failed"}}}},"session_id":"grok-test-1"}'

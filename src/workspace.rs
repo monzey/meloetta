@@ -1,20 +1,60 @@
-use crate::tracker::Ticket;
+use crate::{
+    agent::{MAX_ACTIVITY_SUMMARY_CHARS, sanitize_summary},
+    tracker::Ticket,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    collections::HashMap,
+    fs,
+    io::{self, Read},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
         process::ExitStatusExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
+    time::{Duration, Instant as WallInstant},
 };
 use tokio::{process::Command, sync::watch};
 
-#[derive(Clone)]
+pub const MAX_GIT_COMMITS: usize = 20;
+pub const MAX_GIT_FILES: usize = 50;
+const GIT_OVERVIEW_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_GIT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Workspaces {
     root: PathBuf,
     source: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GitCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GitFileChange {
+    pub path: String,
+    pub status: String,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GitOverview {
+    pub branch: Option<String>,
+    pub head_sha: String,
+    pub head_short_sha: String,
+    pub base_ref: Option<String>,
+    pub commits_ahead: Vec<GitCommit>,
+    pub commits_ahead_total: usize,
+    pub files: Vec<GitFileChange>,
+    pub files_total: usize,
+    pub dirty: bool,
 }
 
 const OWNER: &str = ".git/meloetta-owner";
@@ -238,4 +278,387 @@ impl Workspaces {
         }
         fs::remove_dir_all(&staging)
     }
+
+    pub async fn git_overview(&self, issue_id: &str, issue_identifier: &str) -> Option<GitOverview> {
+        let workspace_key = key(issue_identifier);
+        let path = self.root.join(&workspace_key);
+        if no_symlinks(&path).is_err() {
+            return None;
+        }
+        if self
+            .root
+            .join(format!(".meloetta-cleanup-{workspace_key}"))
+            .try_exists()
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if !path.try_exists().unwrap_or(false) {
+            return None;
+        }
+        if !fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_dir()) {
+            return None;
+        }
+        let owner_path = path.join(OWNER);
+        if no_symlinks(&owner_path).is_err() {
+            return None;
+        }
+        let owner = fs::read_to_string(&owner_path).ok()?;
+        if owner != issue_id {
+            return None;
+        }
+        let multi_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if multi_thread {
+            tokio::task::spawn_blocking(move || read_git_overview_blocking(&path))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            read_git_overview_blocking(&path)
+        }
+    }
+}
+
+fn git_readonly(cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-replace-objects",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+}
+
+fn git_bytes_blocking(cwd: &Path, args: &[&str], deadline: WallInstant) -> Option<Vec<u8>> {
+    if WallInstant::now() >= deadline {
+        return None;
+    }
+    let mut child = git_readonly(cwd).args(args).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(WallInstant::now()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if ready == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if data.len().saturating_add(n) > MAX_GIT_OUTPUT_BYTES {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                data.extend_from_slice(&chunk[..n]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    drop(stdout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(data),
+            Ok(None) => {
+                if WallInstant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn git_text_blocking(cwd: &Path, args: &[&str], deadline: WallInstant) -> Option<String> {
+    let bytes = git_bytes_blocking(cwd, args, deadline)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
+    let deadline = WallInstant::now() + GIT_OVERVIEW_TIMEOUT;
+    let head_sha = git_text_blocking(cwd, &["rev-parse", "--verify", "HEAD^{commit}"], deadline)?
+        .trim()
+        .to_owned();
+    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let head_short_sha = git_text_blocking(cwd, &["rev-parse", "--short", "HEAD"], deadline)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| head_sha[..7].to_owned());
+    let branch = git_text_blocking(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"], deadline)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let base_ref = resolve_base_ref(cwd, deadline);
+    let (commits_ahead, commits_ahead_total) = if let Some(base) = base_ref.as_deref() {
+        let range = format!("{base}..HEAD");
+        let total = git_text_blocking(cwd, &["rev-list", "--count", &range], deadline)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = MAX_GIT_COMMITS.to_string();
+        let commits = if total > 0 {
+            git_text_blocking(
+                cwd,
+                &["log", "-n", &limit, "--format=%h%x1f%s", &range],
+                deadline,
+            )
+            .map(|raw| parse_commits(&raw))
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (commits, total)
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let stats = git_bytes_blocking(cwd, &["diff", "--numstat", "-z", "HEAD"], deadline)
+        .map(|raw| parse_numstat(&raw))
+        .unwrap_or_default();
+    let status_bytes = git_bytes_blocking(
+        cwd,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        deadline,
+    )
+    .unwrap_or_default();
+    let mut files = parse_porcelain_status(&status_bytes, &stats);
+    let files_total = files.len();
+    let dirty = files_total > 0;
+    files.truncate(MAX_GIT_FILES);
+
+    Some(GitOverview {
+        branch,
+        head_sha,
+        head_short_sha,
+        base_ref,
+        commits_ahead,
+        commits_ahead_total,
+        files,
+        files_total,
+        dirty,
+    })
+}
+
+fn resolve_base_ref(cwd: &Path, deadline: WallInstant) -> Option<String> {
+    if let Some(origin_head) = git_text_blocking(
+        cwd,
+        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        deadline,
+    ) {
+        let candidate = origin_head.trim();
+        if !candidate.is_empty()
+            && git_text_blocking(
+                cwd,
+                &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")],
+                deadline,
+            )
+            .is_some()
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Some(upstream) = git_text_blocking(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        deadline,
+    ) {
+        let candidate = upstream.trim();
+        if !candidate.is_empty()
+            && git_text_blocking(
+                cwd,
+                &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")],
+                deadline,
+            )
+            .is_some()
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    for fallback in ["origin/main", "origin/master"] {
+        if git_text_blocking(
+            cwd,
+            &["rev-parse", "--verify", &format!("{fallback}^{{commit}}")],
+            deadline,
+        )
+        .is_some()
+        {
+            return Some(fallback.into());
+        }
+    }
+    None
+}
+
+fn parse_commits(raw: &str) -> Vec<GitCommit> {
+    raw.lines()
+        .filter_map(|line| {
+            let (sha, subject) = line.split_once('\x1f')?;
+            let sha = sha.trim();
+            if sha.is_empty() {
+                return None;
+            }
+            let subject = sanitize_summary(subject, MAX_ACTIVITY_SUMMARY_CHARS)
+                .unwrap_or_else(|| "(sans titre)".into());
+            Some(GitCommit {
+                sha: sha.to_owned(),
+                subject,
+            })
+        })
+        .take(MAX_GIT_COMMITS)
+        .collect()
+}
+
+fn parse_numstat(raw: &[u8]) -> HashMap<String, (Option<u64>, Option<u64>)> {
+    let mut map = HashMap::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let mut fields = text.splitn(3, '\t');
+        let Some(add_raw) = fields.next() else {
+            continue;
+        };
+        let Some(del_raw) = fields.next() else {
+            continue;
+        };
+        let Some(path_field) = fields.next() else {
+            continue;
+        };
+        let additions = add_raw.parse::<u64>().ok();
+        let deletions = del_raw.parse::<u64>().ok();
+        // When a rename happens with -z, path_field is empty and the next two NUL entries are old\0new.
+        let path = if path_field.is_empty() {
+            let _old = parts.next();
+            let Some(new_bytes) = parts.next() else {
+                continue;
+            };
+            match std::str::from_utf8(new_bytes) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            path_field
+        };
+        if is_safe_relative_path(path) {
+            map.insert(path.to_owned(), (additions, deletions));
+        }
+    }
+    map
+}
+
+fn parse_porcelain_status(
+    raw: &[u8],
+    stats: &HashMap<String, (Option<u64>, Option<u64>)>,
+) -> Vec<GitFileChange> {
+    let mut files = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let Ok(path) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = parts.next();
+        }
+        if !is_safe_relative_path(path) {
+            continue;
+        }
+        let status = match (x, y) {
+            ('?', '?') => "untracked",
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => "unmerged",
+            ('R', _) | (_, 'R') => "renamed",
+            ('C', _) | (_, 'C') => "copied",
+            ('D', _) | (_, 'D') => "deleted",
+            ('A', _) | (_, 'A') => "added",
+            _ => "modified",
+        };
+        let (additions, deletions) = stats.get(path).copied().unwrap_or((None, None));
+        files.push(GitFileChange {
+            path: path.to_owned(),
+            status: status.into(),
+            additions,
+            deletions,
+        });
+    }
+    files
+}
+
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') {
+        return false;
+    }
+    Path::new(path)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
