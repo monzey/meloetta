@@ -1,5 +1,8 @@
 use crate::{
-    adapters::terminate,
+    adapters::{
+        github::publish::{PublicationSession, Publisher},
+        terminate,
+    },
     agent::{Agent, Outcome, Run, SessionEvent},
     workflow::AntigravitySettings,
 };
@@ -21,11 +24,15 @@ use tokio::{
     time::timeout,
 };
 
+pub(crate) mod publication;
+pub use publication::request_publication;
+
 #[derive(Clone)]
 pub struct Antigravity {
     executable: PathBuf,
     tracker_secret: Arc<str>,
     turn_timeout: Duration,
+    publisher: Option<Arc<Publisher>>,
 }
 
 impl Antigravity {
@@ -51,7 +58,13 @@ impl Antigravity {
             })?,
             tracker_secret: tracker_secret.into(),
             turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
+            publisher: None,
         })
+    }
+
+    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
+        self.publisher = Some(Arc::new(publisher));
+        self
     }
 
     fn command(&self, cwd: &Path) -> Command {
@@ -120,20 +133,68 @@ impl Agent for Antigravity {
             if !run.cwd.is_absolute() || run.cwd.canonicalize().ok().as_ref() != Some(&run.cwd) {
                 return Outcome::Permanent("invalid_session_directory");
             }
+            let mut run = run;
+            let channel = if let Some(publisher) = &agent.publisher {
+                match publication::Channel::open(publisher.review_enabled()) {
+                    Ok((channel, instructions)) => {
+                        run.prompt.push_str("\n\n");
+                        run.prompt.push_str(&instructions);
+                        Some((channel, publisher))
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = "publication_channel_failed", issue_id = %run.ticket.id,
+                            issue_identifier = %run.ticket.identifier, %error);
+                        return Outcome::Permanent("antigravity_publication_channel_unavailable");
+                    }
+                }
+            } else {
+                None
+            };
             let Ok(mut child) = agent.command(&run.cwd).spawn() else {
                 return Outcome::Permanent("antigravity_executable_unavailable");
+            };
+            let mut publication = PublicationSession::default();
+            let exchange = async {
+                let conversation = exchange(&mut child, &run, &events);
+                if let Some((channel, publisher)) = &channel {
+                    tokio::select! {
+                        result = conversation => result,
+                        result = channel.serve(publisher, &mut publication, &run, &events) => {
+                            tracing::warn!(event = "publication_channel_failed", issue_id = %run.ticket.id,
+                                issue_identifier = %run.ticket.identifier, error = ?result.err());
+                            Err(Outcome::Transient("antigravity_publication_channel_unavailable"))
+                        }
+                    }
+                } else {
+                    conversation.await
+                }
             };
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Err(Outcome::Cancelled),
-                result = timeout(agent.turn_timeout, exchange(&mut child, &run, &events)) => {
+                result = timeout(agent.turn_timeout, exchange) => {
                     result.unwrap_or(Err(Outcome::Transient("antigravity_turn_timeout")))
                 }
             };
-            if let Err(outcome) = result {
+            drop(channel);
+            if result.is_err() {
                 let _ = terminate(&mut child).await;
+            }
+            if let Some(outcome) = publication.handed_off {
                 return outcome;
             }
+            if let Err(outcome) = result {
+                return outcome;
+            }
+            let completed = if agent.publisher.is_some() {
+                Outcome::Transient(
+                    publication
+                        .review_retry
+                        .unwrap_or("antigravity_publication_pending"),
+                )
+            } else {
+                Outcome::LocalHandoff
+            };
             let (reply, refreshed) = oneshot::channel();
             if events
                 .send(SessionEvent::TurnCompleted {
@@ -148,8 +209,9 @@ impl Agent for Antigravity {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
                 result = refreshed => match result {
+                    Ok(Ok(())) => completed,
                     // A tracker read failure after local success cannot undo the work.
-                    Ok(Ok(()) | Err(Outcome::Transient(_))) => Outcome::LocalHandoff,
+                    Ok(Err(Outcome::Transient(_))) if completed == Outcome::LocalHandoff => completed,
                     Ok(Err(outcome)) => outcome,
                     Err(_) => Outcome::Cancelled,
                 }

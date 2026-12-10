@@ -85,8 +85,7 @@ décrit les valeurs et leur unité.
 ## Utiliser Google Antigravity CLI
 
 Installe `agy` et authentifie-le une première fois en mode interactif avec le
-compte qui lance Meloetta. Dans l’en-tête du workflow, sélectionne l’agent et
-retire le bloc `github_publish` si le workflow le définit.
+compte qui lance Meloetta. Dans l’en-tête du workflow, sélectionne l’agent.
 
 ```yaml
 agent:
@@ -108,10 +107,10 @@ La CLI applique ses [permissions locales](https://antigravity.google/docs/cli/he
 Les actions nécessitant une approbation peuvent être refusées en mode headless.
 Le tableau de bord affiche l’activité et les motifs d’échec. Ses compteurs de
 tokens et de durée restent propres à Codex. Les jetons GitHub du service restent
-dans Meloetta. La configuration `github_publish` est incompatible avec
-Antigravity dans cette version.
+dans Meloetta.
 
-L’événement `local_handoff` indique le chemin de la copie remise. La copie
+Sans configuration de publication, l’événement `local_handoff` indique le chemin
+de la copie remise. La copie
 reste disponible après redémarrage du service tant que le ticket reste ouvert.
 Pour réarmer cette copie, retire uniquement le fichier
 `.git/meloetta-local-handoff` à l’intérieur de celle-ci. Le ticket doit encore
@@ -165,18 +164,23 @@ publication est `tracker.provider.repository`. Le service utilise un jeton GitHu
 `Contents: Read and write` et `Pull requests: Read and write`. Garde le jeton
 de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
 
-La publication nécessite un Codex app-server qui prend en charge les outils
-dynamiques expérimentaux et une identité Git locale pour créer les commits.
-Le bac à sable autorise l'écriture Git dans la copie du ticket. Le processus Codex
-garde son environnement filtré et Meloetta réalise l'accès GitHub côté hôte.
+La publication nécessite une identité Git locale pour créer les commits.
+Codex utilise les outils dynamiques expérimentaux de son app-server.
+Avec `agent.kind: antigravity`, Meloetta ajoute au prompt la commande
+`meloetta agent-tool` et le chemin du socket Unix de la tentative. Autorise cette
+commande dans les permissions headless d’Antigravity. L’agent lit le lien ou le
+diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
+GitHub côté hôte avec son jeton dédié.
 
-Après les contrôles prescrits par le workflow, Codex appelle `github_publish`
-avec `commit` (le SHA complet de HEAD), `summary` et `checks`. Une demande
+Après les contrôles prescrits par le workflow, l’agent demande `github_publish`
+avec `commit` (le SHA complet de HEAD), `summary` et `checks`. Le champ
+`draft: true` crée la PR en brouillon. Une demande
 explicite déclenche le push sur `meloetta/GH-<numéro>` et l'ouverture ou la
 réutilisation de la PR. Meloetta actualise au besoin la section de description
 qui contient le SHA et les vérifications, en conservant les notes de revue
 ajoutées autour. Le résultat donne le lien de la PR ou l'étape en échec.
-La même demande peut être rejouée avec le commit conservé dans la copie.
+La même demande peut être rejouée avec le commit conservé dans la copie, y
+compris quand Antigravity reprend une copie déjà utilisée par Codex.
 
 Le workflow de Meloetta active `github_publish.review` avec le label de
 routage `meloetta` et le fichier de CI `nix.yml`. Pour ce mode, ajoute au jeton
@@ -192,7 +196,8 @@ Le prochain cycle éligible reprend la même copie, même après un redémarrage
 non résolus. Une PR fermée ou fusionnée bloque la révision. Si le retrait
 du label échoue, rejoue `github_handoff` avec le même SHA.
 
-[Contrat de publication et de revue](specs/007-resume-pull-review/contracts/github-review.md)
+[Contrat de publication et de revue](specs/007-resume-pull-review/contracts/github-review.md) ·
+[Commande Antigravity](specs/013-antigravity-publication/contracts/command.md)
 
 ## Publier une version
 

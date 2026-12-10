@@ -313,11 +313,7 @@ fn commit_fixture(cwd: &Path, message: &str) -> String {
     git_ref(cwd, "HEAD").unwrap()
 }
 
-fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/fake_publish_app_server.sh"
-    );
+fn fake_publisher(github: &Arc<FakeGitHub>, review_enabled: bool) -> Publisher {
     let mut publisher = Publisher::new(
         "test/project",
         "release/stable",
@@ -333,6 +329,14 @@ fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
     }
     publisher.api = github.clone();
     publisher.remote = github.remote.to_str().unwrap().into();
+    publisher
+}
+
+fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_publish_app_server.sh"
+    );
     Codex::new(
         CodexSettings {
             command: format!("bash '{script}'"),
@@ -342,7 +346,7 @@ fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
         },
         "MELOETTA_TEST_SECRET".into(),
     )
-    .with_publisher(publisher)
+    .with_publisher(fake_publisher(github, review_enabled))
 }
 
 impl Fixture {
@@ -1187,5 +1191,156 @@ async fn publish_git_credential_helper_supplies_the_host_token_to_git() {
         credentials
             .lines()
             .any(|line| line == format!("password={WRITE_TOKEN}"))
+    );
+}
+
+async fn antigravity_reply(
+    fixture: &Fixture,
+    publisher: &Publisher,
+    session: &mut PublicationSession,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    use crate::adapters::antigravity::publication::answer;
+    use tokio::io::AsyncReadExt;
+
+    let run = Run {
+        key: 2,
+        cwd: fixture.cwd.clone(),
+        prompt: String::new(),
+        max_turns: 1,
+        ticket: review_ticket(true),
+    };
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let (mut client, mut server) = tokio::io::duplex(8192);
+    let request = json!({"tool": tool, "arguments": arguments}).to_string();
+    let (response, (), ()) = tokio::join!(
+        async {
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            serde_json::from_slice(&response).unwrap()
+        },
+        async move {
+            answer(&mut server, publisher, session, &run, &events).await;
+        },
+        async {
+            while let Some(event) = receiver.recv().await {
+                if let SessionEvent::HandoffStarted { ready, .. } = event {
+                    ready.send(()).unwrap();
+                }
+            }
+        },
+    );
+    response
+}
+
+#[tokio::test]
+async fn antigravity_recovers_a_partial_publication_with_the_original_commit() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, false);
+    let mut session = PublicationSession::default();
+    let mut request = fixture.call(1)["params"]["arguments"].clone();
+    request["draft"] = true.into();
+    let mut mismatch = request.clone();
+    mismatch["commit"] = "0".repeat(40).into();
+    let reply = antigravity_reply(&fixture, &publisher, &mut session, TOOL_NAME, mismatch).await;
+    assert_eq!(reply["success"], false);
+    assert!(reply["text"].as_str().unwrap().starts_with("workspace:"));
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+
+    fixture.github.state.lock().unwrap().fail_creation = true;
+    let reply = antigravity_reply(
+        &fixture,
+        &publisher,
+        &mut session,
+        TOOL_NAME,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(reply["success"], false);
+    assert!(reply["text"].as_str().unwrap().starts_with("create_pr:"));
+    assert_eq!(git_ref(&fixture.cwd, "HEAD"), Some(fixture.commit.clone()));
+    assert_eq!(
+        git_ref(&fixture.github.remote, HEAD_BRANCH),
+        Some(fixture.commit.clone())
+    );
+
+    fixture.github.state.lock().unwrap().fail_creation = false;
+    let reply = antigravity_reply(
+        &fixture,
+        &publisher,
+        &mut session,
+        TOOL_NAME,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        json!({"success": true, "text": "https://github.com/test/project/pull/27"})
+    );
+    assert_eq!(session.handed_off, Some(Outcome::HandedOff));
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 2);
+    assert_eq!(state.pull.as_ref().unwrap()["draft"], true);
+}
+
+#[tokio::test]
+async fn antigravity_resumes_codex_publication_and_hands_off_only_after_ci() {
+    let mut fixture = Fixture::new();
+    fixture.enable_review();
+    fixture
+        .run(
+            &[fixture.call(1)],
+            Outcome::Transient("review_handoff_pending"),
+        )
+        .await;
+    let publisher = fake_publisher(&fixture.github, true);
+    let mut session = PublicationSession::default();
+
+    let feedback =
+        antigravity_reply(&fixture, &publisher, &mut session, FEEDBACK_TOOL, json!({})).await;
+    assert_eq!(feedback["success"], true);
+    let details: Value = serde_json::from_str(feedback["text"].as_str().unwrap()).unwrap();
+    assert_eq!(details["publication_verified"], true);
+
+    let mut request = fixture.call(2)["params"]["arguments"].clone();
+    request["draft"] = true.into();
+    let reply = antigravity_reply(&fixture, &publisher, &mut session, TOOL_NAME, request).await;
+    assert_eq!(
+        reply,
+        json!({"success": true, "text": "https://github.com/test/project/pull/27"})
+    );
+    assert_eq!(session.review_retry, Some("review_handoff_pending"));
+
+    let handoff = json!({"commit": fixture.commit});
+    let reply = antigravity_reply(
+        &fixture,
+        &publisher,
+        &mut session,
+        HANDOFF_TOOL,
+        handoff.clone(),
+    )
+    .await;
+    assert_eq!(reply["success"], false);
+    assert!(reply["text"].as_str().unwrap().starts_with("ci:"));
+    assert!(fixture.github.state.lock().unwrap().label);
+    fixture.github.state.lock().unwrap().ci = Some("success");
+    let reply = antigravity_reply(&fixture, &publisher, &mut session, HANDOFF_TOOL, handoff).await;
+    assert_eq!(
+        reply,
+        json!({"success": true, "text": "https://github.com/test/project/pull/27"})
+    );
+    assert_eq!(session.handed_off, Some(Outcome::ReviewReady));
+
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.removals, 1);
+    assert!(!state.label);
+    assert_eq!(state.pull.as_ref().unwrap()["draft"], false);
+    assert_eq!(
+        git_ref(&fixture.github.remote, HEAD_BRANCH),
+        Some(fixture.commit)
     );
 }

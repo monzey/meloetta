@@ -17,6 +17,8 @@ const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
 const GIT_CREDENTIAL_HELPER: &str = "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' \"$MELOETTA_GIT_PUSH_CREDENTIAL\"; fi; }; f";
 
 mod review;
+mod session;
+pub(crate) use session::PublicationSession;
 
 pub struct Publisher {
     repository: String,

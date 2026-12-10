@@ -320,9 +320,6 @@ impl Workflow {
             AgentKind::Unknown => {
                 return Err("unknown agent.kind; expected codex or antigravity".into());
             }
-            AgentKind::Antigravity if settings.github_publish.is_some() => {
-                return Err("agent.kind antigravity does not support GitHub publication or review (github_publish)".into());
-            }
             AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
                 return Err("antigravity.turn_timeout_ms must be positive".into());
             }

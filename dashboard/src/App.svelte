@@ -54,6 +54,8 @@
     antigravity_missing_result: 'Résultat Antigravity manquant',
     antigravity_result_failed: 'Échec signalé par Antigravity',
     antigravity_exit_failed: 'Le processus Antigravity a échoué',
+    antigravity_publication_channel_unavailable: 'Canal de publication Antigravity indisponible',
+    antigravity_publication_pending: 'Publication Antigravity en attente',
     workspace_handoff_failed: 'Enregistrement de la remise locale impossible',
     issue_refresh_failed: 'Lecture du ticket impossible',
     review_handoff_pending: 'Remise en revue en attente',

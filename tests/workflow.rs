@@ -189,8 +189,11 @@ fn selects_agent_at_workflow_level() {
         "github_publish:\n  base: main\n",
         "github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\n",
     ] {
-        let diagnostic = parse(&format!("{antigravity}{publication}")).err().unwrap();
-        assert!(diagnostic.contains("publication") && diagnostic.contains("review"));
+        let config = parse(&format!("{antigravity}{publication}"))
+            .unwrap()
+            .settings;
+        assert_eq!(config.agent.kind, AgentKind::Antigravity);
+        assert!(config.github_publish.is_some());
     }
     assert!(
         parse(&format!(
