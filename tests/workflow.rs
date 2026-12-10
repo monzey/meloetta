@@ -72,7 +72,9 @@ fn template_renders_ticket_and_rejects_unknown_variables() {
 fn missing_invalid_and_out_of_profile_workflows_fail() {
     assert!(Workflow::load(std::path::Path::new("/nonexistent/meloetta-test")).is_err());
     assert!(Workflow::parse("---\n- invalid\n---").is_err());
-    assert!(Workflow::parse(&CONFIG.replace("workspace:", "hooks: {}\nworkspace:")).is_err());
+    assert!(
+        Workflow::parse(&CONFIG.replace("workspace:", "unknown_section: {}\nworkspace:")).is_err()
+    );
     assert!(Workflow::parse(&CONFIG.replace("$TRACKER_TOKEN", "literal")).is_err());
 }
 
@@ -278,6 +280,46 @@ fn agent_fallback_extends_the_preference_order_and_validates_every_agent() {
         "agent:\n  kind: grok\ngrok:\n  permission_mode: invalid\n",
         "agent:\n  kind: grok\ngrok:\n  sandbox: \"\"\n",
         "agent:\n  kind: antigravity\n  fallback: [codex]\ncodex:\n  read_timeout_ms: 0\n",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn hooks_default_to_sixty_seconds_and_validate_scripts_and_timeout() {
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+
+    for empty in ["", "hooks: {}\n"] {
+        let hooks = parse(empty).unwrap().settings.hooks;
+        assert_eq!(hooks.after_create, None);
+        assert_eq!(hooks.before_run, None);
+        assert_eq!(hooks.after_run, None);
+        assert_eq!(hooks.before_remove, None);
+        assert_eq!(hooks.timeout_ms, 60_000);
+    }
+
+    let configured = parse(
+        "hooks:\n  after_create: |\n    echo create\n    touch .created\n  before_run: echo before\n  after_run: \"   \\n  \"\n  before_remove: null\n  timeout_ms: 1500\n",
+    )
+    .unwrap()
+    .settings
+    .hooks;
+    assert_eq!(
+        configured.after_create.as_deref(),
+        Some("echo create\ntouch .created\n")
+    );
+    assert_eq!(configured.before_run.as_deref(), Some("echo before"));
+    assert_eq!(configured.after_run, None);
+    assert_eq!(configured.before_remove, None);
+    assert_eq!(configured.timeout_ms, 1_500);
+
+    for invalid in [
+        "hooks:\n  timeout_ms: 0\n",
+        "hooks:\n  timeout_ms: -1\n",
+        "hooks:\n  timeout_ms: 1.5\n",
+        "hooks:\n  timeout_ms: fast\n",
+        "hooks:\n  unknown_hook: echo nope\n",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }

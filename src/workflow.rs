@@ -14,6 +14,8 @@ pub struct Settings {
     pub tracker: TrackerSettings,
     pub workspace: WorkspaceSettings,
     #[serde(default)]
+    pub hooks: HooksSettings,
+    #[serde(default)]
     pub polling: Polling,
     #[serde(default)]
     pub agent: AgentSettings,
@@ -95,6 +97,50 @@ impl Provider {
 pub struct WorkspaceSettings {
     pub root: PathBuf,
     pub source: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HooksSettings {
+    pub after_create: Option<String>,
+    pub before_run: Option<String>,
+    pub after_run: Option<String>,
+    pub before_remove: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for HooksSettings {
+    fn default() -> Self {
+        Self {
+            after_create: None,
+            before_run: None,
+            after_run: None,
+            before_remove: None,
+            timeout_ms: 60_000,
+        }
+    }
+}
+
+impl HooksSettings {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
+    }
+
+    fn normalize(&mut self) {
+        for script in [
+            &mut self.after_create,
+            &mut self.before_run,
+            &mut self.after_run,
+            &mut self.before_remove,
+        ] {
+            if script
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                *script = None;
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -454,6 +500,10 @@ impl Workflow {
                 return Err("GitHub review requires a routing label and a CI workflow file".into());
             }
         }
+        if settings.hooks.timeout_ms == 0 {
+            return Err("hooks.timeout_ms must be positive".into());
+        }
+        settings.hooks.normalize();
         if settings.agent.max_concurrent_agents != 1
             || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0

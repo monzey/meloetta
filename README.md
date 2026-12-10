@@ -83,6 +83,31 @@ durée, ainsi que la dernière limite de débit reçue. Ils identifient l’agen
 [contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
 décrit les valeurs et leur unité.
 
+## Configurer les hooks du cycle de vie des workspaces
+
+La section optionnelle `hooks` de `WORKFLOW.md` permet d’exécuter des scripts
+shell dans le répertoire de la copie de travail du ticket :
+
+```yaml
+hooks:
+  after_create: |
+    # Exécuté une seule fois à la création de la copie (bloquant)
+  before_run: |
+    # Exécuté avant chaque tentative d’agent (bloquant)
+  after_run: |
+    # Exécuté après chaque tentative d’agent (journalisé et ignoré en cas d’échec)
+  before_remove: |
+    # Exécuté avant la suppression d’une copie terminale (journalisé et ignoré)
+  timeout_ms: 60000
+```
+
+`hooks.timeout_ms` vaut `60000` ms (60 s) par défaut et doit être strictement
+positif. Chaque hook s’exécute via `bash` dans le répertoire du workspace sans
+hériter des jetons GitHub du service ; un dépassement de délai arrête le groupe
+de processus complet et journalise l’échec avec une sortie tronquée. Les
+modifications valides de `hooks` dans `WORKFLOW.md` s’appliquent à chaud aux
+exécutions suivantes.
+
 ## Utiliser Google Antigravity CLI
 
 Installe `agy` et authentifie-le une première fois en mode interactif avec le

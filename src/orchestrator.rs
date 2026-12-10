@@ -368,7 +368,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         if matches!(event, SessionEvent::Finished { .. }) {
                             dispatch_allowed = self.reload_workflow();
                         }
-                        self.event(event);
+                        self.event(event).await;
                     }
                 },
                 _ = wait_until(due) => {
@@ -394,7 +394,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
         while self.running.is_some() {
             if let Some(event) = self.receiver.recv().await {
-                self.event(event);
+                self.event(event).await;
                 self.publish_dashboard();
             }
         }
@@ -488,7 +488,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         resume: None,
                         ci_failure: None,
                     };
-                    if self.dispatch(ticket, 0, context) {
+                    if self.dispatch(ticket, 0, context).await {
                         break;
                     }
                 }
@@ -528,8 +528,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) -> bool {
-        if !self.can_start(&ticket, &context.workspaces) {
+    fn configured_workspaces(&self, workspaces: Workspaces) -> Workspaces {
+        workspaces
+            .with_hooks(self.workflow.settings.hooks.clone())
+            .with_removed_env(self.workflow.settings.tracker.provider.token_name())
+    }
+
+    async fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) -> bool {
+        if !self.can_start(&ticket, &context.workspaces).await {
             return false;
         }
         let publication_only = context.resume.is_some_and(|resume| resume.publication_only)
@@ -628,7 +634,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
         self.next_key += 1;
         let key = self.next_key;
-        let workspace = context.workspaces;
+        let workspace = self.configured_workspaces(context.workspaces);
         let path = workspace.path(&ticket);
         let (stop, mut cancellation) = watch::channel(false);
         let events = self.events.clone();
@@ -681,12 +687,34 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         });
         tokio::spawn(async move {
             let outcome = match workspace.prepare(&ticket, &mut cancellation).await {
-                Ok(_) if !*cancellation.borrow() => run.await,
-                _ if *cancellation.borrow() => Outcome::Cancelled,
+                Ok(_) if *cancellation.borrow() => Outcome::Cancelled,
+                Ok(path) => match workspace
+                    .run_before_run(&ticket, &path, &mut cancellation)
+                    .await
+                {
+                    Ok(()) if *cancellation.borrow() => Outcome::Cancelled,
+                    Ok(()) => {
+                        let outcome = run.await;
+                        workspace.run_after_run(&ticket, &path).await;
+                        outcome
+                    }
+                    Err(_) if *cancellation.borrow() => Outcome::Cancelled,
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        Outcome::Transient("before_run_hook_timeout")
+                    }
+                    Err(_) => Outcome::Transient("before_run_hook_failed"),
+                },
+                Err(_) if *cancellation.borrow() => Outcome::Cancelled,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    Outcome::Transient("after_create_hook_timeout")
+                }
+                Err(error) if crate::workspace::is_hook_error(&error) => {
+                    Outcome::Transient("after_create_hook_failed")
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                     Outcome::Transient("workspace_clone_interrupted")
                 }
-                _ => Outcome::Permanent("workspace_preparation_failed"),
+                Err(_) => Outcome::Permanent("workspace_preparation_failed"),
             };
             let _ = events.send(SessionEvent::Finished {
                 key,
@@ -696,7 +724,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         });
     }
 
-    fn event(&mut self, event: SessionEvent) {
+    async fn event(&mut self, event: SessionEvent) {
         let key = match &event {
             SessionEvent::Activity { key, .. }
             | SessionEvent::Started { key, .. }
@@ -888,7 +916,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
                 if let Some(StopReason::Withdrawn { terminal }) = run.stop_reason {
                     if terminal {
-                        self.cleanup(&run.ticket, run.workspaces);
+                        self.cleanup(&run.ticket, run.workspaces).await;
                     }
                     return;
                 }
@@ -993,7 +1021,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Ok(tickets) => {
                 for ticket in tickets {
                     if self.workflow.terminal(&ticket) {
-                        self.cleanup(&ticket, self.workspaces.clone());
+                        self.cleanup(&ticket, self.workspaces.clone()).await;
                     }
                 }
             }
@@ -1001,11 +1029,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn can_start(&mut self, ticket: &Ticket, workspaces: &Workspaces) -> bool {
-        let ready = self
-            .cleanup_pending
-            .remove(&ticket.id)
-            .is_none_or(|workspaces| self.cleanup(ticket, workspaces));
+    async fn can_start(&mut self, ticket: &Ticket, workspaces: &Workspaces) -> bool {
+        let ready = match self.cleanup_pending.remove(&ticket.id) {
+            Some(workspaces) => self.cleanup(ticket, workspaces).await,
+            None => true,
+        };
         if !ready {
             if let Some(dashboard) = &mut self.dashboard {
                 dashboard.record(ticket, "failed", Some("workspace_cleanup_failed"), true);
@@ -1026,8 +1054,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn cleanup(&mut self, ticket: &Ticket, workspaces: Workspaces) -> bool {
-        if let Err(error) = workspaces.cleanup(ticket) {
+    async fn cleanup(&mut self, ticket: &Ticket, workspaces: Workspaces) -> bool {
+        let workspaces = self.configured_workspaces(workspaces);
+        if let Err(error) = workspaces.cleanup(ticket).await {
             tracing::warn!(event = "cleanup_failed", issue_id = %ticket.id,
                 path = %workspaces.path(ticket).display(), %error);
             self.cleanup_pending.insert(ticket.id.clone(), workspaces);
@@ -1228,7 +1257,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         false,
                     );
                 }
-                self.cleanup(&ticket, retry.context.workspaces);
+                self.cleanup(&ticket, retry.context.workspaces).await;
             }
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 if let Some(review) = retry.review.take() {
@@ -1238,7 +1267,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     if retry.context.resume.is_none() && retry.next_agent.is_none() {
                         retry.context.workspaces = self.workspaces.clone();
                     }
-                    self.dispatch(ticket, retry.attempt, retry.context);
+                    self.dispatch(ticket, retry.attempt, retry.context).await;
                 } else {
                     self.queue(
                         ticket,
