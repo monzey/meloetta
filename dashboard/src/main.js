@@ -1,5 +1,5 @@
-import { mount } from 'svelte';
-import App from './App.svelte';
+import { render } from 'solid-js/web';
+import App from './App.jsx';
 import './style.css';
 
-mount(App, { target: document.getElementById('app') });
+render(App, document.getElementById('app'));

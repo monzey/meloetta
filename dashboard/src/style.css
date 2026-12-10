@@ -58,6 +58,9 @@ dd { margin: .2rem 0 0; font-size: 1.45rem; font-weight: 650; font-variant-numer
 .ci[data-ci="pending"] { color: var(--warning); }
 .ci[data-ci="failed"], .result[data-result="failed"] { color: var(--failure); }
 .disclosure {
+  display: flex;
+  align-items: center;
+  width: fit-content;
   color: var(--accent);
   background: transparent;
   border: 0;
