@@ -16,6 +16,18 @@ IFS= read -r message
 printf '%s\n' "$message" >> "$log_dir/fixture-turn-requests"
 case "$message" in *'"id":"turn-1"'*) ;; *) exit 2 ;; esac
 case "$message" in *'"method":"turn/start"'*'"text":"fixture prompt"'*) ;; *) exit 2 ;; esac
+case "${1:-}" in
+    usageLimitExceeded|request_quota|unauthorized|rateLimitExceeded|serverOverloaded)
+        if [[ "$1" == request_quota ]]; then
+            echo '{"id":"turn-1","error":{"code":-32000,"message":"Usage limit","data":{"codexErrorInfo":"usageLimitExceeded"}}}'
+        else
+            echo '{"id":"turn-1","result":{"turn":{"id":"fixture-turn"}}}'
+            echo '{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":4000000000},"secondary":{"usedPercent":50,"resetsAt":4100000000}}}}'
+            printf '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"failed","error":{"codexErrorInfo":"%s"}}}}\n' "$1"
+        fi
+        exit 0
+        ;;
+esac
 printf 'fixture-turn\n' >> "$log_dir/fixture-turns"
 if [ "${1:-}" = metrics ]; then
     printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"fixture-thread","tokenUsage":{"total":{"inputTokens":12,"outputTokens":3,"totalTokens":15},"last":{"inputTokens":99}}}}'

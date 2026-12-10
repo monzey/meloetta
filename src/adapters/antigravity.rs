@@ -4,7 +4,7 @@ use crate::{
         terminate,
     },
     agent::{Agent, Outcome, Run, SessionEvent},
-    workflow::AntigravitySettings,
+    workflow::{AgentKind, AntigravitySettings},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -62,8 +63,8 @@ impl Antigravity {
         })
     }
 
-    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
-        self.publisher = Some(Arc::new(publisher));
+    pub fn with_publisher(mut self, publisher: impl Into<Arc<Publisher>>) -> Self {
+        self.publisher = Some(publisher.into());
         self
     }
 
@@ -119,6 +120,10 @@ fn is_executable(path: &Path) -> bool {
 }
 
 impl Agent for Antigravity {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        kind == AgentKind::Antigravity && self.publisher.is_some()
+    }
+
     fn run(
         &self,
         run: Run,
@@ -187,11 +192,13 @@ impl Agent for Antigravity {
                 return outcome;
             }
             let completed = if agent.publisher.is_some() {
-                Outcome::Transient(
-                    publication
-                        .review_retry
-                        .unwrap_or("antigravity_publication_pending"),
-                )
+                if let Some(reason) = publication.review_retry {
+                    Outcome::Transient(reason)
+                } else if publication.publication_requested {
+                    Outcome::Transient("antigravity_publication_pending")
+                } else {
+                    Outcome::PublicationPending
+                }
             } else {
                 Outcome::LocalHandoff
             };
@@ -247,6 +254,21 @@ async fn exchange(
     if let Some(blockage @ (Blockage::Permission | Blockage::Authentication)) = diagnostics {
         return Err(blockage.outcome());
     }
+    if let Err(Outcome::QuotaExhausted(reset)) = stream {
+        return Err(Blockage::Quota(reset)
+            .max(diagnostics.unwrap_or(Blockage::Failure))
+            .outcome());
+    }
+    if let Some(quota @ Blockage::Quota(_)) = diagnostics
+        && !matches!(
+            stream,
+            Err(Outcome::Permanent(
+                "antigravity_permission_denied" | "antigravity_authentication_required"
+            ))
+        )
+    {
+        return Err(quota.outcome());
+    }
     stream?;
     if let Some(blockage) = diagnostics {
         return Err(blockage.outcome());
@@ -261,6 +283,7 @@ async fn exchange(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Blockage {
     Failure,
+    Quota(Option<OffsetDateTime>),
     Permission,
     Authentication,
 }
@@ -270,6 +293,7 @@ impl Blockage {
         match self {
             Self::Authentication => Outcome::Permanent("antigravity_authentication_required"),
             Self::Permission => Outcome::Permanent("antigravity_permission_denied"),
+            Self::Quota(reset) => Outcome::QuotaExhausted(reset),
             Self::Failure => Outcome::Transient("antigravity_diagnostic_error"),
         }
     }
@@ -283,6 +307,7 @@ fn blockage(text: &str) -> Option<Blockage> {
         "login required",
         "not logged in",
         "please log in",
+        "unauthenticated",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
@@ -309,11 +334,44 @@ fn blockage(text: &str) -> Option<Blockage> {
             && (text.contains("denied") || text.contains("approval")))
     {
         Some(Blockage::Permission)
+    } else if [
+        "individual quota reached",
+        "quota exhausted",
+        "quota has been exhausted",
+        "quota_exhausted",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+    {
+        Some(Blockage::Quota(quota_reset(&text)))
     } else if ["error:", "error ", "fatal:", "fatal "]
         .iter()
         .any(|prefix| text.trim_start().starts_with(prefix))
     {
         Some(Blockage::Failure)
+    } else {
+        None
+    }
+}
+
+fn quota_reset(text: &str) -> Option<OffsetDateTime> {
+    let (_, remaining) = text.trim().split_once("resets in ")?;
+    let mut remaining = remaining;
+    let mut seconds = 0i64;
+    for (unit, multiplier) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+        let digits = remaining.trim_start();
+        let end = digits.find(|character: char| !character.is_ascii_digit())?;
+        if let Some(rest) = digits[end..].strip_prefix(unit) {
+            let count: i64 = digits[..end].parse().ok()?;
+            seconds = seconds.checked_add(count.checked_mul(multiplier)?)?;
+            remaining = rest;
+            if remaining.is_empty() || remaining.starts_with('.') {
+                break;
+            }
+        }
+    }
+    if seconds > 0 && (remaining.is_empty() || remaining.starts_with('.')) {
+        OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds))
     } else {
         None
     }
@@ -342,7 +400,20 @@ async fn read_diagnostics(
     let mut buffer = Vec::new();
     let mut blocked = None;
     while line(&mut stderr, &mut buffer).await? {
-        blocked = blocked.max(blockage(&String::from_utf8_lossy(&buffer)));
+        let line = String::from_utf8_lossy(&buffer);
+        let diagnostic = line
+            .trim()
+            .strip_prefix("AGY_ERROR: ")
+            .and_then(|json| serde_json::from_str::<Value>(json).ok());
+        let signal = if let Some(diagnostic) = diagnostic {
+            [&diagnostic["status"], &diagnostic["short_error"]]
+                .into_iter()
+                .filter_map(|field| field.as_str().and_then(blockage))
+                .max()
+        } else {
+            blockage(&line)
+        };
+        blocked = blocked.max(signal);
     }
     Ok(blocked)
 }
@@ -374,7 +445,12 @@ async fn read_stream(
                 if !error.is_null() {
                     tool_failed = true;
                     for detail in [&error["type"], &error["message"], error] {
-                        blocked = blocked.max(detail.as_str().and_then(blockage));
+                        blocked = blocked.max(
+                            detail
+                                .as_str()
+                                .and_then(blockage)
+                                .filter(|signal| !matches!(signal, Blockage::Quota(_))),
+                        );
                     }
                 }
                 let _ = events.send(SessionEvent::Activity { key });

@@ -417,6 +417,7 @@ impl Fixture {
         let (events, mut received) = mpsc::unbounded_channel();
         let run = self.agent.run(
             Run {
+                agent_kind: crate::workflow::AgentKind::Codex,
                 key: 1,
                 cwd: self.cwd.clone(),
                 prompt: "fixture".into(),
@@ -1205,6 +1206,7 @@ async fn antigravity_reply(
     use tokio::io::AsyncReadExt;
 
     let run = Run {
+        agent_kind: crate::workflow::AgentKind::Antigravity,
         key: 2,
         cwd: fixture.cwd.clone(),
         prompt: String::new(),
@@ -1287,14 +1289,12 @@ async fn antigravity_recovers_a_partial_publication_with_the_original_commit() {
 }
 
 #[tokio::test]
-async fn antigravity_resumes_codex_publication_and_hands_off_only_after_ci() {
+async fn antigravity_resumes_codex_publication_after_quota_and_hands_off_only_after_ci() {
     let mut fixture = Fixture::new();
     fixture.enable_review();
+    std::fs::write(fixture.cwd.join("quota-after-tools"), "").unwrap();
     fixture
-        .run(
-            &[fixture.call(1)],
-            Outcome::Transient("review_handoff_pending"),
-        )
+        .run(&[fixture.call(1)], Outcome::QuotaExhausted(None))
         .await;
     let publisher = fake_publisher(&fixture.github, true);
     let mut session = PublicationSession::default();

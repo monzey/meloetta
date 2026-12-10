@@ -194,6 +194,7 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     let (events, mut receiver) = mpsc::unbounded_channel();
     let session = tokio::spawn(agent.run(
         Run {
+            agent_kind: meloetta::workflow::AgentKind::Antigravity,
             key: 1,
             ticket: Ticket {
                 id: "321".into(),

@@ -4,10 +4,11 @@ use crate::{
         terminate,
     },
     agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
-    workflow::CodexSettings,
+    workflow::{AgentKind, CodexSettings},
 };
 use serde_json::{Value, json};
 use std::{process::Stdio, sync::Arc, time::Duration};
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -26,6 +27,7 @@ struct Session<'a> {
     output: BufReader<ChildStdout>,
     key: u64,
     thread_id: Option<String>,
+    rate_limits: Option<serde_json::Map<String, Value>>,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
     publication: PublicationSession,
 }
@@ -39,13 +41,17 @@ impl Codex {
         }
     }
 
-    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
-        self.publisher = Some(Arc::new(publisher));
+    pub fn with_publisher(mut self, publisher: impl Into<Arc<Publisher>>) -> Self {
+        self.publisher = Some(publisher.into());
         self
     }
 }
 
 impl Agent for Codex {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        kind == AgentKind::Codex && self.publisher.is_some()
+    }
+
     fn run(
         &self,
         run: Run,
@@ -108,6 +114,7 @@ impl Agent for Codex {
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 key: run.key,
                 thread_id: None,
+                rate_limits: None,
                 events: &events,
                 publication: PublicationSession::default(),
             };
@@ -167,8 +174,48 @@ impl Session<'_> {
         let event = self
             .metrics_event(&message)
             .unwrap_or(SessionEvent::Activity { key: self.key });
+        if let SessionEvent::Metrics {
+            rate_limits: Some(limits),
+            ..
+        } = &event
+        {
+            self.rate_limits = Some(limits.clone());
+        }
         let _ = self.events.send(event);
         Ok(message)
+    }
+
+    fn quota_error(&self, error: &Value) -> Option<Outcome> {
+        match error["codexErrorInfo"].as_str()? {
+            "usageLimitExceeded" => {}
+            "apiKeySpendLimitExceeded"
+            | "projectSpendLimitExceeded"
+            | "organizationSpendLimitExceeded" => {
+                return Some(Outcome::QuotaExhausted(None));
+            }
+            _ => return None,
+        }
+        let reset = self.rate_limits.as_ref().and_then(|limits| {
+            ["primary", "secondary"]
+                .into_iter()
+                .filter_map(|name| limits.get(name))
+                .filter(|window| {
+                    window
+                        .get("usedPercent")
+                        .or_else(|| window.get("used_percent"))
+                        .and_then(Value::as_f64)
+                        .is_some_and(|percent| percent >= 100.0)
+                })
+                .filter_map(|window| {
+                    window
+                        .get("resetsAt")
+                        .or_else(|| window.get("resets_at"))?
+                        .as_i64()
+                })
+                .filter_map(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+                .max()
+        });
+        Some(Outcome::QuotaExhausted(reset))
     }
 
     fn metrics_event(&self, message: &Value) -> Option<SessionEvent> {
@@ -245,10 +292,10 @@ impl Session<'_> {
             loop {
                 let message = self.receive().await?;
                 if !self.reject(&message).await? && message.get("id") == Some(&id) {
-                    return message
-                        .get("result")
-                        .cloned()
-                        .ok_or(Outcome::Permanent("agent_request_rejected"));
+                    return message.get("result").cloned().ok_or_else(|| {
+                        self.quota_error(&message["error"]["data"])
+                            .unwrap_or(Outcome::Permanent("agent_request_rejected"))
+                    });
                 }
             }
         })
@@ -365,6 +412,15 @@ impl Session<'_> {
                 .await
                 .map_err(|_| Outcome::Transient("agent_turn_timeout"))??;
             let params = &message["params"];
+            if message["method"] == "error"
+                && message.get("id").is_none()
+                && params["threadId"] == thread
+                && params["turnId"] == turn
+                && params["willRetry"].as_bool() == Some(false)
+                && let Some(outcome) = self.quota_error(&params["error"])
+            {
+                return Err(outcome);
+            }
             if let Some((publisher, id)) =
                 publisher.zip(message.get("id").filter(|id| id.is_string() || id.is_i64()))
                 && message["method"] == "item/tool/call"
@@ -401,6 +457,9 @@ impl Session<'_> {
                 return match turn["status"].as_str() {
                     Some("completed") => Ok(()),
                     Some("interrupted") => Err(Outcome::Transient("agent_interrupted")),
+                    Some("failed") if let Some(outcome) = self.quota_error(&turn["error"]) => {
+                        Err(outcome)
+                    }
                     Some("failed")
                         if matches!(
                             turn["error"]["codexErrorInfo"].as_str(),

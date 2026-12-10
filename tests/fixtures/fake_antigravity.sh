@@ -38,6 +38,23 @@ case "$scenario" in
         echo '{"event":"result","result":{"status":"WAITING"}}'
         exit 0
         ;;
+    quota_result)
+        echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s."}}'
+        exit 0
+        ;;
+    quota_diagnostic)
+        echo 'AGY_ERROR: {"status":"QUOTA_EXHAUSTED","short_error":"Account quota exhausted"}' >&2
+        exit 3
+        ;;
+    transient_rate)
+        echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED (code 429): Try again later"}}'
+        exit 0
+        ;;
+    auth_conflict)
+        echo 'authentication required' >&2
+        echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached."}}'
+        exit 1
+        ;;
     truncated)
         exit 0
         ;;

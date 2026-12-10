@@ -8,7 +8,7 @@ use meloetta::{
     agent::{Agent, CiStatus, Outcome, ReviewObservation, Run, SessionEvent, TokenUsage},
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
-    workflow::{CodexSettings, Workflow},
+    workflow::{AgentKind, CodexSettings, Workflow},
     workspace::Workspaces,
 };
 use serde_json::{Value, json};
@@ -100,6 +100,10 @@ struct FakeAgent {
 }
 
 impl Agent for FakeAgent {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        kind == AgentKind::Codex
+    }
+
     fn run(
         &self,
         run: Run,
@@ -1029,6 +1033,231 @@ async fn retries_with_backoff_and_preserves_the_copy() {
         assert!(fixture.launches.try_recv().is_err());
     }
     assert!(fixture.tracker.0.lock().unwrap().refreshes >= 3);
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_handoff_preserves_the_copy_even_if_the_workflow_root_changes() {
+    let (mut fixture, _) = Fixture::with_reload(vec![ticket("first", 1)]);
+    let first = fixture.launch().await;
+    assert_eq!(first.run.agent_kind, AgentKind::Codex);
+    let copy = first.run.cwd.clone();
+    git(
+        &copy,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "quota checkpoint",
+        ],
+    );
+    std::fs::write(copy.join("sample.txt"), "working tree change").unwrap();
+    let old = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+    let other_root = fixture._temp.path().join("new-root");
+    fixture.replace_workflow(
+        &old.replace("agent:\n", "agent:\n  fallback: [antigravity]\n")
+            .replace(
+                fixture._temp.path().join("workspaces").to_str().unwrap(),
+                other_root.to_str().unwrap(),
+            ),
+    );
+    assert!(fixture.launches.try_recv().is_err());
+    let started = Instant::now();
+    first.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    let second = fixture.launch().await;
+    assert_eq!(Instant::now(), started);
+    assert_eq!(second.run.agent_kind, AgentKind::Antigravity);
+    assert_eq!(second.run.cwd, copy);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sample.txt")).unwrap(),
+        "working tree change"
+    );
+    let head = Command::new("git")
+        .current_dir(&copy)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        "quota checkpoint"
+    );
+    second.finish.send(Outcome::LocalHandoff).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_agents_on_quota_wait_for_the_first_reset_and_show_the_reason() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1), ticket("second", 2)];
+    let (sender, launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches: sender,
+            announce_session: false,
+        },
+    );
+    let dashboard = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+    let first = fixture.launch().await;
+    first
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
+        )))
+        .unwrap();
+    let second = fixture.launch().await;
+    assert_eq!(second.run.agent_kind, AgentKind::Antigravity);
+    let snapshot = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(snapshot["running"][0]["resumed_from"], "codex");
+    assert_eq!(
+        snapshot["running"][0]["resume_reason"],
+        "agent_quota_exhausted"
+    );
+    second.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    step(0).await;
+    step(100).await;
+    let snapshot = dashboard_json(&dashboard, "/api/v1/state").await;
+    let waiting = snapshot["retrying"].as_array().unwrap();
+    assert_eq!(waiting.len(), 2);
+    for row in waiting {
+        assert_eq!(row["agent_kind"], "antigravity");
+        assert_eq!(row["reason"], "agent_quota_wait");
+        assert!(row["due_at"].as_str().is_some());
+    }
+    step(9_899).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.agent_kind, AgentKind::Antigravity);
+    retry.finish.send(Outcome::Permanent("test")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_changes_wait_for_an_agent_that_can_publish() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
+    workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: Some(meloetta::workflow::GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+    });
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::QuotaExhausted(None))
+        .unwrap();
+    let edit = fixture.launch().await;
+    assert_eq!(edit.run.agent_kind, AgentKind::Antigravity);
+    let copy = edit.run.cwd.clone();
+    std::fs::write(copy.join("sample.txt"), "validated work").unwrap();
+    edit.finish.send(Outcome::PublicationPending).unwrap();
+    step(9_999).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let publication = fixture.launch().await;
+    assert_eq!(publication.run.agent_kind, AgentKind::Codex);
+    assert_eq!(publication.run.cwd, copy);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sample.txt")).unwrap(),
+        "validated work"
+    );
+    assert!(publication.run.prompt.contains("github_handoff"));
+    publication.finish.send(Outcome::ReviewReady).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_quota_failures_keep_the_usual_backoff_and_do_not_switch_agents() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    let active = fixture.launch().await;
+    active
+        .finish
+        .send(Outcome::Transient("agent_temporarily_unavailable"))
+        .unwrap();
+    step(0).await;
+    step(9_999).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.agent_kind, AgentKind::Codex);
+    retry
+        .finish
+        .send(Outcome::Permanent("authentication_required"))
+        .unwrap();
+    step(30_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_agent_waits_for_the_announced_reset() {
+    let mut fixture = Fixture::new(vec![ticket("first", 1)]);
+    let active = fixture.launch().await;
+    active
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(30),
+        )))
+        .unwrap();
+    step(0).await;
+    step(29_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1_000).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.agent_kind, AgentKind::Codex);
+    assert_eq!(retry.run.cwd, active.run.cwd);
+    retry.finish.send(Outcome::Permanent("test")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_after_draft_publication_resumes_the_review_step() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Codex];
+    workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: Some(meloetta::workflow::GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+    });
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    let first = fixture.launch().await;
+    first
+        .events
+        .send(SessionEvent::Published { key: first.run.key })
+        .unwrap();
+    first.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    let second = fixture.launch().await;
+    assert_eq!(second.run.agent_kind, AgentKind::Codex);
+    assert_eq!(second.run.cwd, first.run.cwd);
+    assert!(second.run.prompt.contains("github_handoff directement"));
+    second.finish.send(Outcome::ReviewReady).unwrap();
     fixture.stop().await;
 }
 

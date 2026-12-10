@@ -14,7 +14,7 @@ use meloetta::{
     workflow::{AgentKind, Workflow},
     workspace::Workspaces,
 };
-use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -72,56 +72,81 @@ async fn main() -> ExitCode {
     }
 }
 
-enum WorkflowAgent {
-    Codex(Codex),
-    Antigravity(Antigravity),
+struct WorkflowAgents {
+    codex: Option<Codex>,
+    antigravity: Option<Antigravity>,
 }
 
-impl Agent for WorkflowAgent {
+impl Agent for WorkflowAgents {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        match kind {
+            AgentKind::Codex => self
+                .codex
+                .as_ref()
+                .is_some_and(|agent| agent.supports_publication(kind)),
+            AgentKind::Antigravity => self
+                .antigravity
+                .as_ref()
+                .is_some_and(|agent| agent.supports_publication(kind)),
+            AgentKind::Unknown => false,
+        }
+    }
+
     fn run(
         &self,
         run: Run,
         stop: watch::Receiver<bool>,
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> impl Future<Output = meloetta::agent::Outcome> + Send + 'static {
-        match self {
-            Self::Codex(agent) => Either::Left(agent.run(run, stop, events)),
-            Self::Antigravity(agent) => Either::Right(agent.run(run, stop, events)),
+        match run.agent_kind {
+            AgentKind::Codex => Either::Left(
+                self.codex
+                    .as_ref()
+                    .expect("configured Codex")
+                    .run(run, stop, events),
+            ),
+            AgentKind::Antigravity => Either::Right(
+                self.antigravity
+                    .as_ref()
+                    .expect("configured Antigravity")
+                    .run(run, stop, events),
+            ),
+            AgentKind::Unknown => unreachable!("agent preferences are validated"),
         }
     }
 }
 
-fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgent), String> {
+fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents), String> {
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
     let tracker_secret = config.tracker.provider.token_name();
-    let agent = match config.agent.kind {
-        AgentKind::Antigravity => {
-            WorkflowAgent::Antigravity(Antigravity::new(&config.antigravity, tracker_secret)?)
-        }
-        _ => WorkflowAgent::Codex(Codex::new(config.codex.clone(), tracker_secret.into())),
-    };
+    let mut antigravity = config
+        .agent
+        .preference()
+        .any(|kind| kind == AgentKind::Antigravity)
+        .then(|| Antigravity::new(&config.antigravity, tracker_secret))
+        .transpose()?;
+    let mut codex = config
+        .agent
+        .preference()
+        .any(|kind| kind == AgentKind::Codex)
+        .then(|| Codex::new(config.codex.clone(), tracker_secret.into()));
     let tracker_token = config.tracker.provider.token()?;
-    let agent = if let Some(publication) = &config.github_publish {
+    if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
         if let Some(review) = &publication.review {
             publisher = publisher.with_review(review.clone());
         }
-        match agent {
-            WorkflowAgent::Antigravity(agent) => {
-                WorkflowAgent::Antigravity(agent.with_publisher(publisher))
-            }
-            WorkflowAgent::Codex(agent) => WorkflowAgent::Codex(agent.with_publisher(publisher)),
-        }
-    } else {
-        agent
-    };
+        let publisher = Arc::new(publisher);
+        antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));
+        codex = codex.map(|agent| agent.with_publisher(publisher));
+    }
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?;
-    Ok((workspaces, tracker, agent))
+    Ok((workspaces, tracker, WorkflowAgents { codex, antigravity }))
 }
 
 fn dashboard_listener(

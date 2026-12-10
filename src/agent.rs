@@ -1,4 +1,5 @@
 use crate::tracker::Ticket;
+use crate::workflow::AgentKind;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -10,15 +11,18 @@ use tokio::time::Instant;
 pub enum Outcome {
     Completed,
     LocalHandoff,
+    PublicationPending,
     HandedOff,
     ReviewReady,
     Transient(&'static str),
     Permanent(&'static str),
+    QuotaExhausted(Option<OffsetDateTime>),
     Cancelled,
 }
 
 pub struct Run {
     pub key: u64,
+    pub agent_kind: AgentKind,
     pub ticket: Ticket,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -68,6 +72,9 @@ pub enum SessionEvent {
     HandoffFailed {
         key: u64,
     },
+    Published {
+        key: u64,
+    },
     ReviewObserved {
         key: u64,
         observation: ReviewObservation,
@@ -84,6 +91,10 @@ pub enum SessionEvent {
 }
 
 pub trait Agent {
+    fn supports_publication(&self, _kind: AgentKind) -> bool {
+        false
+    }
+
     fn run(
         &self,
         run: Run,

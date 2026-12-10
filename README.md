@@ -123,6 +123,32 @@ redémarre le service pour autoriser une nouvelle tentative.
 La [recette sur un ticket de test](specs/012-antigravity-cli/quickstart.md)
 décrit la validation avec une installation authentifiée.
 
+## Reprendre un ticket après épuisement d’un quota
+
+Liste les agents de secours dans l’ordre souhaité. `kind` désigne le premier
+choix et vaut `codex` par défaut. Sans `fallback`, le workflow utilise ce seul
+agent.
+
+```yaml
+agent:
+  kind: codex
+  fallback: [antigravity]
+```
+
+Configure chaque agent listé. Quand un agent signale un quota épuisé,
+Meloetta suspend ses nouvelles tentatives jusqu’à l’échéance annoncée. Sans
+échéance exploitable, une tentative peut vérifier sa disponibilité après
+10 secondes au plus, selon `agent.max_retry_backoff_ms`.
+
+Le premier agent disponible poursuit dans la même copie avec les fichiers
+modifiés et les commits. Si tous les agents compatibles sont suspendus,
+le ticket attend la prochaine échéance. Le tableau de bord et les journaux
+indiquent les agents concernés, le motif et l’échéance.
+
+Avec la publication activée, chaque agent configuré peut reprendre la PR à
+l’aide des outils du workflow, sous réserve de la politique headless
+d’Antigravity. La CI exigée s’applique au SHA publié avant la remise en revue.
+
 ## Consulter le tableau de bord local
 
 Lance `meloetta --port 8080` et ouvre `http://127.0.0.1:8080`. Tu peux aussi
@@ -166,7 +192,7 @@ de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
 
 La publication nécessite une identité Git locale pour créer les commits.
 Codex utilise les outils dynamiques expérimentaux de son app-server.
-Avec `agent.kind: antigravity`, Meloetta ajoute au prompt la commande
+Pour une tentative Antigravity, Meloetta ajoute au prompt la commande
 `meloetta agent-tool` et le chemin du socket Unix de la tentative. Autorise cette
 commande dans les permissions headless d’Antigravity. L’agent lit le lien ou le
 diagnostic dans la réponse JSON. Meloetta effectue le push et les appels

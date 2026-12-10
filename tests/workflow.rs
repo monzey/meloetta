@@ -202,3 +202,42 @@ fn selects_agent_at_workflow_level() {
         .is_err()
     );
 }
+
+#[test]
+fn agent_fallback_extends_the_preference_order_and_validates_every_agent() {
+    use meloetta::workflow::AgentKind::{Antigravity, Codex};
+
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+    for (config, expected) in [
+        ("", vec![Codex]),
+        ("agent:\n  kind: antigravity\n", vec![Antigravity]),
+        (
+            "agent:\n  fallback: [antigravity]\n",
+            vec![Codex, Antigravity],
+        ),
+        (
+            "agent:\n  kind: antigravity\n  fallback: [codex]\n",
+            vec![Antigravity, Codex],
+        ),
+    ] {
+        assert_eq!(
+            parse(config)
+                .unwrap()
+                .settings
+                .agent
+                .preference()
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
+    for invalid in [
+        "agent:\n  fallback: [unknown]\n",
+        "agent:\n  fallback: [codex]\n",
+        "agent:\n  fallback: [antigravity, antigravity]\n",
+        "agent:\n  fallback: [antigravity]\nantigravity:\n  turn_timeout_ms: 0\n",
+        "agent:\n  kind: antigravity\n  fallback: [codex]\ncodex:\n  read_timeout_ms: 0\n",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}

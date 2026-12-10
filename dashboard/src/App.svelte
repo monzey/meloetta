@@ -37,6 +37,8 @@
     retryable_failure: 'Échec avec relance',
     failed: 'Échec définitif',
     cancelled: 'Tentative annulée',
+    agent_quota_exhausted: 'Quota épuisé',
+    publication_pending: 'Publication en attente',
   };
   const reasons = {
     continuation: 'Poursuite du ticket',
@@ -65,7 +67,12 @@
     workspace_cleanup_failed: 'Nettoyage de la copie de travail impossible',
     prompt_render_failed: 'Construction du prompt impossible',
     ticket_no_longer_eligible: 'Le ticket ne remplit plus les conditions de routage',
+    agent_quota_exhausted: 'Quota épuisé',
+    agent_quota_wait: 'En attente de la disponibilité d’un agent',
+    publication_agent_required: 'La copie est prête pour la publication',
+    publication_agent_unavailable: 'Aucun agent configuré ne peut publier',
   };
+  const agents = { codex: 'Codex', antigravity: 'Antigravity' };
   const ciLabels = {
     unknown: 'CI inconnue',
     pending: 'CI en cours',
@@ -163,6 +170,11 @@
             <p>{row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
               ? 'Remise en revue' : 'En cours'} · {row.agent_kind === 'antigravity'
                 ? 'Antigravity · métriques Codex indisponibles' : 'Codex'} · {row.turn_count} tour(s)</p>
+            {#if row.resume_reason}
+              <p>{agents[row.resumed_from]} · {reason(row.resume_reason)}
+                {#if row.quota_retry_at} · Nouvelle vérification le {@render timestamp(row.quota_retry_at)}{/if}
+              </p>
+            {/if}
             {@render details(row)}
           </article>
         {:else}
@@ -176,7 +188,7 @@
             {@render ticket(row)}
             <p>Tentative {row.attempt} · Dans {seconds(Math.ceil((Date.parse(row.due_at) - now) / 1000))}
               · {@render timestamp(row.due_at)}</p>
-            <p>{reason(row.reason)}</p>
+            <p>{reason(row.reason)}{#if row.agent_kind} · {agents[row.agent_kind]}{/if}</p>
             {@render details(row, row.reason === row.last_event.reason)}
           </article>
         {:else}
