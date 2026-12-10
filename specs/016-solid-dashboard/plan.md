@@ -10,7 +10,7 @@ Remplacer le rendu Svelte par Solid dans `dashboard/`, en conservant le client H
 
 - JavaScript JSX, Solid 1.x et `vite-plugin-solid` compatible avec Vite 8. Node 22 reste la version de référence dans devenv, Nix et GitHub Actions.
 - Le store Solid contient l’instantané décrit dans le [modèle de données](data-model.md). Des signaux portent l’heure courante et l’état de connexion. Le composant gère le cycle de vie du transport et du minuteur.
-- `npm test` garde le test Node du flux. Une vérification ciblée du frontend compilé couvre la réactivité et le détail du commit. Les tests Cargo couvrent l’API et les ressources embarquées.
+- `npm test` exécute le test Node du flux (`live.test.js`) ainsi que le test de rendu SSR des métriques globales, par agent et actives (`metrics.test.js`). Une vérification ciblée du frontend compilé couvre la réactivité et le détail du commit. Les tests Cargo couvrent l’API et les ressources embarquées.
 - Le paquet utilise `importNpmLock` pour préparer les dépendances avant le build isolé. Le nouveau composant se trouve dans `dashboard/src`, déjà inclus au paquet.
 
 ## Vérification de la constitution
@@ -29,5 +29,5 @@ Solid remplace le moteur de rendu et le plugin Vite compile son JSX. Le panneau 
 
 1. [Recherche](research.md) — confirmer la compatibilité des dépendances et la préservation des interactions.
 2. Concevoir le [modèle](data-model.md), le [contrat](contracts/dashboard.md) et les [scénarios de validation](quickstart.md).
-3. Mettre à jour `dashboard/package.json`, son verrou, `dashboard/vite.config.js`, `dashboard/src/main.js` et le composant `dashboard/src/App.jsx`.
+3. Mettre à jour `dashboard/package.json`, son verrou, `dashboard/vite.config.js`, `dashboard/src/main.js`, les composants `dashboard/src/App.jsx` et `dashboard/src/Metrics.jsx`, ainsi que `dashboard/src/metrics.test.js`.
 4. Vérifier `build.rs`, `src/dashboard.rs`, `package.nix` et `.github/workflows/nix.yml` avec la sortie Vite. Mettre à jour la documentation du frontend.

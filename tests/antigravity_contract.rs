@@ -1,6 +1,6 @@
 use meloetta::{
     adapters::antigravity::Antigravity,
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     tracker::Ticket,
     workflow::{AntigravitySettings, Workflow},
 };
@@ -47,12 +47,12 @@ fn run(cwd: &Path) -> Run {
 }
 
 #[tokio::test]
-async fn sends_rendered_prompt_and_runs_without_secrets_or_codex_metrics() {
+async fn sends_rendered_prompt_and_runs_without_secrets_or_usage() {
     if std::env::var_os("MELOETTA_ANTIGRAVITY_TEST_CHILD").is_none() {
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "sends_rendered_prompt_and_runs_without_secrets_or_codex_metrics",
+                "sends_rendered_prompt_and_runs_without_secrets_or_usage",
             ])
             .env("MELOETTA_ANTIGRAVITY_TEST_CHILD", "1")
             .env("LANG", "custom-tracker-secret")
@@ -99,6 +99,48 @@ async fn sends_rendered_prompt_and_runs_without_secrets_or_codex_metrics() {
             .unwrap(),
         json!({"event": "user", "message": {"content": prompt}})
     );
+}
+
+#[tokio::test]
+async fn reports_partial_step_usage_and_terminal_totals() {
+    for (scenario, expected) in [
+        (
+            "usage",
+            vec![
+                (Some(10), None, Some(12)),
+                (Some(10), Some(2), Some(12)),
+                (Some(14), Some(3), Some(17)),
+                (Some(14), None, Some(17)),
+            ],
+        ),
+        ("result_usage", vec![(None, Some(0), Some(25))]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), scenario, 5_000);
+        let (_stop, cancel) = watch::channel(false);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+        let mut reported = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            match event {
+                SessionEvent::Metrics {
+                    key: 7,
+                    usage:
+                        TokenUsage {
+                            input_tokens,
+                            output_tokens,
+                            total_tokens,
+                        },
+                    rate_limits: None,
+                } => reported.push((input_tokens, output_tokens, total_tokens)),
+                SessionEvent::TurnCompleted { key: 7, reply } => reply.send(Ok(())).unwrap(),
+                SessionEvent::Started { key: 7, .. } | SessionEvent::Activity { key: 7 } => {}
+                _ => panic!("unexpected session event"),
+            }
+        }
+        assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+        assert_eq!(reported, expected, "{scenario}");
+    }
 }
 
 #[tokio::test]

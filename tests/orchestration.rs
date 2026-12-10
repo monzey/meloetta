@@ -994,6 +994,7 @@ async fn session_metrics_aggregate_tokens_runtime_and_rate_limits() {
         assert_eq!(event["issue_identifier"], issue);
     }
     assert_eq!(metrics[3]["session_id"], "second-turn");
+    assert!(metrics.iter().all(|event| event["agent_kind"] == "codex"));
     assert_eq!(metrics[4]["rate_limits"], old_limit.to_string());
     assert_eq!(metrics[7]["rate_limits"], new_limit.to_string());
     let finished: Vec<_> = fields
@@ -1004,6 +1005,149 @@ async fn session_metrics_aggregate_tokens_runtime_and_rate_limits() {
     assert_eq!(finished[0]["duration_seconds"], 2.0);
     assert_eq!(finished[1]["duration_seconds"], 3.0);
     assert_eq!(finished[1]["outcome"], "Cancelled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_and_logs_attribute_metrics_across_quota_fallback() {
+    use futures_util::StreamExt;
+
+    let capture = capture_logs();
+    let issue = "multi-agent-metrics";
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(issue, 1)];
+    let (launches, pending) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches,
+            announce_session: true,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, pending, runner);
+    let first = fixture.launch().await;
+    first
+        .events
+        .send(SessionEvent::Metrics {
+            key: first.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(12),
+                output_tokens: Some(3),
+                total_tokens: Some(15),
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(2_000).await;
+    first.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    let second = fixture.launch().await;
+    assert_eq!(second.run.agent_kind, AgentKind::Antigravity);
+    step(3_000).await;
+    let active = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(active["running"][0]["seconds_running"], 3.0);
+    assert!(active["running"][0]["tokens"].is_null());
+    assert_eq!(active["agent_totals"]["seconds_running"], 5.0);
+    assert_eq!(
+        active["metrics_by_agent"]["antigravity"]["seconds_running"],
+        3.0
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut events = response.into_body().into_data_stream();
+    let initial = events.next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&initial)
+            .unwrap()
+            .starts_with("event: state\n")
+    );
+    second
+        .events
+        .send(SessionEvent::Metrics {
+            key: second.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(17),
+                output_tokens: Some(0),
+                total_tokens: Some(17),
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(0).await;
+    let active = dashboard_json(&router, "/api/v1/state").await;
+    let update = events.next().await.unwrap().unwrap();
+    let update = std::str::from_utf8(&update).unwrap();
+    let streamed: Value = serde_json::from_str(
+        update
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    for field in [
+        "agent_totals",
+        "metrics_by_agent",
+        "running",
+        "codex_totals",
+    ] {
+        assert_eq!(streamed[field], active[field]);
+    }
+    assert_eq!(
+        active["agent_totals"],
+        json!({
+            "input_tokens":29, "output_tokens":3, "total_tokens":32, "seconds_running":5.0
+        })
+    );
+    assert_eq!(
+        active["metrics_by_agent"]["antigravity"],
+        json!({
+            "input_tokens":17, "output_tokens":0, "total_tokens":17, "seconds_running":3.0
+        })
+    );
+    assert_eq!(active["metrics_by_agent"]["codex"], active["codex_totals"]);
+    assert_eq!(active["codex_totals"]["seconds_running"], 2.0);
+    assert_eq!(active["running"][0]["tokens"]["output_tokens"], 0);
+
+    step(1_000).await;
+    second.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(0).await;
+    step(100).await;
+    let ended = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(ended["agent_totals"]["seconds_running"], 6.0);
+    assert_eq!(
+        ended["metrics_by_agent"]["antigravity"]["seconds_running"],
+        4.0
+    );
+    assert_eq!(ended["agent_totals"]["total_tokens"], 32);
+    assert_eq!(ended["running"], json!([]));
+    fixture.stop().await;
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let metrics: Vec<_> = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .filter(|fields| fields["issue_id"] == issue && fields["event"] == "session_metrics")
+        .collect();
+    assert_eq!(metrics.len(), 4);
+    assert_eq!(metrics[1]["agent_kind"], "codex");
+    assert_eq!(metrics[1]["seconds_running"], 2.0);
+    assert_eq!(metrics[3]["agent_kind"], "antigravity");
+    assert_eq!(metrics[3]["seconds_running"], 6.0);
+    assert_eq!(metrics[3]["total_tokens"], 32);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1789,10 +1933,12 @@ async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
 async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
     use meloetta::workflow::AgentKind;
 
+    let capture = capture_logs();
+    let issue = "agy-without-usage";
     let (temp, workspaces, _) = workspace_fixture(100, 1);
     let path = temp.path().join("WORKFLOW.md");
     let tracker = FakeTracker::default();
-    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1), ticket("second", 2)];
+    tracker.0.lock().unwrap().tickets = vec![ticket(issue, 1), ticket("second", 2)];
     let start = || {
         let mut workflow = Workflow::load(&path).unwrap();
         workflow.settings.agent.kind = AgentKind::Antigravity;
@@ -1825,17 +1971,6 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
         .events
         .send(SessionEvent::Activity { key: first.run.key })
         .unwrap();
-    first
-        .events
-        .send(SessionEvent::Metrics {
-            key: first.run.key,
-            usage: TokenUsage {
-                total_tokens: Some(999),
-                ..Default::default()
-            },
-            rate_limits: None,
-        })
-        .unwrap();
     step(60).await;
     let snapshot = dashboard_json(&router, "/api/v1/state").await;
     assert_eq!(snapshot["running"][0]["agent_kind"], "antigravity");
@@ -1846,6 +1981,11 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
     );
     assert_eq!(snapshot["codex_totals"]["total_tokens"], 0);
     assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
+    assert_eq!(snapshot["agent_totals"]["seconds_running"], 0.06);
+    assert_eq!(
+        snapshot["metrics_by_agent"]["antigravity"]["seconds_running"],
+        0.06
+    );
 
     first.finish.send(Outcome::LocalHandoff).unwrap();
     step(0).await;
@@ -1855,7 +1995,17 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
         "local_handoff"
     );
     assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
+    assert_eq!(snapshot["agent_totals"]["seconds_running"], 0.06);
     assert_eq!(snapshot["counts"]["retrying"], 0);
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let metrics = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .find(|fields| fields["issue_id"] == issue && fields["event"] == "session_metrics")
+        .unwrap();
+    assert_eq!(metrics["agent_kind"], "antigravity");
+    assert_eq!(metrics["seconds_running"], 0.06);
+    assert_eq!(metrics["total_tokens"], 0);
 
     step(100).await;
     let second = wait_for_launch(&mut launches).await;

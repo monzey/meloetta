@@ -1,6 +1,7 @@
-import { For, Show, batch, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, batch, createSignal, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 import { connectDashboard } from './live.js';
+import Metrics from './Metrics.jsx';
 
 const number = new Intl.NumberFormat('fr');
 const date = new Intl.DateTimeFormat('fr', { dateStyle: 'medium', timeStyle: 'medium' });
@@ -151,16 +152,6 @@ export default function App() {
     });
   });
 
-  const elapsed = createMemo(() => {
-    const snapshot = state.snapshot;
-    if (!snapshot) return 0;
-    const running = snapshot.codex_totals.seconds_running;
-    if (connection() !== 'live' || !snapshot.running.some((row) => row.agent_kind === 'codex')) {
-      return running;
-    }
-    return running + Math.max(0, now() - Date.parse(snapshot.generated_at)) / 1000;
-  });
-
   return (
     <main>
       <header class="page-header">
@@ -178,12 +169,7 @@ export default function App() {
       }>
         {(snapshot) => (
           <>
-            <dl class="metrics" aria-label="Métriques Codex">
-              <div><dt>Tokens d’entrée</dt><dd>{number.format(snapshot().codex_totals.input_tokens)}</dd></div>
-              <div><dt>Tokens de sortie</dt><dd>{number.format(snapshot().codex_totals.output_tokens)}</dd></div>
-              <div><dt>Total de tokens</dt><dd>{number.format(snapshot().codex_totals.total_tokens)}</dd></div>
-              <div><dt>Durée cumulée</dt><dd>{seconds(elapsed())}</dd></div>
-            </dl>
+            <Metrics snapshot={snapshot()} now={now()} live={connection() === 'live'} />
 
             <div class="queues">
               <section aria-labelledby="running">
@@ -195,13 +181,13 @@ export default function App() {
                       <p>
                         {row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
                           ? 'Remise en revue' : 'En cours'}
-                        {' · '}{row.agent_kind === 'antigravity'
-                          ? 'Antigravity · métriques Codex indisponibles' : 'Codex'}
+                        {' · '}{agents[row.agent_kind] ?? row.agent_kind}
                         {' · '}{row.turn_count} tour(s)
                       </p>
+                      <Metrics snapshot={snapshot()} now={now()} live={connection() === 'live'} attempt={row} />
                       <Show when={row.resume_reason}>
                         <p>
-                          {agents[row.resumed_from]} · {reason(row.resume_reason)}
+                          {agents[row.resumed_from] ?? row.resumed_from} · {reason(row.resume_reason)}
                           <Show when={row.quota_retry_at}>
                             {' · Nouvelle vérification le '}<Timestamp value={row.quota_retry_at} />
                           </Show>
@@ -227,7 +213,7 @@ export default function App() {
                           {' · '}<Timestamp value={row.due_at} />
                         </p>
                         <Show when={!checkingCi()}>
-                          <p>{reason(row.reason)}<Show when={row.agent_kind}> · {agents[row.agent_kind]}</Show></p>
+                          <p>{reason(row.reason)}<Show when={row.agent_kind}> · {agents[row.agent_kind] ?? row.agent_kind}</Show></p>
                         </Show>
                         <EventDetails row={row} reasonAlreadyShown={row.reason === row.last_event.reason} />
                       </article>

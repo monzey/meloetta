@@ -6,13 +6,13 @@
 
 ### US1 — Suivre l’activité en direct (P1)
 
-L’opérateur consulte les compteurs Codex, les tentatives actives et les relances pour savoir ce qui est en cours et quand le prochain contrôle aura lieu.
+L’opérateur consulte les compteurs globaux et par agent, les tentatives actives (avec leur durée et compteurs de tokens) et les relances pour savoir ce qui est en cours et quand le prochain contrôle aura lieu.
 
 **Test indépendant** — Fournir un instantané initial, interrompre le flux puis transmettre un nouvel instantané après reconnexion.
 
 1. À l’ouverture, la page indique le chargement, puis affiche l’instantané initial. Elle passe à « En direct » au premier événement d’état.
 2. En cas de coupure, la page signale la reconnexion, conserve le dernier instantané et se resynchronise à l’événement suivant.
-3. Chaque seconde, les échéances se rapprochent et la durée Codex progresse lorsqu’une tentative Codex est active et le flux est en direct.
+3. Chaque seconde, les échéances se rapprochent et les durées globale, par agent et des tentatives actives progressent lorsqu’une tentative est active et que le flux est en direct.
 
 ### US2 — Examiner un ticket et sa publication (P2)
 
@@ -36,12 +36,12 @@ L’opérateur ouvre le tableau de bord local fourni dans le binaire et accède 
 
 - Si l’instantané initial est indisponible, la page signale la reconnexion et accepte le prochain état reçu.
 - Les listes vides conservent leurs messages dédiés. Les liens optionnels et le détail du commit n’apparaissent que lorsque la donnée associée est disponible.
-- La durée se base sur le total publié lorsque le flux est interrompu ou qu’aucune tentative Codex n’est active. Le compte à rebours reste borné à zéro.
+- La durée se base sur les totaux publiés lorsque le flux est interrompu ou qu’aucune tentative n’est active. Une tentative sans compteur de tokens indique qu’aucun compteur n’a été reçu, et les compteurs partiels affichent `—` pour les valeurs absentes. Le compte à rebours reste borné à zéro.
 
 ## Exigences
 
 - **FR-001** — Conserver l’initialisation par l’instantané HTTP, les trois états de connexion et la resynchronisation par flux d’événements.
-- **FR-002** — Afficher les compteurs et les trois listes existantes, avec une actualisation des durées et échéances chaque seconde selon les règles actuelles.
+- **FR-002** — Afficher les compteurs globaux (`agent_totals`), la ventilation par agent (`metrics_by_agent`), les durées et compteurs par tentative active ainsi que les trois listes existantes, avec une actualisation des durées et échéances chaque seconde selon les règles actuelles.
 - **FR-003** — Conserver l’affichage des liens, badges CI, motifs, résultats, bascules d’agent et échéances de quota, ainsi que l’état du détail du commit pour un même ticket.
 - **FR-004** — Préserver la présentation et la navigation accessible, dont les régions nommées, le statut annoncé et l’ouverture du détail au clavier.
 - **FR-005** — Préserver les réponses HTTP et le format des événements sur les routes existantes, ainsi que l’intégration des ressources dans le binaire.
@@ -49,7 +49,7 @@ L’opérateur ouvre le tableau de bord local fourni dans le binaire et accède 
 
 ### Entités principales
 
-- Instantané d’activité avec compteurs, totaux et listes de tentatives, relances et résultats.
+- Instantané d’activité avec compteurs, totaux globaux et par agent, et listes de tentatives (avec durée et tokens éventuels), relances et résultats.
 - Ticket identifié de façon stable, avec dernier événement et éventuelles données de publication, de CI et de quota.
 
 ### Exigences Symphony

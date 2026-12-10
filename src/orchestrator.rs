@@ -1,6 +1,6 @@
 use crate::{
-    agent::{Agent, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent},
-    dashboard::{self, Dashboard, DashboardState, Tokens},
+    agent::{Agent, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage},
+    dashboard::{self, Dashboard, DashboardState, Totals},
     tracker::{Ticket, Tracker},
     workflow::{AgentKind, GitHubPublishSettings, Workflow},
     workspace::Workspaces,
@@ -39,30 +39,21 @@ struct Running<T> {
     started_at_utc: OffsetDateTime,
     turn_count: u64,
     last_activity: Instant,
-    reported_tokens: Tokens,
+    reported_tokens: TokenUsage,
     stop: watch::Sender<bool>,
     stop_reason: Option<StopReason>,
     handing_off: bool,
 }
 
-fn accumulate_tokens(total: &mut u64, previous: &mut u64, reported: Option<u64>) {
-    if let Some(reported) = reported
-        && reported > *previous
-    {
-        *total = total.saturating_add(reported - *previous);
-        *previous = reported;
-    }
-}
-
 #[derive(Default)]
 struct SessionMetrics {
-    tokens: Tokens,
-    ended_runtime: Duration,
+    by_agent: HashMap<AgentKind, Totals>,
     rate_limits: Option<Map<String, Value>>,
 }
 
 impl SessionMetrics {
     fn log<T>(&self, run: &Running<T>, active_runtime: Duration) {
+        let totals = Totals::sum(&self.by_agent);
         let rate_limits = self
             .rate_limits
             .as_ref()
@@ -73,10 +64,11 @@ impl SessionMetrics {
             issue_identifier = %run.ticket.identifier,
             attempt_key = run.key,
             session_id = run.session.as_deref(),
-            input_tokens = self.tokens.input_tokens,
-            output_tokens = self.tokens.output_tokens,
-            total_tokens = self.tokens.total_tokens,
-            seconds_running = self.ended_runtime.saturating_add(active_runtime).as_secs_f64(),
+            agent_kind = run.agent_kind.as_str(),
+            input_tokens = totals.input_tokens,
+            output_tokens = totals.output_tokens,
+            total_tokens = totals.total_tokens,
+            seconds_running = totals.runtime.saturating_add(active_runtime).as_secs_f64(),
             rate_limits = rate_limits.as_deref(),
         );
     }
@@ -252,7 +244,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 turn_count: run.turn_count,
                 started_at: dashboard::date(run.started_at_utc),
                 started: run.started_at,
-                tokens: (run.agent_kind == AgentKind::Codex).then(|| run.reported_tokens.clone()),
+                tokens: (!run.reported_tokens.is_empty()).then(|| run.reported_tokens.clone()),
                 phase: if run.stop_reason.is_some() {
                     "stopping"
                 } else if run.handing_off {
@@ -262,8 +254,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 },
             }),
             retrying,
-            self.metrics.tokens.clone(),
-            self.metrics.ended_runtime,
+            self.metrics.by_agent.clone(),
         );
     }
 
@@ -653,7 +644,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             events.clone(),
         );
         tracing::info!(event = "attempt_launched", issue_id = %ticket.id, issue_identifier = %ticket.identifier,
-            attempt, attempt_key = key, ?agent_kind, codex_metrics_available = (agent_kind == AgentKind::Codex));
+            attempt, attempt_key = key, ?agent_kind);
         let started_at = Instant::now();
         if let Some(dashboard) = &mut self.dashboard {
             dashboard.record(&ticket, "attempt_launched", None, false);
@@ -677,7 +668,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             started_at_utc: OffsetDateTime::now_utc(),
             turn_count: 0,
             last_activity: started_at,
-            reported_tokens: Tokens::default(),
+            reported_tokens: TokenUsage::default(),
             stop,
             stop_reason: None,
             handing_off: false,
@@ -729,26 +720,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             } => {
                 let now = Instant::now();
                 run.last_activity = now;
-                if run.agent_kind != AgentKind::Codex {
-                    return;
-                }
-                let previous = &mut run.reported_tokens;
-                let tokens = &mut self.metrics.tokens;
-                accumulate_tokens(
-                    &mut tokens.input_tokens,
-                    &mut previous.input_tokens,
-                    usage.input_tokens,
-                );
-                accumulate_tokens(
-                    &mut tokens.output_tokens,
-                    &mut previous.output_tokens,
-                    usage.output_tokens,
-                );
-                accumulate_tokens(
-                    &mut tokens.total_tokens,
-                    &mut previous.total_tokens,
-                    usage.total_tokens,
-                );
+                let delta = run.reported_tokens.update(&usage);
+                self.metrics
+                    .by_agent
+                    .entry(run.agent_kind)
+                    .or_default()
+                    .add_usage(delta);
                 if let Some(rate_limits) = rate_limits {
                     self.metrics.rate_limits = Some(rate_limits);
                 }
@@ -862,11 +839,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
                     session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome,
                     duration_seconds = duration.as_secs_f64());
-                if run.agent_kind == AgentKind::Codex {
-                    self.metrics.ended_runtime =
-                        self.metrics.ended_runtime.saturating_add(duration);
-                    self.metrics.log(&run, Duration::ZERO);
-                }
+                let totals = self.metrics.by_agent.entry(run.agent_kind).or_default();
+                totals.runtime = totals.runtime.saturating_add(duration);
+                self.metrics.log(&run, Duration::ZERO);
                 if let Some(dashboard) = &mut self.dashboard {
                     let (event, reason) = match (&run.stop_reason, &outcome) {
                         (Some(StopReason::Withdrawn { .. }), _) => {

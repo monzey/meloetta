@@ -77,8 +77,9 @@ explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le t
 Tant que le ticket reste actif et routable et que le plafond le permet, le tour
 suivant se déroule dans le même processus et le même thread Codex.
 
-Les journaux JSON `session_metrics` indiquent le cumul des tokens, le temps
-d’exécution cumulé et la dernière limite de débit reçue. Le
+Les journaux JSON `session_metrics` indiquent le cumul global des tokens et de la
+durée, ainsi que la dernière limite de débit reçue. Ils identifient l’agent avec
+`agent_kind` et sont émis à la fin de chaque tentative. Le
 [contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
 décrit les valeurs et leur unité.
 
@@ -105,9 +106,9 @@ rechargement valide applique le choix du moteur aux futures tentatives.
 Antigravity traite un prompt rendu par tentative dans le répertoire du ticket.
 La CLI applique ses [permissions locales](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode).
 Les actions nécessitant une approbation peuvent être refusées en mode headless.
-Le tableau de bord affiche l’activité et les motifs d’échec. Ses compteurs de
-tokens et de durée restent propres à Codex. Les jetons GitHub du service restent
-dans Meloetta.
+Le tableau de bord affiche l’activité, les motifs d’échec, la durée de la
+tentative et les compteurs de tokens transmis par Antigravity. Les jetons GitHub
+du service restent dans Meloetta.
 
 Sans configuration de publication, l’événement `local_handoff` indique le chemin
 de la copie remise. La copie
@@ -165,8 +166,10 @@ L’écoute est limitée à `127.0.0.1` et se configure au démarrage. Sans port
 configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
-La page affiche les tentatives actives, les relances, les derniers résultats
-et les métriques Codex. Pour chaque publication suivie, elle indique le dernier
+La page affiche les cumuls de tokens et de durée pour l’ensemble du service,
+puis par agent. Chaque tentative active affiche sa durée en direct et ses
+compteurs dès qu’ils sont disponibles. La page affiche aussi les relances et
+les derniers résultats. Pour chaque publication suivie, elle indique le dernier
 état CI observé, son horodatage et le lien du run GitHub Actions dès qu’il est
 disponible. Le suivi continue entre les tentatives. Les données sont conservées
 en mémoire jusqu’au redémarrage. [Contrat du tableau de bord](specs/016-solid-dashboard/contracts/dashboard.md) ·
