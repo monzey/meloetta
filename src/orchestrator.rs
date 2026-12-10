@@ -2,7 +2,7 @@ use crate::{
     agent::{Agent, Outcome, Run, SessionEvent},
     dashboard::{self, Dashboard, DashboardState, Tokens},
     tracker::{Ticket, Tracker},
-    workflow::Workflow,
+    workflow::{AgentKind, Workflow},
     workspace::Workspaces,
 };
 use ::time::OffsetDateTime;
@@ -20,6 +20,7 @@ use tokio::{
 
 struct Running<T> {
     key: u64,
+    agent_kind: AgentKind,
     ticket: Ticket,
     attempt: Option<u32>,
     path: PathBuf,
@@ -180,11 +181,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         dashboard.publish(
             self.running.as_ref().map(|run| dashboard::Active {
                 issue_id: run.ticket.id.clone(),
+                agent_kind: run.agent_kind,
                 attempt: run.attempt.unwrap_or(0),
                 turn_count: run.turn_count,
                 started_at: dashboard::date(run.started_at_utc),
                 started: run.started_at,
-                tokens: run.reported_tokens.clone(),
+                tokens: (run.agent_kind == AgentKind::Codex).then(|| run.reported_tokens.clone()),
                 phase: if run.stop_reason.is_some() {
                     "stopping"
                 } else if run.handing_off {
@@ -399,7 +401,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     .collect();
                 candidates.sort_by(|left, right| left.rank().cmp(&right.rank()));
                 for ticket in candidates {
-                    if !self.cleanup_before_start(&ticket) {
+                    if !self.can_start(&ticket) {
                         continue;
                     }
                     self.start(ticket, None);
@@ -411,10 +413,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     fn stop_stalled(&mut self) {
-        let timeout_ms = self.workflow.settings.codex.stall_timeout_ms;
-        if timeout_ms <= 0 {
-            return;
-        }
         let Some(run) = self
             .running
             .as_mut()
@@ -422,6 +420,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         else {
             return;
         };
+        let settings = &self.workflow.settings;
+        let timeout_ms = match run.agent_kind {
+            AgentKind::Antigravity => settings.antigravity.stall_timeout_ms,
+            _ => settings.codex.stall_timeout_ms,
+        };
+        if timeout_ms <= 0 {
+            return;
+        }
         let idle = run.last_activity.elapsed();
         if idle > Duration::from_millis(timeout_ms as u64) {
             run.stop_reason = Some(StopReason::Stalled);
@@ -452,6 +458,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let key = self.next_key;
         let path = self.workspaces.path(&ticket);
         let (stop, mut cancellation) = watch::channel(false);
+        let agent_kind = self.workflow.settings.agent.kind;
         let events = self.events.clone();
         let workspace = self.workspaces.clone();
         let run = self.agent.run(
@@ -466,13 +473,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             events.clone(),
         );
         tracing::info!(event = "attempt_launched", issue_id = %ticket.id, issue_identifier = %ticket.identifier,
-            attempt, attempt_key = key);
+            attempt, attempt_key = key, ?agent_kind, codex_metrics_available = (agent_kind == AgentKind::Codex));
         let started_at = Instant::now();
         if let Some(dashboard) = &mut self.dashboard {
             dashboard.record(&ticket, "attempt_launched", None, false);
         }
         self.running = Some(Running {
             key,
+            agent_kind,
             ticket: ticket.clone(),
             attempt,
             path,
@@ -521,12 +529,23 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             return;
         };
         match event {
-            SessionEvent::Activity { .. } => run.last_activity = Instant::now(),
+            SessionEvent::Activity { .. } => {
+                run.last_activity = Instant::now();
+                if run.agent_kind == AgentKind::Antigravity
+                    && run.stop_reason.is_none()
+                    && let Some(dashboard) = &mut self.dashboard
+                {
+                    dashboard.record(&run.ticket, "agent_activity", None, false);
+                }
+            }
             SessionEvent::Metrics {
                 usage, rate_limits, ..
             } => {
                 let now = Instant::now();
                 run.last_activity = now;
+                if run.agent_kind != AgentKind::Codex {
+                    return;
+                }
                 let previous = &mut run.reported_tokens;
                 let tokens = &mut self.metrics.tokens;
                 accumulate_tokens(
@@ -582,7 +601,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             SessionEvent::Started { session_id, .. } => {
                 tracing::info!(event = "session_started", issue_id = %run.ticket.id,
-                    issue_identifier = %run.ticket.identifier, attempt_key = key, %session_id);
+                    issue_identifier = %run.ticket.identifier, attempt_key = key, agent_kind = ?run.agent_kind, %session_id);
+                run.last_activity = Instant::now();
                 run.session = Some(session_id);
                 run.turn_count = run.turn_count.saturating_add(1);
                 if let Some(dashboard) = &mut self.dashboard
@@ -598,20 +618,38 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             } => {
                 let run = self.running.take().expect("checked active run");
                 let duration = finished_at.saturating_duration_since(run.started_at);
-                self.metrics.ended_runtime = self.metrics.ended_runtime.saturating_add(duration);
                 let outcome = match (&run.stop_reason, outcome) {
                     (Some(StopReason::Stalled), outcome)
                         if !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady) =>
                     {
                         Outcome::Transient("agent_stalled")
                     }
+                    (None, Outcome::LocalHandoff) => {
+                        match run.workspaces.mark_local_handoff(&run.ticket) {
+                            Ok(()) => {
+                                tracing::info!(event = "local_handoff", issue_id = %run.ticket.id,
+                                    issue_identifier = %run.ticket.identifier, attempt_key = key,
+                                    path = %run.path.display());
+                                Outcome::LocalHandoff
+                            }
+                            Err(error) => {
+                                tracing::error!(event = "local_handoff_failed", issue_id = %run.ticket.id,
+                                    attempt_key = key, path = %run.path.display(), %error);
+                                Outcome::Permanent("workspace_handoff_failed")
+                            }
+                        }
+                    }
                     (_, outcome) => outcome,
                 };
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
-                    session_id = run.session.as_deref(), path = %run.path.display(), ?outcome,
+                    session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome,
                     duration_seconds = duration.as_secs_f64());
-                self.metrics.log(&run, Duration::ZERO);
+                if run.agent_kind == AgentKind::Codex {
+                    self.metrics.ended_runtime =
+                        self.metrics.ended_runtime.saturating_add(duration);
+                    self.metrics.log(&run, Duration::ZERO);
+                }
                 let same_scope = self.workflow.settings.tracker.matches_scope(&run.scope);
                 if let Some(dashboard) = &mut self.dashboard {
                     let (event, reason) = match (&run.stop_reason, &outcome) {
@@ -619,6 +657,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             ("withdrawn", Some("ticket_no_longer_eligible"))
                         }
                         (_, Outcome::Completed) => ("completed", None),
+                        (_, Outcome::LocalHandoff) => ("local_handoff", None),
                         (_, Outcome::HandedOff) => ("published", None),
                         (_, Outcome::ReviewReady) => ("review_ready", None),
                         (_, Outcome::Transient(reason)) => ("retryable_failure", Some(*reason)),
@@ -661,7 +700,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Outcome::HandedOff | Outcome::Permanent(_) => {
                         self.blocked.insert(run.ticket.id);
                     }
-                    Outcome::ReviewReady => {
+                    Outcome::LocalHandoff | Outcome::ReviewReady => {
                         self.pending.remove(&run.ticket.id);
                     }
                     Outcome::Cancelled => {}
@@ -687,15 +726,29 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn cleanup_before_start(&mut self, ticket: &Ticket) -> bool {
+    fn can_start(&mut self, ticket: &Ticket) -> bool {
         let ready = self
             .cleanup_pending
             .remove(&ticket.id)
             .is_none_or(|workspaces| self.cleanup(ticket, workspaces));
-        if !ready && let Some(dashboard) = &mut self.dashboard {
-            dashboard.record(ticket, "failed", Some("workspace_cleanup_failed"), true);
+        if !ready {
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(ticket, "failed", Some("workspace_cleanup_failed"), true);
+            }
+            return false;
         }
-        ready
+        match self.workspaces.locally_handed_off(ticket) {
+            Ok(handed_off) => !handed_off,
+            Err(error) => {
+                tracing::error!(event = "local_handoff_unreadable", issue_id = %ticket.id,
+                    path = %self.workspaces.path(ticket).display(), %error);
+                if let Some(dashboard) = &mut self.dashboard {
+                    dashboard.record(ticket, "failed", Some("workspace_handoff_failed"), true);
+                }
+                self.blocked.insert(ticket.id.clone());
+                false
+            }
+        }
     }
 
     fn cleanup(&mut self, ticket: &Ticket, workspaces: Workspaces) -> bool {
@@ -774,7 +827,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 if self.running.is_none() {
-                    if self.cleanup_before_start(&ticket) {
+                    if self.can_start(&ticket) {
                         self.start(ticket, Some(retry.attempt));
                     }
                 } else {

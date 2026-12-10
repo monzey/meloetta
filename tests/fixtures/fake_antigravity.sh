@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -eu
+[[ "$*" == '--input-format stream-json --output-format stream-json' ]]
+[[ ! -t 0 && ! -t 1 && ! -t 2 ]]
+[[ -z "${MELOETTA_GITHUB_TOKEN+x}${MELOETTA_GITHUB_PUBLISH_TOKEN+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${CODEX_HOME+x}" ]]
+[[ "${LANG-}" != custom-tracker-secret ]]
+IFS= read -r request
+printf '%s\n' "$request" > request.json
+if IFS= read -r extra; then exit 2; fi
+pwd -P > cwd.txt
+scenario=$(cat scenario.txt)
+if [[ "$scenario" == auth ]]; then
+    echo 'authentication required' >&2
+    exit 1
+fi
+printf '%s\n' '{"event":"init","conversation_id":"agy-test","init":{}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE"}}'
+case "$scenario" in
+    wait)
+        trap 'wait "$worker" || true; printf stopped > stopped.txt; exit 0' TERM
+        sleep 30 &
+        worker=$!
+        echo "$worker" > ready.txt
+        wait "$worker"
+        ;;
+    denied)
+        echo 'Headless mode: permission denied for write_to_file' >&2
+        ;;
+    tool_denied)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"Rejected by policy"}}}}'
+        ;;
+    diagnostic_error)
+        echo 'Error: the backend did not apply the change' >&2
+        ;;
+    result_error)
+        echo '{"event":"result","result":{"status":"WAITING"}}'
+        exit 0
+        ;;
+    truncated)
+        exit 0
+        ;;
+esac
+printf worked > changes.txt
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","usage":{"total_tokens":999}}}'
+if [[ "$scenario" == bad_exit ]]; then exit 1; fi

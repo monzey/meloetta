@@ -1,7 +1,8 @@
 # Meloetta
 
-Meloetta orchestre des sessions Codex à partir de tickets GitHub Issues, avec une
-copie de travail dédiée par ticket. Le MVP traite un ticket à la fois.
+Meloetta orchestre des sessions d’agent à partir de tickets GitHub Issues, avec
+une copie de travail dédiée par ticket. Il traite un ticket à la fois et utilise
+Codex par défaut.
 
 ## Installer avec NixOS ou Home Manager
 
@@ -31,8 +32,8 @@ Si ton module attend `inputs` en argument, transmets-le via
 (`home-manager.extraSpecialArgs` si Home Manager est intégré à NixOS).
 
 Après avoir appliqué ta configuration, vérifie l’installation avec
-`meloetta --help`. Le paquet fournit Git et Bash à Meloetta. Installe Codex
-séparément, rends-le accessible dans le `PATH`, puis authentifie-le avec
+`meloetta --help`. Le paquet fournit Git et Bash à Meloetta. Pour un workflow
+Codex, installe Codex séparément, rends-le accessible dans le `PATH`, puis authentifie-le avec
 `codex login`. Meloetta utilise `codex app-server`.
 
 Depuis un clone de Meloetta, `nix build` permet aussi de vérifier le
@@ -54,7 +55,8 @@ sha256sum -c "$archive.sha256" &&
 ```
 
 Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
-`bash` et `codex` sur la machine, laisse-les dans le `PATH` et authentifie Codex.
+`bash` et l’agent sélectionné, rends-les accessibles dans le `PATH` et
+authentifie l’agent.
 
 ## Lancer le service
 
@@ -79,6 +81,48 @@ Les journaux JSON `session_metrics` indiquent le cumul des tokens, le temps
 d’exécution cumulé et la dernière limite de débit reçue. Le
 [contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
 décrit les valeurs et leur unité.
+
+## Utiliser Google Antigravity CLI
+
+Installe `agy` et authentifie-le une première fois en mode interactif avec le
+compte qui lance Meloetta. Dans l’en-tête du workflow, sélectionne l’agent et
+retire le bloc `github_publish` si le workflow le définit.
+
+```yaml
+agent:
+  kind: antigravity
+antigravity:
+  executable: agy
+  turn_timeout_ms: 3600000
+  stall_timeout_ms: 300000
+```
+
+`agent.kind` accepte `codex` et `antigravity`. Sa valeur par défaut est
+`codex`. L’exécutable Antigravity accepte un nom sur le `PATH` ou un chemin
+absolu. Les valeurs Antigravity de l’exemple sont les défauts. Le délai
+d’inactivité peut être désactivé avec une valeur négative ou nulle. Un
+rechargement valide applique le choix du moteur aux futures tentatives.
+
+Antigravity traite un prompt rendu par tentative dans le répertoire du ticket.
+La CLI applique ses [permissions locales](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode).
+Les actions nécessitant une approbation peuvent être refusées en mode headless.
+Le tableau de bord affiche l’activité et les motifs d’échec. Ses compteurs de
+tokens et de durée restent propres à Codex. Les jetons GitHub du service restent
+dans Meloetta. La configuration `github_publish` est incompatible avec
+Antigravity dans cette version.
+
+L’événement `local_handoff` indique le chemin de la copie remise. La copie
+reste disponible après redémarrage du service tant que le ticket reste ouvert.
+Pour réarmer cette copie, retire uniquement le fichier
+`.git/meloetta-local-handoff` à l’intérieur de celle-ci. Le ticket doit encore
+remplir les conditions de routage. La tentative suivante ouvre une nouvelle
+conversation et retrouve les fichiers de la copie. Si tu veux réarmer tout en
+changeant le prompt, arrête Meloetta, modifie le workflow, retire le marqueur,
+puis redémarre avec la même racine. Après un échec définitif, corrige sa cause et
+redémarre le service pour autoriser une nouvelle tentative.
+
+La [recette sur un ticket de test](specs/012-antigravity-cli/quickstart.md)
+décrit la validation avec une installation authentifiée.
 
 ## Consulter le tableau de bord local
 

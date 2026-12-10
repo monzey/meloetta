@@ -305,16 +305,7 @@ impl Fixture {
     }
 
     async fn launch(&mut self) -> Launch {
-        // Clone completion depends on real filesystem I/O. Avoid advancing a paused
-        // clock while waiting for Git to finish.
-        for _ in 0..2000 {
-            if let Ok(launch) = self.launches.try_recv() {
-                return launch;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-            tokio::task::yield_now().await;
-        }
-        panic!("no launch")
+        wait_for_launch(&mut self.launches).await
     }
 
     async fn stop(self) {
@@ -324,6 +315,18 @@ impl Fixture {
             .unwrap()
             .unwrap();
     }
+}
+
+async fn wait_for_launch(launches: &mut mpsc::UnboundedReceiver<Launch>) -> Launch {
+    // Clone completion depends on real filesystem I/O. Keep the clock paused while Git runs.
+    for _ in 0..2000 {
+        if let Ok(launch) = launches.try_recv() {
+            return launch;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    panic!("no launch")
 }
 
 struct ObservedCodex(Codex, mpsc::UnboundedSender<String>);
@@ -1259,4 +1262,132 @@ async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
             "{event}: {logs}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
+    use meloetta::workflow::AgentKind;
+
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1), ticket("second", 2)];
+    let start = || {
+        let mut workflow = Workflow::load(&path).unwrap();
+        workflow.settings.agent.kind = AgentKind::Antigravity;
+        let (launches, pending) = mpsc::unbounded_channel();
+        let mut runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches,
+                announce_session: true,
+            },
+        );
+        let router = runner.enable_dashboard().router();
+        let (shutdown, receiver) = watch::channel(false);
+        (
+            tokio::spawn(runner.run(receiver)),
+            shutdown,
+            pending,
+            router,
+        )
+    };
+
+    let (task, shutdown, mut launches, router) = start();
+    let first = wait_for_launch(&mut launches).await;
+    let copy = first.run.cwd.clone();
+    std::fs::write(copy.join("sample.txt"), "preserved").unwrap();
+    first
+        .events
+        .send(SessionEvent::Activity { key: first.run.key })
+        .unwrap();
+    first
+        .events
+        .send(SessionEvent::Metrics {
+            key: first.run.key,
+            usage: TokenUsage {
+                total_tokens: Some(999),
+                ..Default::default()
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(60).await;
+    let snapshot = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(snapshot["running"][0]["agent_kind"], "antigravity");
+    assert_eq!(snapshot["running"][0]["tokens"], Value::Null);
+    assert_eq!(
+        snapshot["running"][0]["last_event"]["event"],
+        "agent_activity"
+    );
+    assert_eq!(snapshot["codex_totals"]["total_tokens"], 0);
+    assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
+
+    first.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    let snapshot = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(
+        snapshot["issues"][0]["last_result"]["event"],
+        "local_handoff"
+    );
+    assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
+    assert_eq!(snapshot["counts"]["retrying"], 0);
+
+    step(100).await;
+    let second = wait_for_launch(&mut launches).await;
+    assert_eq!(second.run.ticket.id, "second");
+    second.finish.send(Outcome::Permanent("fixture")).unwrap();
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+    tracker.0.lock().unwrap().tickets.truncate(1);
+
+    let (task, shutdown, mut launches, _) = start();
+    step(5000).await;
+    assert!(matches!(
+        launches.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    std::fs::remove_file(copy.join(".git/meloetta-local-handoff")).unwrap();
+    step(100).await;
+    let resumed = wait_for_launch(&mut launches).await;
+    assert_eq!(resumed.run.cwd, copy);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sample.txt")).unwrap(),
+        "preserved"
+    );
+    resumed.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_obeys_its_own_stall_timeout_and_tracker_withdrawal() {
+    use meloetta::workflow::AgentKind;
+
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.antigravity.stall_timeout_ms = 200;
+    workflow.settings.codex.stall_timeout_ms = 0;
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    let stalled = fixture.launch().await;
+    step(300).await;
+    assert!(*stalled.stop.borrow());
+    stalled.finish.send(Outcome::Cancelled).unwrap();
+    step(0).await;
+    step(10_000).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.cwd, stalled.run.cwd);
+    fixture.tracker.0.lock().unwrap().on_refresh = Some(Withdrawal::Unlabelled);
+    step(100).await;
+    assert!(*retry.stop.borrow());
+    retry.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    assert!(!retry.run.cwd.join(".git/meloetta-local-handoff").exists());
+    fixture.stop().await;
 }

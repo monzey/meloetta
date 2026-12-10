@@ -19,6 +19,7 @@
     attempt_stalled: 'Tentative bloquée',
     turn_started: 'Tour démarré',
     turn_completed: 'Tour terminé',
+    agent_activity: 'Activité Antigravity',
     metrics_updated: 'Métriques mises à jour',
     retry_scheduled: 'Relance planifiée',
     retry_withdrawn: 'Relance annulée',
@@ -30,6 +31,7 @@
     refresh_failed: 'Lecture du ticket impossible',
     withdrawn: 'Ticket retiré',
     completed: 'Tentative terminée',
+    local_handoff: 'Copie remise à l’opérateur',
     published: 'PR publiée',
     review_ready: 'PR prête pour revue',
     retryable_failure: 'Échec avec relance',
@@ -38,10 +40,21 @@
   };
   const reasons = {
     continuation: 'Poursuite du ticket',
-    agent_stalled: 'Codex ne répond plus',
+    agent_stalled: 'L’agent ne répond plus',
     agent_turn_failed: 'Le tour Codex a échoué',
     agent_turn_timeout: 'Délai du tour Codex dépassé',
     agent_command_unavailable: 'Commande Codex indisponible',
+    antigravity_executable_unavailable: 'Exécutable Antigravity indisponible',
+    antigravity_authentication_required: 'Authentification Antigravity requise',
+    antigravity_permission_denied: 'Action refusée par Antigravity',
+    antigravity_waiting_for_input: 'Antigravity attend une intervention',
+    antigravity_turn_timeout: 'Délai de la tentative Antigravity dépassé',
+    antigravity_tool_failed: 'Échec d’un outil Antigravity',
+    antigravity_diagnostic_error: 'Erreur dans les diagnostics Antigravity',
+    antigravity_missing_result: 'Résultat Antigravity manquant',
+    antigravity_result_failed: 'Échec signalé par Antigravity',
+    antigravity_exit_failed: 'Le processus Antigravity a échoué',
+    workspace_handoff_failed: 'Enregistrement de la remise locale impossible',
     issue_refresh_failed: 'Lecture du ticket impossible',
     review_handoff_pending: 'Remise en revue en attente',
     review_feedback_failed: 'Lecture des retours de revue impossible',
@@ -82,7 +95,8 @@
   });
 
   let elapsed = $derived(snapshot
-    ? snapshot.codex_totals.seconds_running + (connection === 'live' && snapshot.counts.running
+    ? snapshot.codex_totals.seconds_running + (connection === 'live' &&
+      snapshot.running.some((row) => row.agent_kind === 'codex')
       ? Math.max(0, now - Date.parse(snapshot.generated_at)) / 1000
       : 0)
     : 0);
@@ -145,7 +159,8 @@
           <article>
             {@render ticket(row)}
             <p>{row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
-              ? 'Remise en revue' : 'En cours'} · {row.turn_count} tour(s)</p>
+              ? 'Remise en revue' : 'En cours'} · {row.agent_kind === 'antigravity'
+                ? 'Antigravity · métriques Codex indisponibles' : 'Codex'} · {row.turn_count} tour(s)</p>
             {@render details(row)}
           </article>
         {:else}

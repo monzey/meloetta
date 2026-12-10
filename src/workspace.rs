@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
@@ -18,6 +18,7 @@ pub struct Workspaces {
 }
 
 const OWNER: &str = ".git/meloetta-owner";
+const LOCAL_HANDOFF: &str = ".git/meloetta-local-handoff";
 
 fn failure(reason: &'static str) -> io::Error {
     io::Error::other(reason)
@@ -109,6 +110,31 @@ impl Workspaces {
         if owner != ticket.id {
             return Err(failure("workspace owner mismatch"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn locally_handed_off(&self, ticket: &Ticket) -> io::Result<bool> {
+        let path = self.path(ticket);
+        let marker = path.join(LOCAL_HANDOFF);
+        match fs::symlink_metadata(marker) {
+            Ok(entry) if entry.is_file() => {
+                self.ownership(&path, ticket)?;
+                Ok(true)
+            }
+            Ok(_) => Err(failure("invalid local handoff marker")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn mark_local_handoff(&self, ticket: &Ticket) -> io::Result<()> {
+        let path = self.path(ticket);
+        self.ownership(&path, ticket)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(LOCAL_HANDOFF))?;
         Ok(())
     }
 
