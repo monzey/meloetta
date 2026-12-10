@@ -71,6 +71,54 @@ case "$scenario" in
         echo '{"event":"result","result":{"status":"SUCCESS","usage":{"output_tokens":0,"total_tokens":25}}}'
         exit 0
         ;;
+    stream_responses)
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Préparation "}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Vérification "}}'
+        for ((i = 0; i < 60; i++)); do
+            echo '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"."}}'
+        done
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" du correctif ghp_12"}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"croisée."}}' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"34567890abcdef en cours "}}' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"terminée."}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Réponse en une ligne.","usage":{"thinking_tokens":551}}}' \
+            '{"event":"step_update","step_update":{"state":"DONE","step_type":"message","text":"Ancien message."}}' \
+            '{"event":"step_update","step_update":{"state":"DONE","step_type":"assistant","message":"Ancien assistant."}}' \
+            '{"event":"step_update","step_update":{"state":"DONE","step_type":"response","summary":"Ancienne réponse."}}' \
+            '{"event":"step_update","step_update":{"state":"DONE","step_type":"text","text":"Ancien texte."}}' \
+            '{"event":"result","result":{"status":"SUCCESS","response":"Compte rendu final.\nVérifications terminées.","summary":"Ancien repli."}}'
+        exit 0
+        ;;
+    response_limits)
+        for ((i = 1; i <= 51; i++)); do
+            printf '{"event":"step_update","step_update":{"step_index":%d,"state":"ACTIVE","step_type":"agent_response","text_delta":"Réponse %d "}}\n' "$i" "$i"
+        done
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response"}}' \
+            '{"event":"step_update","step_update":{"step_index":51,"state":"DONE","step_type":"agent_response"}}'
+        printf -v long_word '%*s' 8195 ''
+        printf '{"event":"step_update","step_update":{"step_index":52,"state":"ACTIVE","step_type":"agent_response","text_delta":"Début %s"}}\n' "${long_word// /é}"
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":52,"state":"DONE","step_type":"agent_response","text_delta":" suite hors limite"}}' \
+            '{"event":"result","result":{"status":"SUCCESS"}}'
+        exit 0
+        ;;
+    stream_tools)
+        actual_cwd=$(pwd -P)
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input","summary":"PRIVATE_PROMPT","tool_name":"run_command"}}' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cargo test --locked TOKEN=fixture-secret"},"output":"PRIVATE_TOOL_OUTPUT"}}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":""}}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"'"$actual_cwd"'/src/lib.rs"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"search_web"}}' \
+            '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"subagent","subagent_info":{"subagents":[{"type_name":"explorer","role":"/outside/private-role","conversation_id":"PRIVATE_CONVERSATION","log_uri":"file:///outside/private-log","workspace_uris":["file:///outside/private-workspace"]},{"role":"Relecture Rust"},{"type_name":"ghp_1234567890abcdef"},{"type_name":"file:///outside/private-type","role":"C:\\outside\\private-role"}]}}}' \
+            '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"checkpoint","title":"PRIVATE_CHECKPOINT"}}' \
+            '{"event":"result","result":{"status":"SUCCESS"}}'
+        exit 0
+        ;;
     activity)
         actual_cwd=$(pwd -P)
         printf '%s\n' \
@@ -78,6 +126,8 @@ case "$scenario" in
             '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_info":{"name":"edit_file","args":{"Path":"'"$actual_cwd"'/src/orchestrator.rs"}}}}' \
             '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","tool_info":{"name":"run_command","args":{"CommandLine":"'\''/usr/bin/meloetta'\'' agent-tool '\''/tmp/mlt-secret/rpc'\'' github_publish '\''{\"commit\":\"abc\"}'\''"}}}}' \
             '{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"thinking","summary":"Vérification du diff"}}' \
+            '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"thought","thought":"Contrôle des cas limites"}}' \
+            '{"event":"step_update","step_update":{"step_index":6,"state":"DONE","step_type":"reasoning","text":"Analyse explicite"}}' \
             '{"event":"result","result":{"status":"SUCCESS","summary":"Correctif appliqué et vérifié."}}'
         exit 0
         ;;

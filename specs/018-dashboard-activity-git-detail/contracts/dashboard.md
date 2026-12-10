@@ -36,7 +36,7 @@ Chaque objet ticket présent dans `issues[]`, aplati dans `running[]` et `retryi
 En plus des champs du ticket (`issue_id`, `issue_identifier`, `issue_title`, `issue_url`, `last_event`, `last_result`, `review`, `current_activity`) et des champs `running` / `retry` existants, la réponse expose :
 
 - `activity` (`array<ActivityStep>`) : jusqu’aux 50 dernières étapes normalisées du ticket, classées de la plus ancienne à la plus récente.
-- `last_turn_summary` (`string | null`) : dernier compte rendu de fin de tour sanitizé (<= 2 000 caractères), ou `null`.
+- `last_turn_summary` (`string | null`) : dernier compte rendu assaini (<= 2 000 caractères), ou `null`. Antigravity peut l’actualiser pendant une réponse, à la clôture du message et à la réception du résultat final.
 - `git` (`object | null`) : aperçu lecture seule de la copie de travail calculé à la demande, ou `null` si la copie n’existe pas encore, est en cours de préparation, a été nettoyée ou ne peut pas être vérifiée :
   ```json
   {

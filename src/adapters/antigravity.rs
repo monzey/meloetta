@@ -4,14 +4,15 @@ use crate::{
         publication, resolve_executable, terminate,
     },
     agent::{
-        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
-        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, MAX_ACTIVITY_SUMMARY_CHARS, Outcome,
+        Run, SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
+        sanitize_summary, sanitize_turn_summary,
     },
     workflow::{AgentKind, AntigravitySettings},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env,
     path::{Path, PathBuf},
     process::Stdio,
@@ -409,6 +410,7 @@ async fn read_stream(
     let mut blocked = None;
     let mut tool_failed = false;
     let mut usage = StreamUsage::default();
+    let mut responses = StreamResponses::default();
     while line(&mut stdout, &mut buffer).await? {
         let message: Value = serde_json::from_slice(&buffer)
             .map_err(|_| Outcome::Permanent("antigravity_invalid_json"))?;
@@ -436,11 +438,15 @@ async fn read_stream(
                         );
                     }
                 }
-                let activity = extract_step_activity(step, cwd);
+                let (activity, turn_summary) = match step["step_type"].as_str() {
+                    Some("agent_response") => responses.update(step),
+                    Some("user_input" | "checkpoint") => (None, None),
+                    _ => (extract_step_activity(step, cwd), None),
+                };
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step: activity,
-                    turn_summary: None,
+                    turn_summary,
                 });
                 if let Some(tokens) = token_usage(&step["usage"]) {
                     usage.step(step["step_index"].as_u64(), &tokens);
@@ -491,6 +497,107 @@ async fn read_stream(
     Ok(())
 }
 
+#[derive(Default)]
+struct StreamResponses {
+    pending: VecDeque<(u64, ResponseText)>,
+}
+
+impl StreamResponses {
+    fn update(&mut self, step: &Value) -> (Option<ActivityStep>, Option<String>) {
+        const MAX_PENDING_RESPONSES: usize = 50;
+
+        let index = step["step_index"].as_u64();
+        let delta = step["text_delta"].as_str().unwrap_or_default();
+        let position = index.and_then(|index| {
+            self.pending
+                .iter()
+                .position(|(pending_index, _)| *pending_index == index)
+        });
+        match step["state"].as_str() {
+            Some("ACTIVE")
+                if let Some(index) = index
+                    && !delta.is_empty() =>
+            {
+                let position = position.unwrap_or_else(|| {
+                    if self.pending.len() == MAX_PENDING_RESPONSES {
+                        self.pending.pop_front();
+                    }
+                    self.pending.push_back((index, ResponseText::default()));
+                    self.pending.len() - 1
+                });
+                let response = &mut self.pending[position].1;
+                if response.truncated {
+                    return (None, None);
+                }
+                response.append(delta);
+                let preview = if response.truncated || delta.contains(char::is_whitespace) {
+                    response.preview()
+                } else {
+                    None
+                };
+                (None, preview)
+            }
+            Some("DONE") => {
+                let mut response = position
+                    .and_then(|position| self.pending.remove(position))
+                    .map(|(_, response)| response)
+                    .unwrap_or_default();
+                response.append(delta);
+                let step = ActivityStep::new(
+                    ActivityKind::Message,
+                    &response.text,
+                    Some(ActivityStatus::Completed),
+                );
+                (step, sanitize_turn_summary(&response.text))
+            }
+            _ => (None, None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResponseText {
+    text: String,
+    last_preview: Option<String>,
+    truncated: bool,
+}
+
+impl ResponseText {
+    fn append(&mut self, delta: &str) {
+        const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+        if self.truncated {
+            return;
+        }
+        let remaining = MAX_RESPONSE_BYTES - self.text.len();
+        if delta.len() <= remaining {
+            self.text.push_str(delta);
+        } else {
+            let end = delta.floor_char_boundary(remaining);
+            self.text.push_str(&delta[..end]);
+            self.truncated = true;
+            if !delta[end..].starts_with(char::is_whitespace) {
+                let end = self.text.rfind(char::is_whitespace).unwrap_or_default();
+                self.text.truncate(end);
+            }
+        }
+    }
+
+    fn preview(&mut self) -> Option<String> {
+        // Wait for a word boundary so a secret split across deltas is redacted as a whole.
+        let text = if self.truncated {
+            &self.text
+        } else {
+            self.text.rsplit_once(char::is_whitespace)?.0
+        };
+        let summary = sanitize_turn_summary(text)?;
+        if self.last_preview.as_ref() == Some(&summary) {
+            return None;
+        }
+        self.last_preview = Some(summary.clone());
+        Some(summary)
+    }
+}
+
 fn step_status(step: &Value) -> Option<ActivityStatus> {
     if !step["tool_info"]["error"].is_null() {
         return Some(ActivityStatus::Failed);
@@ -512,13 +619,36 @@ fn step_status(step: &Value) -> Option<ActivityStatus> {
 
 fn extract_step_activity(step: &Value, cwd: &Path) -> Option<ActivityStep> {
     let status = step_status(step);
+    if let Some(subagents) = step["subagent_info"]["subagents"].as_array() {
+        let mut summary = String::from("Délégation");
+        let mut separator = " : ";
+        for subagent in subagents {
+            let label = [&subagent["type_name"], &subagent["role"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .filter(|value| !value.contains(['/', '\\', ':']))
+                .find_map(|value| sanitize_summary(value, MAX_ACTIVITY_SUMMARY_CHARS));
+            if let Some(label) = label {
+                summary.push_str(separator);
+                summary.push_str(&label);
+                separator = ", ";
+                if summary.len() >= MAX_ACTIVITY_SUMMARY_CHARS {
+                    break;
+                }
+            }
+        }
+        return ActivityStep::new(ActivityKind::Tool, &summary, status);
+    }
+
     let tool_info = &step["tool_info"];
-    if tool_info.is_object() {
-        let name = tool_info["name"]
-            .as_str()
-            .or_else(|| tool_info["tool_name"].as_str())
-            .or_else(|| tool_info["tool"].as_str())
-            .unwrap_or("");
+    let name = first_str(&[
+        &tool_info["name"],
+        &tool_info["tool_name"],
+        &tool_info["tool"],
+        &step["tool_name"],
+    ])
+    .unwrap_or_default();
+    if tool_info.is_object() || !name.is_empty() {
         let lower_name = name.to_ascii_lowercase();
         let command = first_str(&[
             &tool_info["command"],
@@ -529,6 +659,7 @@ fn extract_step_activity(step: &Value, cwd: &Path) -> Option<ActivityStep> {
             &tool_info["input"]["CommandLine"],
             &tool_info["parameters"]["command"],
             &tool_info["parameters"]["CommandLine"],
+            &tool_info["parameters"]["cmd"],
         ]);
         let path = first_str(&[
             &tool_info["path"],
@@ -544,6 +675,9 @@ fn extract_step_activity(step: &Value, cwd: &Path) -> Option<ActivityStep> {
             &tool_info["input"]["file_path"],
             &tool_info["parameters"]["path"],
             &tool_info["parameters"]["Path"],
+            &tool_info["parameters"]["file_path"],
+            &tool_info["parameters"]["TargetFile"],
+            &tool_info["parameters"]["AbsolutePath"],
         ]);
         let error_label = tool_info["error"]["type"]
             .as_str()
@@ -616,8 +750,8 @@ fn extract_step_activity(step: &Value, cwd: &Path) -> Option<ActivityStep> {
 
 fn extract_result_activity(result: &Value, ok: bool) -> (Option<ActivityStep>, Option<String>) {
     let text = first_str(&[
-        &result["summary"],
         &result["response"],
+        &result["summary"],
         &result["text"],
         &result["message"],
         &result["output"],
