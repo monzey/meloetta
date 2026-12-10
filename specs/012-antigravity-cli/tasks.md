@@ -36,6 +36,7 @@
 
 - [X] T012 [P] Documenter la configuration et le réarmement dans `README.md` et la recette opérateur dans `specs/012-antigravity-cli/quickstart.md`.
 - [X] T013 Relire le diff, vérifier les critères et exécuter les contrôles de `specs/012-antigravity-cli/quickstart.md`.
+- [X] T014 Rendre `tests/fixtures/fake_antigravity.sh` exécutable pour que `patchShebangs` le traite dans `package.nix`. Vérifier la réécriture de l’interpréteur, puis rejouer les contrôles de la phase de validation.
 
 ## Dépendances
 
@@ -53,3 +54,12 @@ autres cibles Cargo et les doctests ont ensuite réussi, ainsi que
 révision verrouillée de Nixpkgs manque en local et le bac à sable ne résout pas
 `github.com`. Les contrôles Cargo ont utilisé la chaîne Rust locale. La recette
 avec une installation Antigravity authentifiée est documentée pour l’opérateur.
+
+En CI, Cargo et le tableau de bord ont réussi. Le build Nix ARM a échoué
+sur `antigravity_contract` parce que `patchShebangs` ignorait le faux
+exécutable versionné sans le droit d’exécution. Le hook Nix local a confirmé
+qu’il réécrit l’interpréteur après la correction et que le script s’exécute.
+Les contrôles Cargo et du tableau de bord ci-dessus ont été rejoués avec les
+mêmes résultats. `nix --offline build --no-link` est bloqué localement par
+l’accès au socket du démon Nix. La CI valide l’empaquetage sur les deux
+architectures.
