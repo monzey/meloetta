@@ -2063,3 +2063,224 @@ async fn antigravity_obeys_its_own_stall_timeout_and_tracker_withdrawal() {
     assert!(!retry.run.cwd.join(".git/meloetta-local-handoff").exists());
     fixture.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn grok_quota_failover_records_metrics_logs_and_local_handoff() {
+    let capture = capture_logs();
+    let issue = "grok-failover-metrics";
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Grok];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(issue, 1)];
+    let (launch, mut launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker,
+        FakeAgent {
+            launches: launch,
+            announce_session: true,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+
+    let first = wait_for_launch(&mut launches).await;
+    assert_eq!(first.run.agent_kind, AgentKind::Antigravity);
+    step(20).await;
+    first
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        )))
+        .unwrap();
+    step(0).await;
+
+    let second = wait_for_launch(&mut launches).await;
+    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    assert_eq!(second.run.cwd, first.run.cwd);
+    second
+        .events
+        .send(SessionEvent::Activity {
+            key: second.run.key,
+        })
+        .unwrap();
+    second
+        .events
+        .send(SessionEvent::Metrics {
+            key: second.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(7),
+                total_tokens: Some(107),
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(80).await;
+
+    let snapshot = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(snapshot["running"][0]["agent_kind"], "grok");
+    assert_eq!(snapshot["running"][0]["resumed_from"], "antigravity");
+    assert_eq!(
+        snapshot["running"][0]["resume_reason"],
+        "agent_quota_exhausted"
+    );
+    assert_eq!(
+        snapshot["running"][0]["tokens"],
+        json!({"input_tokens": 100, "output_tokens": 7, "total_tokens": 107})
+    );
+    assert_eq!(snapshot["metrics_by_agent"]["grok"]["total_tokens"], 107);
+    assert_eq!(
+        snapshot["metrics_by_agent"]["grok"]["seconds_running"],
+        0.08
+    );
+    assert_eq!(snapshot["agent_totals"]["total_tokens"], 107);
+
+    second.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    assert!(second.run.cwd.join(".git/meloetta-local-handoff").exists());
+    let final_snapshot = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(
+        final_snapshot["issues"][0]["last_result"]["event"],
+        "local_handoff"
+    );
+    assert_eq!(
+        final_snapshot["metrics_by_agent"]["grok"]["seconds_running"],
+        0.08
+    );
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let metrics = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .find(|fields| {
+            fields["issue_id"] == issue
+                && fields["event"] == "session_metrics"
+                && fields["agent_kind"] == "grok"
+        })
+        .unwrap();
+    assert_eq!(metrics["input_tokens"], 100);
+    assert_eq!(metrics["output_tokens"], 7);
+    assert_eq!(metrics["total_tokens"], 107);
+
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn grok_obeys_its_own_stall_timeout_and_disables_when_non_positive() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Grok;
+    workflow.settings.grok.stall_timeout_ms = 200;
+    workflow.settings.codex.stall_timeout_ms = 0;
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    let stalled = fixture.launch().await;
+    assert_eq!(stalled.run.agent_kind, AgentKind::Grok);
+    step(300).await;
+    assert!(*stalled.stop.borrow());
+    stalled.finish.send(Outcome::Cancelled).unwrap();
+    step(0).await;
+    step(10_000).await;
+    let retry = fixture.launch().await;
+    assert_eq!(retry.run.agent_kind, AgentKind::Grok);
+    assert_eq!(retry.run.cwd, stalled.run.cwd);
+    retry.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Grok;
+    workflow.settings.grok.stall_timeout_ms = 0;
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("second", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    let active = fixture.launch().await;
+    step(1_000).await;
+    assert!(!*active.stop.borrow());
+    active.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
+    use meloetta::adapters::grok::Grok;
+    use std::os::unix::fs::PermissionsExt;
+
+    let capture = capture_logs();
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    let source = temp.path().join("source");
+    let root = temp.path().join("workspaces");
+    let valid_grok = temp.path().join("grok-bin");
+    std::fs::write(&valid_grok, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&valid_grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("grok-reload", 1)];
+    let tracker_clone = tracker.clone();
+    let (launch, launches) = mpsc::unbounded_channel();
+    let runner = Orchestrator::from_workflow(workflow_path.clone(), move |workflow| {
+        let settings = &workflow.settings;
+        if settings
+            .agent
+            .preference()
+            .any(|kind| kind == AgentKind::Grok)
+        {
+            Grok::new(&settings.grok, settings.tracker.provider.token_name())?;
+        }
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| format!("invalid workspace configuration: {error}"))?;
+        Ok((
+            workspaces,
+            tracker_clone.clone(),
+            FakeAgent {
+                launches: launch.clone(),
+                announce_session: false,
+                review: None,
+            },
+        ))
+    })
+    .unwrap();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+
+    let first = fixture.launch().await;
+    assert_eq!(first.run.agent_kind, AgentKind::Codex);
+
+    let missing_grok = fixture._temp.path().join("missing-grok");
+    fixture.replace_workflow(&format!(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  kind: grok\n  max_retry_backoff_ms: 12000\n  max_turns: 1\ngrok:\n  executable: {}\n---\n{{{{ issue.description }}}}",
+        root.display(),
+        source.display(),
+        missing_grok.display(),
+    ));
+    first.finish.send(Outcome::Transient("retry")).unwrap();
+    step(100).await;
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.lines().any(|line| {
+        let record: Value = serde_json::from_str(line).unwrap();
+        record["fields"]["event"] == "workflow_reload_failed"
+            && record["fields"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Grok executable is unavailable"))
+    }));
+
+    fixture.replace_workflow(&format!(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  kind: grok\n  max_retry_backoff_ms: 12000\n  max_turns: 1\ngrok:\n  executable: {}\n---\n{{{{ issue.description }}}}",
+        root.display(),
+        source.display(),
+        valid_grok.display(),
+    ));
+    step(10_000).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    second.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}

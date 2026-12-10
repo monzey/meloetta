@@ -1,0 +1,629 @@
+use crate::{
+    adapters::{
+        github::publish::{PublicationSession, Publisher},
+        publication, resolve_executable, terminate,
+    },
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    workflow::{AgentKind, GrokSettings},
+};
+use serde_json::Value;
+use std::{
+    env,
+    fs::Permissions,
+    io::{self, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
+
+#[derive(Clone)]
+pub struct Grok {
+    executable: PathBuf,
+    tracker_secret: Arc<str>,
+    turn_timeout: Duration,
+    model: Option<Arc<str>>,
+    permission_mode: Option<Arc<str>>,
+    sandbox: Option<Arc<str>>,
+    publisher: Option<Arc<Publisher>>,
+}
+
+impl Grok {
+    pub fn new(settings: &GrokSettings, tracker_secret: &str) -> Result<Self, String> {
+        let path = &settings.executable;
+        Ok(Self {
+            executable: resolve_executable(path).ok_or_else(|| {
+                format!(
+                    "Grok executable is unavailable (grok.executable): {}",
+                    path.display()
+                )
+            })?,
+            tracker_secret: tracker_secret.into(),
+            turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
+            model: settings.model.as_deref().map(Arc::from),
+            permission_mode: settings.permission_mode.as_deref().map(Arc::from),
+            sandbox: settings.sandbox.as_deref().map(Arc::from),
+            publisher: None,
+        })
+    }
+
+    pub fn with_publisher(mut self, publisher: impl Into<Arc<Publisher>>) -> Self {
+        self.publisher = Some(publisher.into());
+        self
+    }
+
+    fn command(&self, cwd: &Path, prompt_file: &Path) -> Command {
+        let mut command = Command::new(&self.executable);
+        command
+            .arg("--prompt-file")
+            .arg(prompt_file)
+            .args(["--output-format", "stream-json"])
+            .arg("--cwd")
+            .arg(cwd)
+            .arg("--no-memory");
+        if let Some(model) = &self.model {
+            command.args(["--model", &**model]);
+        }
+        if let Some(permission_mode) = &self.permission_mode {
+            command.args(["--permission-mode", &**permission_mode]);
+        }
+        if let Some(sandbox) = &self.sandbox {
+            command.args(["--sandbox", &**sandbox]);
+        }
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        for name in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "GROK_HOME",
+            "XAI_API_KEY",
+            "GROK_SANDBOX",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if name != &*self.tracker_secret
+                && !(self.sandbox.is_some() && name == "GROK_SANDBOX")
+                && let Some(value) = env::var_os(name)
+            {
+                command.env(name, value);
+            }
+        }
+        command
+    }
+}
+
+fn write_prompt_file(prompt: &str) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("mlt-grok-prompt-")
+        .suffix(".txt")
+        .permissions(Permissions::from_mode(0o600))
+        .tempfile()?;
+    file.write_all(prompt.as_bytes())?;
+    file.flush()?;
+    Ok(file)
+}
+
+impl Agent for Grok {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        kind == AgentKind::Grok && self.publisher.is_some()
+    }
+
+    fn run(
+        &self,
+        run: Run,
+        mut stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        let agent = self.clone();
+        async move {
+            if *stop.borrow() {
+                return Outcome::Cancelled;
+            }
+            if !run.cwd.is_absolute() || run.cwd.canonicalize().ok().as_ref() != Some(&run.cwd) {
+                return Outcome::Permanent("invalid_session_directory");
+            }
+            let mut run = run;
+            let channel = if let Some(publisher) = &agent.publisher {
+                match publication::Channel::open("Grok", publisher.review_enabled()) {
+                    Ok((channel, instructions)) => {
+                        run.prompt.push_str("\n\n");
+                        run.prompt.push_str(&instructions);
+                        Some((channel, publisher))
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "publication_channel_failed",
+                            issue_id = %run.ticket.id,
+                            issue_identifier = %run.ticket.identifier,
+                            %error
+                        );
+                        return Outcome::Permanent("grok_publication_channel_unavailable");
+                    }
+                }
+            } else {
+                None
+            };
+            let prompt_file = match write_prompt_file(&run.prompt) {
+                Ok(file) => file,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "grok_prompt_file_failed",
+                        issue_id = %run.ticket.id,
+                        issue_identifier = %run.ticket.identifier,
+                        %error
+                    );
+                    return Outcome::Permanent("grok_prompt_file_unavailable");
+                }
+            };
+            let Ok(mut child) = agent.command(&run.cwd, prompt_file.path()).spawn() else {
+                return Outcome::Permanent("grok_executable_unavailable");
+            };
+            let mut publication = PublicationSession::default();
+            let exchange = async {
+                let conversation = exchange(&mut child, &run, &events);
+                if let Some((channel, publisher)) = &channel {
+                    tokio::select! {
+                        result = conversation => result,
+                        result = channel.serve(publisher, &mut publication, &run, &events) => {
+                            tracing::warn!(
+                                event = "publication_channel_failed",
+                                issue_id = %run.ticket.id,
+                                issue_identifier = %run.ticket.identifier,
+                                error = ?result.err()
+                            );
+                            Err(Outcome::Transient("grok_publication_channel_unavailable"))
+                        }
+                    }
+                } else {
+                    conversation.await
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|requested| *requested) => Err(Outcome::Cancelled),
+                result = timeout(agent.turn_timeout, exchange) => {
+                    result.unwrap_or(Err(Outcome::Transient("grok_turn_timeout")))
+                }
+            };
+            drop(channel);
+            if result.is_err() {
+                let _ = terminate(&mut child).await;
+            }
+            drop(prompt_file);
+            if let Some(outcome) = publication.handed_off {
+                return outcome;
+            }
+            if let Err(outcome) = result {
+                return outcome;
+            }
+            let completed = if agent.publisher.is_some() {
+                if let Some(reason) = publication.review_retry {
+                    Outcome::Transient(reason)
+                } else if publication.publication_requested {
+                    Outcome::Transient("grok_publication_pending")
+                } else {
+                    Outcome::PublicationPending
+                }
+            } else {
+                Outcome::LocalHandoff
+            };
+            let (reply, refreshed) = oneshot::channel();
+            if events
+                .send(SessionEvent::TurnCompleted {
+                    key: run.key,
+                    reply,
+                })
+                .is_err()
+            {
+                return Outcome::Cancelled;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
+                result = refreshed => match result {
+                    Ok(Ok(())) => completed,
+                    // A tracker read failure after local success cannot undo the work.
+                    Ok(Err(Outcome::Transient(_))) if completed == Outcome::LocalHandoff => completed,
+                    Ok(Err(outcome)) => outcome,
+                    Err(_) => Outcome::Cancelled,
+                }
+            }
+        }
+    }
+}
+
+async fn exchange(
+    child: &mut Child,
+    run: &Run,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+) -> Result<(), Outcome> {
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let (stream, diagnostics) = tokio::join!(
+        read_stream(stdout, run.key, events),
+        read_diagnostics(stderr),
+    );
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| Outcome::Transient("grok_wait_failed"))?;
+    let diagnostics = diagnostics?;
+    if let Some(blockage @ (Blockage::Permission | Blockage::Authentication)) = diagnostics {
+        return Err(blockage.outcome());
+    }
+    if let Err(Outcome::QuotaExhausted(reset)) = stream {
+        return Err(Blockage::Quota(reset)
+            .max(diagnostics.unwrap_or(Blockage::Failure))
+            .outcome());
+    }
+    if let Some(quota @ Blockage::Quota(_)) = diagnostics
+        && !matches!(
+            stream,
+            Err(Outcome::Permanent(
+                "grok_permission_denied" | "grok_authentication_required"
+            ))
+        )
+    {
+        return Err(quota.outcome());
+    }
+    if let Some(blockage) = diagnostics
+        && matches!(stream, Err(Outcome::Transient("grok_missing_result")))
+    {
+        return Err(blockage.outcome());
+    }
+    stream?;
+    if let Some(blockage) = diagnostics {
+        return Err(blockage.outcome());
+    }
+    if !status.success() {
+        return Err(Outcome::Transient("grok_exit_failed"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Blockage {
+    Failure,
+    Quota(Option<OffsetDateTime>),
+    Permission,
+    Authentication,
+}
+
+impl Blockage {
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::Authentication => Outcome::Permanent("grok_authentication_required"),
+            Self::Permission => Outcome::Permanent("grok_permission_denied"),
+            Self::Quota(reset) => Outcome::QuotaExhausted(reset),
+            Self::Failure => Outcome::Transient("grok_diagnostic_error"),
+        }
+    }
+}
+
+fn blockage(text: &str) -> Option<Blockage> {
+    let lowered = text.to_ascii_lowercase();
+    if [
+        "not signed in",
+        "grok login",
+        "authentication required",
+        "authentication failed",
+        "not authenticated",
+        "login required",
+        "not logged in",
+        "please log in",
+        "unauthenticated",
+        "invalid api key",
+        "invalid xai_api_key",
+        "missing xai_api_key",
+        "set the xai_api_key",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+    {
+        Some(Blockage::Authentication)
+    } else if [
+        "permission required",
+        "cannot ask for approval",
+        "permission denied",
+        "permission_denied",
+        "requires approval",
+        "requires user approval",
+        "requires confirmation",
+        "approval required",
+        "approval denied",
+        "denied by policy",
+        "blocked by policy",
+        "not allowed in headless",
+        "soft-denied",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+        || ((lowered.contains("headless") || lowered.contains("non-interactive"))
+            && (lowered.contains("denied") || lowered.contains("approval")))
+    {
+        Some(Blockage::Permission)
+    } else if [
+        "usage limit",
+        "weekly limit",
+        "credit limit",
+        "spending limit",
+        "run out of credits",
+        "out of credits",
+        "insufficient credits",
+        "quota exhausted",
+        "quota has been exhausted",
+        "quota_exhausted",
+        "quota exceeded",
+        "quota_exceeded",
+        "quota reached",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+    {
+        Some(Blockage::Quota(quota_reset(text)))
+    } else if ["error:", "error ", "fatal:", "fatal "]
+        .iter()
+        .any(|prefix| lowered.trim_start().starts_with(prefix))
+    {
+        Some(Blockage::Failure)
+    } else {
+        None
+    }
+}
+
+fn quota_reset(text: &str) -> Option<OffsetDateTime> {
+    let lowered = text.to_ascii_lowercase();
+    if let Some(position) = lowered.find("resets in ") {
+        let mut remaining = &lowered[position + "resets in ".len()..];
+        let mut seconds = 0i64;
+        for (unit, multiplier) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+            let digits = remaining.trim_start();
+            let Some(end) = digits.find(|character: char| !character.is_ascii_digit()) else {
+                break;
+            };
+            if end == 0 {
+                break;
+            }
+            if let Some(rest) = digits[end..].strip_prefix(unit) {
+                let count: i64 = digits[..end].parse().ok()?;
+                seconds = seconds.checked_add(count.checked_mul(multiplier)?)?;
+                remaining = rest;
+                if remaining.is_empty() || remaining.starts_with(['.', ',', ';', ')']) {
+                    break;
+                }
+            }
+        }
+        let trailing = remaining.trim_start();
+        if seconds > 0 && (trailing.is_empty() || remaining.starts_with(['.', ',', ';', ')', ' ']))
+        {
+            return OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds));
+        }
+    }
+    if let Some(position) = lowered.find("resets at ") {
+        let candidate = text[position + "resets at ".len()..]
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['.', ',', ';', ')']);
+        if let Ok(timestamp) = OffsetDateTime::parse(candidate, &Rfc3339) {
+            return Some(timestamp);
+        }
+    }
+    None
+}
+
+async fn line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buffer: &mut Vec<u8>,
+) -> Result<bool, Outcome> {
+    const MAX_LINE: u64 = 10 * 1024 * 1024;
+    buffer.clear();
+    let size = reader
+        .take(MAX_LINE + 1)
+        .read_until(b'\n', buffer)
+        .await
+        .map_err(|_| Outcome::Transient("grok_read_failed"))?;
+    if size as u64 > MAX_LINE {
+        return Err(Outcome::Permanent("grok_invalid_frame"));
+    }
+    Ok(size != 0)
+}
+
+async fn read_diagnostics(
+    mut stderr: impl AsyncBufRead + Unpin,
+) -> Result<Option<Blockage>, Outcome> {
+    let mut buffer = Vec::new();
+    let mut blocked = None;
+    while line(&mut stderr, &mut buffer).await? {
+        let text = String::from_utf8_lossy(&buffer);
+        blocked = blocked.max(blockage(&text));
+    }
+    Ok(blocked)
+}
+
+async fn read_stream(
+    mut stdout: impl AsyncBufRead + Unpin,
+    key: u64,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+) -> Result<(), Outcome> {
+    let mut buffer = Vec::new();
+    let mut started = false;
+    let mut terminal = None;
+    let mut blocked = None;
+    let mut cumulative_usage = TokenUsage::default();
+    while line(&mut stdout, &mut buffer).await? {
+        if buffer.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let message: Value =
+            serde_json::from_slice(&buffer).map_err(|_| Outcome::Permanent("grok_invalid_json"))?;
+        if !started
+            && let Some(session_id) = message["session_id"]
+                .as_str()
+                .or_else(|| message["sessionId"].as_str())
+                .filter(|id| !id.is_empty())
+        {
+            started = true;
+            let _ = events.send(SessionEvent::Started {
+                key,
+                session_id: session_id.into(),
+            });
+        }
+        match message["type"].as_str() {
+            Some("system") => {
+                if message["subtype"].as_str() != Some("init") {
+                    let _ = events.send(SessionEvent::Activity { key });
+                }
+            }
+            Some("tool_call") => {
+                if message["subtype"].as_str() == Some("completed") {
+                    for detail in tool_call_errors(&message["tool_call"]) {
+                        blocked = blocked.max(blockage(detail).filter(|signal| {
+                            matches!(signal, Blockage::Permission | Blockage::Authentication)
+                        }));
+                    }
+                }
+                let _ = events.send(SessionEvent::Activity { key });
+            }
+            Some("result") if terminal.is_none() => {
+                for detail in result_errors(&message) {
+                    blocked = blocked.max(blockage(detail));
+                }
+                let is_error = message["is_error"].as_bool().unwrap_or(false);
+                let has_errors = result_errors(&message).next().is_some();
+                terminal = Some(match message["subtype"].as_str() {
+                    Some("success") if !is_error && !has_errors => Ok(()),
+                    _ => Err(Outcome::Transient("grok_result_failed")),
+                });
+                let _ = events.send(SessionEvent::Activity { key });
+                if let Some(usage) = token_usage(&message["usage"]) {
+                    let _ = events.send(SessionEvent::Metrics {
+                        key,
+                        usage,
+                        rate_limits: None,
+                    });
+                }
+            }
+            Some("error") if terminal.is_none() => {
+                if let Some(text) = message["message"].as_str() {
+                    blocked = blocked.max(blockage(text));
+                }
+                terminal = Some(Err(Outcome::Transient("grok_result_failed")));
+                let _ = events.send(SessionEvent::Activity { key });
+                if let Some(usage) = token_usage(&message["usage"]) {
+                    let _ = events.send(SessionEvent::Metrics {
+                        key,
+                        usage,
+                        rate_limits: None,
+                    });
+                }
+            }
+            Some("result") | None => return Err(Outcome::Permanent("grok_invalid_frame")),
+            Some(_) => {
+                let _ = events.send(SessionEvent::Activity { key });
+                let usage = token_usage(&message["usage"])
+                    .or_else(|| token_usage(&message["message"]["usage"]));
+                if let Some(step) = usage {
+                    add_usage(&mut cumulative_usage, &step);
+                    let _ = events.send(SessionEvent::Metrics {
+                        key,
+                        usage: cumulative_usage.clone(),
+                        rate_limits: None,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(blocked) = blocked {
+        return Err(blocked.outcome());
+    }
+    terminal.ok_or(Outcome::Transient("grok_missing_result"))??;
+    Ok(())
+}
+
+fn tool_call_errors(tool_call: &Value) -> impl Iterator<Item = &str> {
+    [
+        tool_call["shellToolCall"]["result"]["spawnError"]["error"].as_str(),
+        tool_call["readToolCall"]["result"]["error"]["errorMessage"].as_str(),
+        tool_call["readToolCall"]["result"]["error"].as_str(),
+        tool_call["function"]["result"]["error"].as_str(),
+        tool_call["function"]["result"]["error"]["message"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|text| !text.is_empty())
+}
+
+fn result_errors(message: &Value) -> impl Iterator<Item = &str> {
+    let single = message["error"].as_str().into_iter();
+    let list = message["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    single.chain(list).filter(|text| !text.is_empty())
+}
+
+fn add_usage(total: &mut TokenUsage, step: &TokenUsage) {
+    fn add(target: &mut Option<u64>, delta: Option<u64>) {
+        if let Some(delta) = delta {
+            *target = Some(target.unwrap_or_default().saturating_add(delta));
+        }
+    }
+
+    add(&mut total.input_tokens, step.input_tokens);
+    add(&mut total.output_tokens, step.output_tokens);
+    add(&mut total.total_tokens, step.total_tokens);
+}
+
+fn token_usage(usage: &Value) -> Option<TokenUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let count = |fields: &[&str]| fields.iter().find_map(|field| usage[*field].as_u64());
+    let uncached_input = count(&["inputTokens", "input_tokens", "prompt_tokens"]);
+    let cache_read = count(&["cacheReadTokens", "cache_read_input_tokens"]);
+    let cache_write = count(&["cacheWriteTokens", "cache_creation_input_tokens"]);
+    let input_tokens = [uncached_input, cache_read, cache_write]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add);
+    let output_tokens = count(&["outputTokens", "output_tokens", "completion_tokens"]);
+    let total_tokens = count(&["totalTokens", "total_tokens"]).or_else(|| {
+        input_tokens
+            .zip(output_tokens)
+            .map(|(input, output)| input.saturating_add(output))
+    });
+    let usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    };
+    (!usage.is_empty()).then_some(usage)
+}

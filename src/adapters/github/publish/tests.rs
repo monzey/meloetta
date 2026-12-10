@@ -1296,18 +1296,19 @@ async fn publish_git_credential_helper_supplies_the_host_token_to_git() {
     );
 }
 
-async fn antigravity_reply(
+async fn local_channel_reply(
     fixture: &Fixture,
+    agent_kind: crate::workflow::AgentKind,
     publisher: &Publisher,
     session: &mut PublicationSession,
     tool: &str,
     arguments: Value,
 ) -> Value {
-    use crate::adapters::antigravity::publication::answer;
+    use crate::adapters::publication::answer;
     use tokio::io::AsyncReadExt;
 
     let run = Run {
-        agent_kind: crate::workflow::AgentKind::Antigravity,
+        agent_kind,
         key: 2,
         cwd: fixture.cwd.clone(),
         prompt: String::new(),
@@ -1337,6 +1338,24 @@ async fn antigravity_reply(
         },
     );
     response
+}
+
+async fn antigravity_reply(
+    fixture: &Fixture,
+    publisher: &Publisher,
+    session: &mut PublicationSession,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    local_channel_reply(
+        fixture,
+        crate::workflow::AgentKind::Antigravity,
+        publisher,
+        session,
+        tool,
+        arguments,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1444,4 +1463,63 @@ async fn antigravity_resumes_codex_publication_after_quota_and_hands_off_only_af
         git_ref(&fixture.github.remote, HEAD_BRANCH),
         Some(fixture.commit)
     );
+}
+
+#[tokio::test]
+async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
+    let mut fixture = Fixture::new();
+    fixture.enable_review();
+    let publisher = fake_publisher(&fixture.github, true);
+    let mut session = PublicationSession::default();
+    let grok = crate::workflow::AgentKind::Grok;
+
+    let feedback = local_channel_reply(
+        &fixture,
+        grok,
+        &publisher,
+        &mut session,
+        FEEDBACK_TOOL,
+        json!({}),
+    )
+    .await;
+    assert_eq!(feedback["success"], true);
+    let mut request = fixture.call(1)["params"]["arguments"].clone();
+    request["draft"] = true.into();
+    let published =
+        local_channel_reply(&fixture, grok, &publisher, &mut session, TOOL_NAME, request).await;
+    assert_eq!(
+        published,
+        json!({"success": true, "text": "https://github.com/test/project/pull/27"})
+    );
+    assert_eq!(session.review_retry, Some("review_handoff_pending"));
+
+    let handoff = json!({"commit": fixture.commit});
+    let pending = local_channel_reply(
+        &fixture,
+        grok,
+        &publisher,
+        &mut session,
+        HANDOFF_TOOL,
+        handoff.clone(),
+    )
+    .await;
+    assert_eq!(pending["success"], false);
+    assert!(pending["text"].as_str().unwrap().starts_with("ci:"));
+
+    fixture.github.state.lock().unwrap().ci = Some("success");
+    let ready = local_channel_reply(
+        &fixture,
+        grok,
+        &publisher,
+        &mut session,
+        HANDOFF_TOOL,
+        handoff,
+    )
+    .await;
+    assert_eq!(
+        ready,
+        json!({"success": true, "text": "https://github.com/test/project/pull/27"})
+    );
+    assert_eq!(session.handed_off, Some(Outcome::ReviewReady));
+    assert_eq!(fixture.github.state.lock().unwrap().removals, 1);
 }

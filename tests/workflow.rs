@@ -205,20 +205,29 @@ fn selects_agent_at_workflow_level() {
 
 #[test]
 fn agent_fallback_extends_the_preference_order_and_validates_every_agent() {
-    use meloetta::workflow::AgentKind::{Antigravity, Codex};
+    use meloetta::workflow::AgentKind::{Antigravity, Codex, Grok};
 
     let parse =
         |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
     for (config, expected) in [
         ("", vec![Codex]),
         ("agent:\n  kind: antigravity\n", vec![Antigravity]),
+        ("agent:\n  kind: grok\n", vec![Grok]),
         (
             "agent:\n  fallback: [antigravity]\n",
             vec![Codex, Antigravity],
         ),
         (
+            "agent:\n  fallback: [antigravity, grok]\n",
+            vec![Codex, Antigravity, Grok],
+        ),
+        (
             "agent:\n  kind: antigravity\n  fallback: [codex]\n",
             vec![Antigravity, Codex],
+        ),
+        (
+            "agent:\n  kind: grok\n  fallback: [antigravity, codex]\n",
+            vec![Grok, Antigravity, Codex],
         ),
     ] {
         assert_eq!(
@@ -231,11 +240,43 @@ fn agent_fallback_extends_the_preference_order_and_validates_every_agent() {
             expected,
         );
     }
+    let grok = parse("agent:\n  kind: grok\n").unwrap().settings.grok;
+    assert_eq!(grok.executable, std::path::Path::new("grok"));
+    assert_eq!(grok.turn_timeout_ms, 3_600_000);
+    assert_eq!(grok.stall_timeout_ms, 300_000);
+    assert_eq!(grok.model, None);
+    assert_eq!(grok.permission_mode, None);
+    assert_eq!(grok.sandbox, None);
+
+    let configured = parse(
+        "agent:\n  kind: grok\ngrok:\n  executable: /usr/local/bin/grok\n  turn_timeout_ms: 120000\n  stall_timeout_ms: 0\n  model: grok-4\n  permission_mode: bypassPermissions\n  sandbox: disabled\n",
+    )
+    .unwrap()
+    .settings
+    .grok;
+    assert_eq!(
+        configured.executable,
+        std::path::Path::new("/usr/local/bin/grok")
+    );
+    assert_eq!(configured.turn_timeout_ms, 120_000);
+    assert_eq!(configured.stall_timeout_ms, 0);
+    assert_eq!(configured.model.as_deref(), Some("grok-4"));
+    assert_eq!(
+        configured.permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(configured.sandbox.as_deref(), Some("disabled"));
+
     for invalid in [
         "agent:\n  fallback: [unknown]\n",
         "agent:\n  fallback: [codex]\n",
         "agent:\n  fallback: [antigravity, antigravity]\n",
+        "agent:\n  kind: grok\n  fallback: [grok]\n",
         "agent:\n  fallback: [antigravity]\nantigravity:\n  turn_timeout_ms: 0\n",
+        "agent:\n  fallback: [grok]\ngrok:\n  turn_timeout_ms: 0\n",
+        "agent:\n  kind: grok\ngrok:\n  model: \"   \"\n",
+        "agent:\n  kind: grok\ngrok:\n  permission_mode: invalid\n",
+        "agent:\n  kind: grok\ngrok:\n  sandbox: \"\"\n",
         "agent:\n  kind: antigravity\n  fallback: [codex]\ncodex:\n  read_timeout_ms: 0\n",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");

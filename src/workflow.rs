@@ -21,6 +21,8 @@ pub struct Settings {
     pub codex: CodexSettings,
     #[serde(default)]
     pub antigravity: AntigravitySettings,
+    #[serde(default)]
+    pub grok: GrokSettings,
     pub github_publish: Option<GitHubPublishSettings>,
     #[serde(default)]
     pub server: ServerSettings,
@@ -143,6 +145,7 @@ pub enum AgentKind {
     #[default]
     Codex,
     Antigravity,
+    Grok,
     #[serde(other)]
     Unknown,
 }
@@ -152,6 +155,7 @@ impl AgentKind {
         match self {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Grok => "grok",
             Self::Unknown => "unknown",
         }
     }
@@ -171,6 +175,30 @@ impl Default for AntigravitySettings {
             executable: "agy".into(),
             turn_timeout_ms: 3_600_000,
             stall_timeout_ms: 300_000,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrokSettings {
+    pub executable: PathBuf,
+    pub turn_timeout_ms: u64,
+    pub stall_timeout_ms: i64,
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
+    pub sandbox: Option<String>,
+}
+
+impl Default for GrokSettings {
+    fn default() -> Self {
+        Self {
+            executable: "grok".into(),
+            turn_timeout_ms: 3_600_000,
+            stall_timeout_ms: 300_000,
+            model: None,
+            permission_mode: None,
+            sandbox: None,
         }
     }
 }
@@ -349,12 +377,54 @@ impl Workflow {
             match kind {
                 AgentKind::Unknown => {
                     return Err(
-                        "unknown agent.kind or agent.fallback; expected codex or antigravity"
+                        "unknown agent.kind or agent.fallback; expected codex, antigravity, or grok"
                             .into(),
                     );
                 }
                 AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
                     return Err("antigravity.turn_timeout_ms must be positive".into());
+                }
+                AgentKind::Grok => {
+                    if settings.grok.turn_timeout_ms == 0 {
+                        return Err("grok.turn_timeout_ms must be positive".into());
+                    }
+                    if settings
+                        .grok
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| model.trim().is_empty())
+                    {
+                        return Err("grok.model must be nonempty".into());
+                    }
+                    if settings
+                        .grok
+                        .permission_mode
+                        .as_deref()
+                        .is_some_and(|mode| {
+                            !matches!(
+                                mode,
+                                "default"
+                                    | "acceptEdits"
+                                    | "auto"
+                                    | "dontAsk"
+                                    | "bypassPermissions"
+                                    | "plan"
+                            )
+                        })
+                    {
+                        return Err(
+                            "grok.permission_mode must be one of default, acceptEdits, auto, dontAsk, bypassPermissions, or plan"
+                                .into(),
+                        );
+                    }
+                    if settings
+                        .grok
+                        .sandbox
+                        .as_deref()
+                        .is_some_and(|sandbox| sandbox.trim().is_empty())
+                    {
+                        return Err("grok.sandbox must be nonempty".into());
+                    }
                 }
                 AgentKind::Codex
                     if settings.codex.read_timeout_ms == 0

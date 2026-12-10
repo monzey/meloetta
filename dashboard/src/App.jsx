@@ -16,7 +16,7 @@ const labels = {
   attempt_stalled: 'Tentative bloquée',
   turn_started: 'Tour démarré',
   turn_completed: 'Tour terminé',
-  agent_activity: 'Activité Antigravity',
+  agent_activity: 'Activité de l’agent',
   metrics_updated: 'Métriques mises à jour',
   retry_scheduled: 'Relance planifiée',
   retry_withdrawn: 'Relance annulée',
@@ -56,6 +56,21 @@ const reasons = {
   antigravity_exit_failed: 'Le processus Antigravity a échoué',
   antigravity_publication_channel_unavailable: 'Canal de publication Antigravity indisponible',
   antigravity_publication_pending: 'Publication Antigravity en attente',
+  grok_executable_unavailable: 'Exécutable Grok indisponible',
+  grok_authentication_required: 'Authentification Grok requise',
+  grok_permission_denied: 'Action refusée par Grok',
+  grok_turn_timeout: 'Délai de la tentative Grok dépassé',
+  grok_diagnostic_error: 'Erreur dans les diagnostics Grok',
+  grok_missing_result: 'Résultat Grok manquant',
+  grok_result_failed: 'Échec signalé par Grok',
+  grok_exit_failed: 'Le processus Grok a échoué',
+  grok_read_failed: 'Lecture du flux Grok impossible',
+  grok_wait_failed: 'Attente du processus Grok impossible',
+  grok_invalid_json: 'Sortie JSON Grok invalide',
+  grok_invalid_frame: 'Trame Grok invalide',
+  grok_prompt_file_unavailable: 'Fichier temporaire de prompt Grok indisponible',
+  grok_publication_channel_unavailable: 'Canal de publication Grok indisponible',
+  grok_publication_pending: 'Publication Grok en attente',
   workspace_handoff_failed: 'Enregistrement de la remise locale impossible',
   issue_refresh_failed: 'Lecture du ticket impossible',
   review_handoff_pending: 'Remise en revue en attente',
@@ -76,7 +91,7 @@ const reasons = {
   publication_agent_required: 'La copie est prête pour la publication',
   publication_agent_unavailable: 'Aucun agent configuré ne peut publier',
 };
-const agents = { codex: 'Codex', antigravity: 'Antigravity' };
+const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok' };
 const ciLabels = {
   unknown: 'CI inconnue',
   pending: 'CI en cours',
@@ -132,6 +147,96 @@ function EventDetails(props) {
   );
 }
 
+export function SnapshotView(props) {
+  return (
+    <>
+      <Metrics snapshot={props.snapshot} now={props.now} live={props.live} />
+
+      <div class="queues">
+        <section aria-labelledby="running">
+          <h2 id="running">Tentatives actives <span>{props.snapshot.counts.running}</span></h2>
+          <For each={props.snapshot.running} fallback={<p class="empty">Aucune tentative active.</p>}>
+            {(row) => (
+              <article>
+                <Ticket row={row} />
+                <p>
+                  {row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
+                    ? 'Remise en revue' : 'En cours'}
+                  {' · '}{agents[row.agent_kind] ?? row.agent_kind}
+                  {' · '}{row.turn_count} tour(s)
+                </p>
+                <Metrics snapshot={props.snapshot} now={props.now} live={props.live} attempt={row} />
+                <Show when={row.resume_reason}>
+                  <p>
+                    {agents[row.resumed_from] ?? row.resumed_from} · {reason(row.resume_reason)}
+                    <Show when={row.quota_retry_at}>
+                      {' · Nouvelle vérification le '}<Timestamp value={row.quota_retry_at} />
+                    </Show>
+                  </p>
+                </Show>
+                <EventDetails row={row} />
+              </article>
+            )}
+          </For>
+        </section>
+
+        <section aria-labelledby="retrying">
+          <h2 id="retrying">Relances <span>{props.snapshot.counts.retrying}</span></h2>
+          <For each={props.snapshot.retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
+            {(row) => {
+              const checkingCi = () => row.reason === 'ci_waiting' || row.reason === 'ci_check_unavailable';
+              return (
+                <article>
+                  <Ticket row={row} />
+                  <p>
+                    {checkingCi() ? reason(row.reason) : `Tentative ${row.attempt}`}
+                    {' · Dans '}{seconds(Math.ceil((Date.parse(row.due_at) - props.now) / 1000))}
+                    {' · '}<Timestamp value={row.due_at} />
+                  </p>
+                  <Show when={!checkingCi()}>
+                    <p>{reason(row.reason)}<Show when={row.agent_kind}> · {agents[row.agent_kind] ?? row.agent_kind}</Show></p>
+                  </Show>
+                  <EventDetails row={row} reasonAlreadyShown={row.reason === row.last_event.reason} />
+                </article>
+              );
+            }}
+          </For>
+        </section>
+      </div>
+
+      <section aria-labelledby="results">
+        <h2 id="results">Derniers résultats</h2>
+        <div class="results">
+          <For each={props.snapshot.issues} fallback={<p class="empty">Aucun ticket traité.</p>}>
+            {(row) => (
+              <article>
+                <Ticket row={row} />
+                <Show when={row.last_result} fallback={<p>Aucun résultat enregistré.</p>}>
+                  {(result) => (
+                    <p class="result" data-result={result().event}>
+                      {labels[result().event]} · <Timestamp value={result().at} />
+                      <Show when={result().reason}> · {reason(result().reason)}</Show>
+                    </p>
+                  )}
+                </Show>
+                <EventDetails row={row} />
+                <Show when={row.review}>
+                  {(review) => (
+                    <details>
+                      <summary class="disclosure">Commit de la PR</summary>
+                      <code>{review().commit}</code>
+                    </details>
+                  )}
+                </Show>
+              </article>
+            )}
+          </For>
+        </div>
+      </section>
+    </>
+  );
+}
+
 export default function App() {
   const [state, setState] = createStore({ snapshot: null });
   const [connection, setConnection] = createSignal('loading');
@@ -168,91 +273,7 @@ export default function App() {
         <p class="empty">{connection() === 'loading' ? 'Chargement de l’état…' : 'État indisponible.'}</p>
       }>
         {(snapshot) => (
-          <>
-            <Metrics snapshot={snapshot()} now={now()} live={connection() === 'live'} />
-
-            <div class="queues">
-              <section aria-labelledby="running">
-                <h2 id="running">Tentatives actives <span>{snapshot().counts.running}</span></h2>
-                <For each={snapshot().running} fallback={<p class="empty">Aucune tentative active.</p>}>
-                  {(row) => (
-                    <article>
-                      <Ticket row={row} />
-                      <p>
-                        {row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
-                          ? 'Remise en revue' : 'En cours'}
-                        {' · '}{agents[row.agent_kind] ?? row.agent_kind}
-                        {' · '}{row.turn_count} tour(s)
-                      </p>
-                      <Metrics snapshot={snapshot()} now={now()} live={connection() === 'live'} attempt={row} />
-                      <Show when={row.resume_reason}>
-                        <p>
-                          {agents[row.resumed_from] ?? row.resumed_from} · {reason(row.resume_reason)}
-                          <Show when={row.quota_retry_at}>
-                            {' · Nouvelle vérification le '}<Timestamp value={row.quota_retry_at} />
-                          </Show>
-                        </p>
-                      </Show>
-                      <EventDetails row={row} />
-                    </article>
-                  )}
-                </For>
-              </section>
-
-              <section aria-labelledby="retrying">
-                <h2 id="retrying">Relances <span>{snapshot().counts.retrying}</span></h2>
-                <For each={snapshot().retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
-                  {(row) => {
-                    const checkingCi = () => row.reason === 'ci_waiting' || row.reason === 'ci_check_unavailable';
-                    return (
-                      <article>
-                        <Ticket row={row} />
-                        <p>
-                          {checkingCi() ? reason(row.reason) : `Tentative ${row.attempt}`}
-                          {' · Dans '}{seconds(Math.ceil((Date.parse(row.due_at) - now()) / 1000))}
-                          {' · '}<Timestamp value={row.due_at} />
-                        </p>
-                        <Show when={!checkingCi()}>
-                          <p>{reason(row.reason)}<Show when={row.agent_kind}> · {agents[row.agent_kind] ?? row.agent_kind}</Show></p>
-                        </Show>
-                        <EventDetails row={row} reasonAlreadyShown={row.reason === row.last_event.reason} />
-                      </article>
-                    );
-                  }}
-                </For>
-              </section>
-            </div>
-
-            <section aria-labelledby="results">
-              <h2 id="results">Derniers résultats</h2>
-              <div class="results">
-                <For each={snapshot().issues} fallback={<p class="empty">Aucun ticket traité.</p>}>
-                  {(row) => (
-                    <article>
-                      <Ticket row={row} />
-                      <Show when={row.last_result} fallback={<p>Aucun résultat enregistré.</p>}>
-                        {(result) => (
-                          <p class="result" data-result={result().event}>
-                            {labels[result().event]} · <Timestamp value={result().at} />
-                            <Show when={result().reason}> · {reason(result().reason)}</Show>
-                          </p>
-                        )}
-                      </Show>
-                      <EventDetails row={row} />
-                      <Show when={row.review}>
-                        {(review) => (
-                          <details>
-                            <summary class="disclosure">Commit de la PR</summary>
-                            <code>{review().commit}</code>
-                          </details>
-                        )}
-                      </Show>
-                    </article>
-                  )}
-                </For>
-              </div>
-            </section>
-          </>
+          <SnapshotView snapshot={snapshot()} now={now()} live={connection() === 'live'} />
         )}
       </Show>
     </main>

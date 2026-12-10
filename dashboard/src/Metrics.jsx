@@ -1,7 +1,7 @@
 import { For, Show, createMemo } from 'solid-js';
 
 const number = new Intl.NumberFormat('fr');
-const agents = { codex: 'Codex', antigravity: 'Antigravity' };
+const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok' };
 
 function seconds(value) {
   return `${number.format(Math.max(0, Math.floor(value)))} s`;

@@ -234,3 +234,82 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
     assert!(!std::path::Path::new(socket.trim()).exists());
 }
+
+#[tokio::test]
+async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
+    use meloetta::{
+        adapters::{github::publish::Publisher, grok::Grok},
+        agent::{Agent, Outcome, Run, SessionEvent},
+        tracker::Ticket,
+        workflow::{AgentKind, GrokSettings},
+    };
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::{
+        sync::{mpsc, watch},
+        time::{Duration, timeout},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("fake grok");
+    fs::write(&executable, include_str!("fixtures/fake_grok_publish.sh")).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("helper"), env!("CARGO_BIN_EXE_meloetta")).unwrap();
+    let agent = Grok::new(
+        &GrokSettings {
+            executable,
+            ..Default::default()
+        },
+        "MELOETTA_GITHUB_TOKEN",
+    )
+    .unwrap()
+    .with_publisher(
+        Publisher::new(
+            "test/project",
+            "main",
+            "test-write-token".into(),
+            "test-read-token",
+        )
+        .unwrap(),
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(
+        Run {
+            agent_kind: AgentKind::Grok,
+            key: 1,
+            ticket: Ticket {
+                id: "321".into(),
+                identifier: "GH-12".into(),
+                state: "open".into(),
+                native_ref: Some(json!({"number":12})),
+                ..Ticket::default()
+            },
+            cwd: dir.path().canonicalize().unwrap(),
+            prompt: "Check the Grok publication diagnostic.".into(),
+            max_turns: 1,
+        },
+        cancel,
+        events,
+    ));
+    let outcome = timeout(Duration::from_secs(10), async {
+        while let Some(event) = receiver.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                reply.send(Ok(())).unwrap();
+            }
+        }
+        session.await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Transient("grok_publication_pending"));
+    let reply: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("reply")).unwrap()).unwrap();
+    assert_eq!(reply["success"], false);
+    assert_eq!(
+        reply["text"],
+        "request: expected a full commit SHA and nonempty summary and checks within the tool limits"
+    );
+    let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
+    assert!(!std::path::Path::new(socket.trim()).exists());
+}

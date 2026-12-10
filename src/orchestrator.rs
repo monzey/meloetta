@@ -508,6 +508,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let settings = &self.workflow.settings;
         let timeout_ms = match run.agent_kind {
             AgentKind::Antigravity => settings.antigravity.stall_timeout_ms,
+            AgentKind::Grok => settings.grok.stall_timeout_ms,
             _ => settings.codex.stall_timeout_ms,
         };
         if timeout_ms <= 0 {
@@ -708,7 +709,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         match event {
             SessionEvent::Activity { .. } => {
                 run.last_activity = Instant::now();
-                if run.agent_kind == AgentKind::Antigravity
+                if matches!(run.agent_kind, AgentKind::Antigravity | AgentKind::Grok)
                     && run.stop_reason.is_none()
                     && let Some(dashboard) = &mut self.dashboard
                 {
@@ -830,9 +831,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     {
                         Outcome::LocalHandoff
                     }
-                    (_, Outcome::PublicationPending) => {
-                        Outcome::Transient("antigravity_publication_pending")
-                    }
+                    (_, Outcome::PublicationPending) => Outcome::Transient(match run.agent_kind {
+                        AgentKind::Grok => "grok_publication_pending",
+                        _ => "antigravity_publication_pending",
+                    }),
                     (_, outcome) => outcome,
                 };
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,

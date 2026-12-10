@@ -97,7 +97,7 @@ antigravity:
   stall_timeout_ms: 300000
 ```
 
-`agent.kind` accepte `codex` et `antigravity`. Sa valeur par défaut est
+`agent.kind` accepte `codex`, `antigravity` et `grok`. Sa valeur par défaut est
 `codex`. L’exécutable Antigravity accepte un nom sur le `PATH` ou un chemin
 absolu. Les valeurs Antigravity de l’exemple sont les défauts. Le délai
 d’inactivité peut être désactivé avec une valeur négative ou nulle. Un
@@ -124,6 +124,53 @@ redémarre le service pour autoriser une nouvelle tentative.
 La [recette sur un ticket de test](specs/012-antigravity-cli/quickstart.md)
 décrit la validation avec une installation authentifiée.
 
+## Utiliser Grok CLI
+
+Installe la CLI **Grok Build (`grok`)** dans le `PATH` (ou configure son chemin
+absolu), puis authentifie-la avec le compte qui lance Meloetta :
+
+- en mode interactif avec `grok login` (ou `grok login --device-code` sans navigateur),
+- ou via la variable d’environnement `XAI_API_KEY`.
+
+Dans l’en-tête du workflow, sélectionne `grok` comme agent principal ou de secours :
+
+```yaml
+agent:
+  kind: grok
+  fallback: [antigravity, codex]
+grok:
+  executable: grok
+  turn_timeout_ms: 3600000
+  stall_timeout_ms: 300000
+  # model: grok-4
+  # permission_mode: bypassPermissions
+  # sandbox: enabled
+```
+
+Les valeurs `executable`, `turn_timeout_ms` et `stall_timeout_ms` de l’exemple
+sont les défauts ; un `stall_timeout_ms` inférieur ou égal à `0` désactive le
+contrôle d’inactivité pour Grok. Les champs `model`, `permission_mode`
+(`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`, `plan`) et
+`sandbox` sont optionnels. L’exécutable est vérifié au démarrage et lors du
+rechargement à chaud dès que `grok` figure dans `agent.kind` ou `agent.fallback`.
+
+Meloetta lance `grok` directement sans shell dans son propre groupe de processus,
+avec la mémoire inter-sessions désactivée (`--no-memory`), le flux structuré
+`--output-format stream-json`, le répertoire de la copie (`--cwd`) et le prompt
+transmis via un fichier temporaire `0600` hors de la copie (supprimé en fin de
+tentative). Les variables d’authentification Grok (`HOME`, `GROK_HOME`,
+`XAI_API_KEY`) sont conservées tandis que tous les jetons GitHub restent
+confinés à Meloetta.
+
+En mode headless, Grok refuse les appels d’outils exigeant une approbation
+interactive si la politique de permissions ne les autorise pas (par exemple
+`permission_mode: bypassPermissions` ou des règles d’autorisation configurées
+localement dans `~/.grok`). Avec `github_publish` activé, autorise la commande
+`meloetta agent-tool` pour permettre les opérations `github_publish`,
+`github_review_feedback` et `github_handoff`. Sans `github_publish`, une fin
+réussie applique la même remise locale persistante (`.git/meloetta-local-handoff`)
+qu’Antigravity.
+
 ## Reprendre un ticket après épuisement d’un quota
 
 Liste les agents de secours dans l’ordre souhaité. `kind` désigne le premier
@@ -133,7 +180,7 @@ agent.
 ```yaml
 agent:
   kind: codex
-  fallback: [antigravity]
+  fallback: [antigravity, grok]
 ```
 
 Configure chaque agent listé. Quand un agent signale un quota épuisé,
@@ -148,7 +195,7 @@ indiquent les agents concernés, le motif et l’échéance.
 
 Avec la publication activée, chaque agent configuré peut reprendre la PR à
 l’aide des outils du workflow, sous réserve de la politique headless
-d’Antigravity. La CI exigée s’applique au SHA publié avant la remise en revue.
+d’Antigravity ou de Grok. La CI exigée s’applique au SHA publié avant la remise en revue.
 
 ## Consulter le tableau de bord local
 
@@ -196,9 +243,9 @@ de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
 
 La publication nécessite une identité Git locale pour créer les commits.
 Codex utilise les outils dynamiques expérimentaux de son app-server.
-Pour une tentative Antigravity, Meloetta ajoute au prompt la commande
+Pour une tentative Antigravity ou Grok, Meloetta ajoute au prompt la commande
 `meloetta agent-tool` et le chemin du socket Unix de la tentative. Autorise cette
-commande dans les permissions headless d’Antigravity. L’agent lit le lien ou le
+commande dans les permissions headless de l’agent. L’agent lit le lien ou le
 diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
 GitHub côté hôte avec son jeton dédié.
 
