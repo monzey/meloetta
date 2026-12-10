@@ -166,10 +166,11 @@ configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
 La page affiche les tentatives actives, les relances, les derniers résultats
-et les métriques Codex. L’état CI correspond à la dernière observation faite
-pendant une demande de remise en revue pour le commit connu. Les données sont
-conservées en mémoire jusqu’au redémarrage. L’API de lecture est documentée
-dans le [contrat du tableau de bord](specs/011-live-dashboard/contracts/dashboard.md).
+et les métriques Codex. Pour chaque publication suivie, elle indique le dernier
+état CI observé, son horodatage et le lien du run GitHub Actions dès qu’il est
+disponible. Le suivi continue entre les tentatives. Les données sont conservées
+en mémoire jusqu’au redémarrage. [Contrat du tableau de bord](specs/011-live-dashboard/contracts/dashboard.md) ·
+[Suivi de la CI](specs/015-follow-pull-request-ci/contracts/ci-follow-up.md)
 
 Les paquets Nix et binaires publiés embarquent la page compilée. Depuis les
 sources, construis-la dans devenv avant de lancer Cargo.
@@ -214,7 +215,12 @@ de publication les permissions `Issues: Read and write` et `Actions: Read`.
 GitHub Actions exécute la suite complète sur la PR brouillon, y compris les tests
 qui utilisent un socket local. `github_handoff` vérifie la réussite de la CI pour
 la PR et le SHA publiés, marque la PR prête pour revue, puis retire le label de
-l'issue. La copie de travail est conservée et le créneau est libéré.
+l’issue. Si l’agent termine après une publication vérifiée, Meloetta libère son
+créneau et prend en charge les contrôles suivants. Il attend au moins 30 secondes
+entre les vérifications, respecte les délais signalés par GitHub et reprend la
+remise automatiquement après réussite. Un échec définitif déclenche une reprise
+avec le SHA et le lien du run, après le délai de relance habituel. La copie de
+travail est conservée.
 
 Pour demander une révision, écris dans la PR et remets le label sur l'issue.
 Le prochain cycle éligible reprend la même copie, même après un redémarrage.

@@ -110,7 +110,8 @@ Il marque le brouillon prêt pour revue et retire le label `{{ review_label }}`.
 Un relecteur demande une nouvelle révision en écrivant dans cette PR puis en
 remettant ce label sur l’issue.
 
-Si la CI est encore en cours, termine le tour en indiquant l’attente. En cas
+Si la CI est encore en cours, termine le tour en indiquant l’attente. Meloetta
+continue à vérifier le SHA publié après la fin de la tentative. En cas
 d’échec, cite le lien de la CI et reproduis les vérifications disponibles pour
 corriger la cause avant de republier. Si le SHA de la PR correspond à HEAD,
 que `publication_verified` vaut `true` et que seule la remise reste à faire,

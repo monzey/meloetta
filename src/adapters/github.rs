@@ -1,5 +1,5 @@
 use crate::tracker::{Ticket, Tracker, normalized, parse_date};
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, Response, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -14,6 +14,38 @@ fn http_client() -> Result<Client, String> {
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| "cannot initialize GitHub HTTP client".into())
+}
+
+fn rate_limit_delay(headers: &HeaderMap, limited: bool, fallback: Duration) -> Option<Duration> {
+    let number = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let retry_after = number("retry-after");
+    let exhausted = number("x-ratelimit-remaining") == Some(0);
+    if !limited && retry_after.is_none() && !exhausted {
+        return None;
+    }
+    let reset_delay = if exhausted {
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        number("x-ratelimit-reset").map(|reset| reset.saturating_sub(epoch))
+    } else {
+        None
+    };
+    Some(
+        retry_after
+            .into_iter()
+            .chain(reset_delay)
+            .max()
+            .map(Duration::from_secs)
+            .unwrap_or(fallback)
+            .max(Duration::from_secs(1)),
+    )
 }
 
 pub struct GitHub {
@@ -85,27 +117,13 @@ impl GitHub {
             .send()
             .await
             .map_err(|_| "GitHub request failed")?;
-        let headers = response.headers();
-        let number = |name| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-        };
-        let remaining = number("x-ratelimit-remaining");
-        let retry_after = number("retry-after");
         let status = response.status();
-        if status == StatusCode::TOO_MANY_REQUESTS || retry_after.is_some() || remaining == Some(0)
-        {
-            let epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let seconds = retry_after
-                .or_else(|| number("x-ratelimit-reset").map(|reset| reset.saturating_sub(epoch)))
-                .unwrap_or(60)
-                .max(1);
-            *limit = Instant::now().checked_add(Duration::from_secs(seconds));
+        if let Some(delay) = rate_limit_delay(
+            response.headers(),
+            status == StatusCode::TOO_MANY_REQUESTS,
+            Duration::from_secs(60),
+        ) {
+            *limit = Instant::now().checked_add(delay);
         }
         if !status.is_success() {
             return Err(format!("GitHub read failed with HTTP {status}"));

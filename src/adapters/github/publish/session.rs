@@ -26,14 +26,17 @@ impl PublicationSession {
         let observe = |observation| {
             let _ = events.send(SessionEvent::ReviewObserved { key, observation });
         };
+        let track = |target| {
+            let _ = events.send(SessionEvent::TrackReview { key, target });
+        };
         match tool {
             TOOL_NAME => {
                 self.publication_requested = true;
-                let observation = publisher.publish(&run.ticket, &run.cwd, args).await?;
-                let url = observation.pull_url.clone();
-                observe(observation);
+                let target = publisher.publish(&run.ticket, &run.cwd, args).await?;
+                let url = target.pull_url.clone();
+                observe(target.observation(publisher.review_enabled(), None));
                 if publisher.review_enabled() {
-                    let _ = events.send(SessionEvent::Published { key });
+                    track(target);
                     self.review_retry = Some("review_handoff_pending");
                 } else {
                     self.handed_off = Some(Outcome::HandedOff);
@@ -59,7 +62,7 @@ impl PublicationSession {
                     .await
                     .map_err(|_| "request: inactive attempt")?;
                 let result = publisher
-                    .handoff(&run.ticket, &run.cwd, args, observe)
+                    .handoff(&run.ticket, &run.cwd, args, track, observe)
                     .await;
                 if result.is_ok() {
                     self.handed_off = Some(Outcome::ReviewReady);

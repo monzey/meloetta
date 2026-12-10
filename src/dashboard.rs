@@ -51,6 +51,7 @@ impl Stamp {
 struct Ci {
     status: CiStatus,
     observed_at: String,
+    run_url: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -193,9 +194,10 @@ impl Dashboard {
         let previous = issue.review.take();
         let ci = observation
             .ci
-            .map(|(status, at)| Ci {
-                status,
-                observed_at: date(at),
+            .map(|observation| Ci {
+                status: observation.status,
+                observed_at: date(observation.observed_at),
+                run_url: observation.run_url.as_deref().and_then(public_url),
             })
             .or_else(|| {
                 previous
