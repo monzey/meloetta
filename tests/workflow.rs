@@ -132,6 +132,7 @@ fn publish_instructions_are_opt_in() {
     let content = include_str!("../WORKFLOW.md");
     let (_, template) = content.split_once("\n---\n").unwrap();
     let ticket = Ticket {
+        identifier: "GH-46".into(),
         description: Some("Changement vérifiable".into()),
         ..Ticket::default()
     };
@@ -151,6 +152,9 @@ fn publish_instructions_are_opt_in() {
     );
     let prompt = render(&format!("{enabled}{template}"));
     assert!(prompt.contains("`github_publish`"));
+    assert!(prompt.contains("`.github/PULL_REQUEST_TEMPLATE.md`"));
+    assert!(prompt.contains("`body`"));
+    assert!(prompt.contains("`GH-46 — <résumé concis>`"));
     assert!(prompt.contains("release/stable"));
     assert!(!prompt.contains("`github_handoff`"));
     assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));

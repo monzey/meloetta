@@ -15,6 +15,8 @@ pub const TOOL_NAME: &str = "github_publish";
 pub use review::{FEEDBACK_TOOL, HANDOFF_TOOL};
 const BRANCH_NAMESPACE: &str = "meloetta";
 const MAX_TEXT: usize = 4000;
+const MAX_BODY: usize = 8000;
+const MAX_TITLE: usize = 200;
 const REVIEW_START: &str = "<!-- meloetta:review -->";
 const REVIEW_END: &str = "<!-- /meloetta:review -->";
 const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
@@ -113,10 +115,65 @@ impl Api for GitHubHttp {
 #[serde(deny_unknown_fields)]
 struct Publication<'a> {
     commit: &'a str,
-    summary: &'a str,
-    checks: &'a str,
+    #[serde(borrow, default, deserialize_with = "present_text")]
+    title: Option<&'a str>,
+    #[serde(borrow, default, deserialize_with = "present_text")]
+    body: Option<&'a str>,
+    #[serde(borrow, default, deserialize_with = "present_text")]
+    summary: Option<&'a str>,
+    #[serde(borrow, default, deserialize_with = "present_text")]
+    checks: Option<&'a str>,
     #[serde(default)]
     draft: bool,
+}
+
+fn present_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de str>, D::Error> {
+    <&str>::deserialize(deserializer).map(Some)
+}
+
+impl Publication<'_> {
+    fn editorial_body(&self) -> Result<String, String> {
+        match (self.body, self.summary, self.checks) {
+            (Some(body), None, None) => editorial_text("body", body, MAX_BODY),
+            (None, Some(summary), Some(checks)) => Ok(format!(
+                "## Résumé\n\n{}\n\n## Vérifications\n\n{}",
+                editorial_text("summary", summary, MAX_TEXT)?,
+                editorial_text("checks", checks, MAX_TEXT)?
+            )),
+            _ => Err("request: provide either body or both summary and checks".into()),
+        }
+    }
+}
+
+fn editorial_text(field: &str, text: &str, limit: usize) -> Result<String, String> {
+    if text.trim().is_empty() || text.chars().count() > limit {
+        return Err(format!(
+            "request: {field} must be nonempty and at most {limit} characters"
+        ));
+    }
+    Ok(text.replace("<!--", "&lt;!--"))
+}
+
+fn default_title(number: u64, ticket_title: &str) -> String {
+    let ticket_title = ticket_title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if ticket_title.is_empty() {
+        return format!("GH-{number}");
+    }
+    let title = format!("GH-{number} — {ticket_title}");
+    if title.chars().count() <= MAX_TITLE {
+        return title;
+    }
+    let end = title
+        .char_indices()
+        .nth(MAX_TITLE - 1)
+        .expect("title exceeds limit")
+        .0;
+    format!("{}…", title[..end].trim_end())
 }
 
 impl Publisher {
@@ -192,16 +249,31 @@ impl Publisher {
         json!({
             "type": "function",
             "name": TOOL_NAME,
-            "description": "Publish the current HEAD of this ticket's workspace and open or recover its GitHub pull request. Follow the workflow's validation rules. Set draft to true when full validation is deferred to CI.",
+            "description": "Publish this ticket's current workspace HEAD to its GitHub pull request. Follow the repository workflow for the title and Markdown body. Supply either body or both summary and checks. Set draft to true when full validation is deferred to CI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                    "title": {
+                        "type": "string", "minLength": 1, "maxLength": MAX_TITLE,
+                        "pattern": r"^[^\n\r\u000B\u000C\u0085\u2028\u2029]+$",
+                        "description": "Descriptive, nonblank pull request title. When omitted, derive it from the ticket on creation or keep the existing title on update."
+                    },
+                    "body": {
+                        "type": "string", "minLength": 1, "maxLength": MAX_BODY,
+                        "description": "Nonblank editorial Markdown following the repository workflow or pull request template."
+                    },
                     "summary": text,
                     "checks": text,
                     "draft": {"type": "boolean"}
                 },
-                "required": ["commit", "summary", "checks"],
+                "required": ["commit"],
+                "oneOf": [
+                    {"required": ["body"], "not": {"anyOf": [
+                        {"required": ["summary"]}, {"required": ["checks"]}
+                    ]}},
+                    {"required": ["summary", "checks"], "not": {"required": ["body"]}}
+                ],
                 "additionalProperties": false
             }
         })
@@ -237,15 +309,24 @@ impl Publisher {
         arguments: &Value,
     ) -> Result<u64, String> {
         let number = ticket_number(ticket)?;
-        let request = Publication::deserialize(arguments)
-            .map_err(|_| "request: expected commit, summary, checks and optional draft")?;
-        if !valid_sha(request.commit)
-            || [request.summary, request.checks]
-                .into_iter()
-                .any(|text| text.trim().is_empty() || text.chars().count() > MAX_TEXT)
-        {
-            return Err("request: expected a full commit SHA and nonempty summary and checks within the tool limits".into());
+        let request = Publication::deserialize(arguments).map_err(|_| {
+            "request: expected string fields commit, title, body, summary and checks when supplied, and optional boolean draft"
+        })?;
+        if !valid_sha(request.commit) {
+            return Err("request: commit must be a full lowercase SHA".into());
         }
+        if request.title.is_some_and(|title| {
+            title.trim().is_empty()
+                || title.chars().count() > MAX_TITLE
+                || title.contains([
+                    '\n', '\r', '\x0b', '\x0c', '\u{0085}', '\u{2028}', '\u{2029}',
+                ])
+        }) {
+            return Err(format!(
+                "request: title must be nonempty, single-line and at most {MAX_TITLE} characters"
+            ));
+        }
+        let editorial_body = request.editorial_body()?;
         let head = git_head(cwd).await?;
         if head.trim() != request.commit {
             return Err("workspace: requested commit is not the current HEAD".into());
@@ -283,19 +364,23 @@ impl Publisher {
             "Vérifications requises terminées."
         };
         let review = format!(
-            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit: `{}`\n\n{validation_status}\n\n## Résumé\n\n{}\n\n## Vérifications\n\n{}\n{REVIEW_END}",
-            self.repository,
-            request.commit,
-            request.summary.replace("<!--", "&lt;!--"),
-            request.checks.replace("<!--", "&lt;!--")
+            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit: `{}`\n\n{validation_status}\n\n{editorial_body}\n{REVIEW_END}",
+            self.repository, request.commit
         );
         if let Some(number) = existing {
             return self
-                .reuse_pull(number, &branch, request.commit, &review, require_draft)
+                .reuse_pull(
+                    number,
+                    &branch,
+                    request.commit,
+                    &review,
+                    request.title,
+                    require_draft,
+                )
                 .await;
         }
         let payload = json!({
-            "title": format!("GH-{number} — revue des changements"),
+            "title": request.title.map_or_else(|| default_title(number, &ticket.title), str::to_owned),
             "body": review,
             "head": branch,
             "base": self.base,
@@ -310,7 +395,14 @@ impl Publisher {
             Err(error) => {
                 if let Ok(Some(number)) = self.find_pull(&branch).await {
                     return self
-                        .reuse_pull(number, &branch, request.commit, &review, require_draft)
+                        .reuse_pull(
+                            number,
+                            &branch,
+                            request.commit,
+                            &review,
+                            request.title,
+                            require_draft,
+                        )
                         .await;
                 }
                 return Err(format!("create_pr: {error}"));
@@ -401,6 +493,7 @@ impl Publisher {
         branch: &str,
         commit: &str,
         review: &str,
+        title: Option<&str>,
         draft: bool,
     ) -> Result<u64, String> {
         let url = self.url(&["pulls", &number.to_string()]);
@@ -435,10 +528,17 @@ impl Publisher {
             None if previous_body.is_empty() => review.to_owned(),
             None => format!("{previous_body}\n\n{review}"),
         };
+        let mut changes = serde_json::Map::new();
         if body != previous_body {
+            changes.insert("body".into(), json!(body));
+        }
+        if let Some(title) = title.filter(|title| Some(*title) != pull["title"].as_str()) {
+            changes.insert("title".into(), json!(title));
+        }
+        if !changes.is_empty() {
             let updated = self
                 .api
-                .request(Method::PATCH, url, Some(json!({"body": body})))
+                .request(Method::PATCH, url, Some(Value::Object(changes)))
                 .await
                 .map_err(|error| format!("update_pr: {error}"))?;
             if self.pull_number(&updated, branch) != Some(number) {

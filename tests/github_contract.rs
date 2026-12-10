@@ -229,7 +229,7 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     assert_eq!(reply["success"], false);
     assert_eq!(
         reply["text"],
-        "request: expected a full commit SHA and nonempty summary and checks within the tool limits"
+        "request: commit must be a full lowercase SHA"
     );
     let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
     assert!(!std::path::Path::new(socket.trim()).exists());
@@ -308,7 +308,7 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
     assert_eq!(reply["success"], false);
     assert_eq!(
         reply["text"],
-        "request: expected a full commit SHA and nonempty summary and checks within the tool limits"
+        "request: commit must be a full lowercase SHA"
     );
     let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
     assert!(!std::path::Path::new(socket.trim()).exists());
