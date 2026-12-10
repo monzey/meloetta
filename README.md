@@ -248,10 +248,17 @@ l’agent (`Codex`, `Antigravity` ou `Grok`). Pour chaque publication suivie, el
 indique le dernier état CI observé, son horodatage et le lien du run GitHub
 Actions dès qu’il est disponible.
 
+La granularité dépend du flux natif de l’agent. Codex peut fournir le texte des
+étapes de `Réflexion`. Pour cette catégorie, le
+[mode headless d’Antigravity](https://antigravity.google/docs/cli/headless/)
+(`agy --output-format stream-json`) fournit uniquement le compteur
+`usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
+Antigravity et ajoute le message assemblé à la clôture de l’étape.
+
 Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
 `GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
 l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou
-de la relance, le dernier compte rendu de fin de tour borné, la timeline
+de la relance, le dernier compte rendu de tour borné, la timeline
 d’activité bornée aux 50 dernières étapes ainsi qu’un aperçu Git en lecture seule
 de la copie de travail (branche courante, SHA de `HEAD`, commits locaux en avance
 et fichiers modifiés en chemins relatifs ; `null` sans erreur lorsque la copie

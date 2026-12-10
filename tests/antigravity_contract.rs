@@ -1,6 +1,8 @@
 use meloetta::{
     adapters::antigravity::Antigravity,
-    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+    },
     tracker::Ticket,
     workflow::{AntigravitySettings, Workflow},
 };
@@ -44,6 +46,26 @@ fn run(cwd: &Path) -> Run {
         cwd: cwd.canonicalize().unwrap(),
         max_turns: 20,
     }
+}
+
+async fn activity_events(scenario: &str) -> Vec<(Option<ActivityStep>, Option<String>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), scenario, 5_000);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+    let mut activity = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        match event {
+            SessionEvent::Activity {
+                step, turn_summary, ..
+            } if step.is_some() || turn_summary.is_some() => activity.push((step, turn_summary)),
+            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+    activity
 }
 
 #[tokio::test]
@@ -315,9 +337,21 @@ async fn extracts_normalized_activity_and_final_summary_from_stream_json() {
             && s.status == Some(ActivityStatus::Running)
             && s.summary == "github_publish"
     }));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Thinking && s.summary == "Vérification du diff"
-    }));
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Thinking && s.summary == "Vérification du diff" })
+    );
+    assert!(
+        steps.iter().any(|s| {
+            s.kind == ActivityKind::Thinking && s.summary == "Contrôle des cas limites"
+        })
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Thinking && s.summary == "Analyse explicite" })
+    );
     assert_eq!(summaries, vec!["Correctif appliqué et vérifié."]);
 
     let err_dir = tempfile::tempdir().unwrap();
@@ -343,4 +377,104 @@ async fn extracts_normalized_activity_and_final_summary_from_stream_json() {
             && s.status == Some(ActivityStatus::Failed)
             && s.summary == "PERMISSION_DENIED"
     }));
+}
+
+#[tokio::test]
+async fn assembles_interleaved_responses_and_reports_progress_before_the_result() {
+    let activity = activity_events("stream_responses").await;
+    let serialized = serde_json::to_string(&activity).unwrap();
+    assert!(!serialized.contains("ghp_12"));
+    assert!(!serialized.contains("34567890abcdef"));
+
+    let assembled_prefix = format!("Préparation {} du correctif", ".".repeat(60));
+    let progress = format!("{assembled_prefix} [REDACTED] en cours");
+    let completed = format!("{progress} terminée.");
+    let steps: Vec<_> = activity
+        .iter()
+        .filter_map(|(step, _)| step.as_ref())
+        .map(|step| {
+            assert_eq!(step.kind, ActivityKind::Message);
+            assert_eq!(step.status, Some(ActivityStatus::Completed));
+            step.summary.as_str()
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "Vérification croisée.",
+            completed.as_str(),
+            "Réponse en une ligne.",
+            "Ancien message.",
+            "Ancien assistant.",
+            "Ancienne réponse.",
+            "Ancien texte.",
+            "Compte rendu final. Vérifications terminées.",
+        ],
+    );
+    let summaries: Vec<_> = activity
+        .iter()
+        .filter_map(|(step, summary)| Some((step.is_some(), summary.as_deref()?)))
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            (false, "Préparation"),
+            (false, "Vérification"),
+            (false, assembled_prefix.as_str()),
+            (true, "Vérification croisée."),
+            (false, progress.as_str()),
+            (true, completed.as_str()),
+            (true, "Réponse en une ligne."),
+            (true, "Compte rendu final.\nVérifications terminées."),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn bounds_open_responses_and_the_retained_utf8_prefix() {
+    let activity = activity_events("response_limits").await;
+    let completed: Vec<_> = activity
+        .iter()
+        .filter_map(|(step, summary)| Some((step.as_ref()?.summary.as_str(), summary.as_deref()?)))
+        .collect();
+    assert_eq!(
+        completed,
+        [("Réponse 51", "Réponse 51"), ("Début", "Début")]
+    );
+    assert_eq!(
+        activity.last().and_then(|(_, summary)| summary.as_deref()),
+        Some("Début"),
+    );
+}
+
+#[tokio::test]
+async fn extracts_tool_names_parameters_and_safe_subagent_labels() {
+    use ActivityKind::{Command, File, Tool};
+    use ActivityStatus::{Completed, Running};
+
+    let activity = activity_events("stream_tools").await;
+    let steps: Vec<_> = activity
+        .iter()
+        .filter_map(|(step, _)| step.as_ref())
+        .map(|step| (step.kind, step.status, step.summary.as_str()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (Command, Some(Running), "run_command"),
+            (
+                Command,
+                Some(Completed),
+                "cargo test --locked TOKEN=[REDACTED]"
+            ),
+            (File, Some(Running), "view_file"),
+            (File, Some(Completed), "src/lib.rs"),
+            (Tool, Some(Running), "search_web"),
+            (
+                Tool,
+                Some(Completed),
+                "Délégation : explorer, Relecture Rust, [REDACTED]"
+            ),
+        ],
+    );
 }
