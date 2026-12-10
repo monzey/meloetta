@@ -113,6 +113,7 @@ impl Default for Polling {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentSettings {
     pub kind: AgentKind,
+    pub fallback: Vec<AgentKind>,
     max_concurrent_agents: u64,
     pub max_turns: u64,
     pub max_retry_backoff_ms: u64,
@@ -122,6 +123,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             kind: AgentKind::Codex,
+            fallback: Vec::new(),
             max_concurrent_agents: 1,
             max_turns: 20,
             max_retry_backoff_ms: 300_000,
@@ -129,7 +131,13 @@ impl Default for AgentSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+impl AgentSettings {
+    pub fn preference(&self) -> impl Iterator<Item = AgentKind> + '_ {
+        std::iter::once(self.kind).chain(self.fallback.iter().copied())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     #[default]
@@ -316,21 +324,39 @@ impl Workflow {
         if tracker.active_states != ["open"] || tracker.terminal_states != ["closed"] {
             return Err("GitHub tracker requires open and closed states".into());
         }
-        match settings.agent.kind {
-            AgentKind::Unknown => {
-                return Err("unknown agent.kind; expected codex or antigravity".into());
+        if settings
+            .agent
+            .fallback
+            .iter()
+            .enumerate()
+            .any(|(index, kind)| {
+                *kind == settings.agent.kind || settings.agent.fallback[..index].contains(kind)
+            })
+        {
+            return Err("agent.kind and agent.fallback must list distinct agents".into());
+        }
+        for kind in settings.agent.preference() {
+            match kind {
+                AgentKind::Unknown => {
+                    return Err(
+                        "unknown agent.kind or agent.fallback; expected codex or antigravity"
+                            .into(),
+                    );
+                }
+                AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
+                    return Err("antigravity.turn_timeout_ms must be positive".into());
+                }
+                AgentKind::Codex
+                    if settings.codex.read_timeout_ms == 0
+                        || settings.codex.turn_timeout_ms == 0
+                        || settings.codex.command.trim().is_empty() =>
+                {
+                    return Err(
+                        "expected a nonempty Codex command and positive Codex timeouts".into(),
+                    );
+                }
+                _ => {}
             }
-            AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
-                return Err("antigravity.turn_timeout_ms must be positive".into());
-            }
-            AgentKind::Codex
-                if settings.codex.read_timeout_ms == 0
-                    || settings.codex.turn_timeout_ms == 0
-                    || settings.codex.command.trim().is_empty() =>
-            {
-                return Err("expected a nonempty Codex command and positive Codex timeouts".into());
-            }
-            _ => {}
         }
         if let Some(review) = settings
             .github_publish

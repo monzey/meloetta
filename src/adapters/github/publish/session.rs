@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct PublicationSession {
     pub(crate) handed_off: Option<Outcome>,
     pub(crate) review_retry: Option<&'static str>,
+    pub(crate) publication_requested: bool,
 }
 
 impl PublicationSession {
@@ -27,10 +28,12 @@ impl PublicationSession {
         };
         match tool {
             TOOL_NAME => {
+                self.publication_requested = true;
                 let observation = publisher.publish(&run.ticket, &run.cwd, args).await?;
                 let url = observation.pull_url.clone();
                 observe(observation);
                 if publisher.review_enabled() {
+                    let _ = events.send(SessionEvent::Published { key });
                     self.review_retry = Some("review_handoff_pending");
                 } else {
                     self.handed_off = Some(Outcome::HandedOff);
@@ -47,6 +50,7 @@ impl PublicationSession {
                 result
             }
             HANDOFF_TOOL if publisher.review_enabled() => {
+                self.publication_requested = true;
                 let (ready, acknowledged) = oneshot::channel();
                 events
                     .send(SessionEvent::HandoffStarted { key, ready })

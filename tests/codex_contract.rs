@@ -23,6 +23,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
     let cwd = dir.path().canonicalize().unwrap();
     let attempt = agent.run(
         Run {
+            agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 4,
             ticket: Default::default(),
             cwd: cwd.clone(),
@@ -119,6 +120,7 @@ async fn returns_transient_timeout_and_terminates_process() {
     let result = agent
         .run(
             Run {
+                agent_kind: meloetta::workflow::AgentKind::Codex,
                 key: 1,
                 ticket: Default::default(),
                 cwd: dir.path().canonicalize().unwrap(),
@@ -130,4 +132,56 @@ async fn returns_transient_timeout_and_terminates_process() {
         )
         .await;
     assert_eq!(result, Outcome::Transient("agent_request_timeout"));
+}
+
+#[tokio::test]
+async fn reports_explicit_account_quota_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    for (scenario, expected) in [
+        (
+            "usageLimitExceeded",
+            Outcome::QuotaExhausted(Some(
+                time::OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap(),
+            )),
+        ),
+        ("request_quota", Outcome::QuotaExhausted(None)),
+        ("unauthorized", Outcome::Permanent("agent_turn_failed")),
+        (
+            "rateLimitExceeded",
+            Outcome::Transient("agent_temporarily_unavailable"),
+        ),
+        (
+            "serverOverloaded",
+            Outcome::Transient("agent_temporarily_unavailable"),
+        ),
+    ] {
+        let agent = Codex::new(
+            CodexSettings {
+                command: format!("bash '{script}' {scenario}"),
+                ..CodexSettings::default()
+            },
+            "MELOETTA_TEST_SECRET".into(),
+        );
+        let (_stop, cancel) = watch::channel(false);
+        let (events, _) = mpsc::unbounded_channel();
+        let result = agent
+            .run(
+                Run {
+                    agent_kind: meloetta::workflow::AgentKind::Codex,
+                    key: 1,
+                    ticket: Default::default(),
+                    cwd: dir.path().canonicalize().unwrap(),
+                    prompt: "fixture prompt".into(),
+                    max_turns: 1,
+                },
+                cancel,
+                events,
+            )
+            .await;
+        assert_eq!(result, expected, "{scenario}");
+    }
 }

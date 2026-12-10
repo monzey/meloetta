@@ -76,6 +76,9 @@ pub(crate) struct Active {
     #[serde(skip)]
     pub issue_id: String,
     pub agent_kind: AgentKind,
+    pub resumed_from: Option<AgentKind>,
+    pub resume_reason: Option<&'static str>,
+    pub quota_retry_at: Option<String>,
     pub attempt: u32,
     pub turn_count: u64,
     pub started_at: String,
@@ -92,6 +95,7 @@ pub(crate) struct Retry {
     pub due: Instant,
     pub due_at: String,
     pub reason: &'static str,
+    pub agent_kind: Option<AgentKind>,
 }
 
 #[derive(Default, PartialEq)]
@@ -119,6 +123,7 @@ struct RetryRow<'a> {
     due_at: &'a str,
     delay_ms: u64,
     reason: &'static str,
+    agent_kind: Option<AgentKind>,
 }
 
 #[derive(Serialize)]
@@ -288,6 +293,7 @@ impl Projection {
             due_at: &retry.due_at,
             delay_ms: retry.due.saturating_duration_since(now).as_millis() as u64,
             reason: retry.reason,
+            agent_kind: retry.agent_kind,
         }
     }
 

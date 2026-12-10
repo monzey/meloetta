@@ -30,6 +30,10 @@ while IFS= read -r call <&3; do
     receive
     printf '%s\n' "$message" >> tool-results
 done 3< tool-calls
+if test -f quota-after-tools; then
+    printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}}'
+    exit 0
+fi
 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
 while IFS= read -r message; do
     printf '%s\n' "$message" >> protocol-received

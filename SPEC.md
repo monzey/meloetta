@@ -800,6 +800,14 @@ Backoff formula:
 - Failure-driven retries use `delay = min(10000 * 2^(attempt - 1), agent.max_retry_backoff_ms)`.
 - Power is capped by the configured max retry backoff (default `300000` / 5m).
 
+Meloetta treats an explicit agent quota result as a temporary loss of agent
+availability. The configured `agent.kind` and ordered `agent.fallback` list
+determine preference. Another compatible agent can resume after the previous
+worker exits, using the same issue workspace. When all compatible agents are
+suspended, use the earliest announced reset or scheduled recheck. The
+orchestrator refreshes the issue before starting the replacement. Ordinary
+failure retries continue to use the backoff formula above.
+
 Retry handling behavior:
 
 1. Refresh the specific issue with `fetch_issues_by_ids([issue_id])`.
@@ -2132,6 +2140,8 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Abnormal worker exit increments retries with 10s-based exponential backoff
 - Retry backoff cap uses configured `agent.max_retry_backoff_ms`
 - Retry queue entries include attempt, due time, identifier, and error
+- Explicit agent quota exhaustion switches to an available agent in the same workspace or waits
+  for the next compatible agent. Publication recovery preserves the existing pull request and CI gate.
 - Stall detection kills stalled sessions and schedules retry
 - Slot exhaustion requeues retries with explicit error reason
 - If a snapshot API is implemented, it returns running rows, retry rows, token totals, and rate

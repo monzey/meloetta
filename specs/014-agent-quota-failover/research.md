@@ -1,0 +1,6 @@
+# Recherche — GH-28
+
+- **Configuration.** Conserver `agent.kind` comme première préférence et ajouter `agent.fallback` pour la suite. Cette extension préserve les fichiers existants, par rapport au remplacement par une liste obligatoire.
+- **Codex.** Utiliser `usageLimitExceeded` dans les erreurs du protocole et les fenêtres épuisées avec `resetsAt` reçues pour la session. Une limite de débit générique, une erreur de capacité ou des mesures seules gardent la conduite existante. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+- **Antigravity.** Reconnaître le quota dans les champs d’erreur et diagnostics explicites du CLI, avec un délai relatif lorsqu’il est annoncé. Un code HTTP 429 seul présente plusieurs causes. [Mode headless](https://antigravity.google/docs/cli/headless/) · [Exemples de diagnostics de quota](https://github.com/google-antigravity/antigravity-cli/issues/1018)
+- **Reprise.** L’ordonnanceur conserve les suspensions et les tentatives en mémoire. La prochaine tentative vérifie la disponibilité réelle. Après GH-29, les deux agents ont accès aux outils de publication et de revue lorsqu’ils sont activés. La récupération de PR par branche évite un second mécanisme d’identification.

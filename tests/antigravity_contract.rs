@@ -37,6 +37,7 @@ fn run(cwd: &Path) -> Run {
         "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $LANG\n  required_labels: [test]\nworkspace:\n  source: .\n  root: copies\n---\n{{ issue.identifier }}\n{{ issue.description }}",
     ).unwrap();
     Run {
+        agent_kind: meloetta::workflow::AgentKind::Antigravity,
         key: 7,
         prompt: workflow.render(&ticket, None).unwrap(),
         ticket,
@@ -128,6 +129,15 @@ async fn distinguishes_refusals_authentication_and_failed_results() {
             Outcome::Transient("antigravity_missing_result"),
         ),
         ("bad_exit", Outcome::Transient("antigravity_exit_failed")),
+        (
+            "transient_rate",
+            Outcome::Transient("antigravity_result_failed"),
+        ),
+        ("quota_diagnostic", Outcome::QuotaExhausted(None)),
+        (
+            "auth_conflict",
+            Outcome::Permanent("antigravity_authentication_required"),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let agent = fake(dir.path(), scenario, 5_000);
@@ -139,6 +149,21 @@ async fn distinguishes_refusals_authentication_and_failed_results() {
             "{scenario}"
         );
     }
+}
+
+#[tokio::test]
+async fn extracts_the_announced_quota_reset_from_the_failed_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "quota_result", 5_000);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, _) = mpsc::unbounded_channel();
+    let before = time::OffsetDateTime::now_utc();
+    let outcome = agent.run(run(dir.path()), cancel, events).await;
+    let Outcome::QuotaExhausted(Some(reset)) = outcome else {
+        panic!("missing quota deadline: {outcome:?}");
+    };
+    let delay = time::Duration::seconds(3_723);
+    assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(&reset));
 }
 
 #[tokio::test]
