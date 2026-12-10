@@ -19,6 +19,8 @@ workspace:
   source: .
   root: /tmp/meloetta-workspaces-monzey
 agent:
+  kind: codex
+  fallback: [antigravity]
   max_concurrent_agents: 1
   max_turns: 1
   max_retry_backoff_ms: 300000
