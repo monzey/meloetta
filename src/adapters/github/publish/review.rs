@@ -2,7 +2,7 @@ use super::{
     BRANCH_NAMESPACE, Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha,
 };
 use crate::{
-    agent::{CiStatus, ReviewObservation},
+    agent::{CiObservation, CiStatus, ReviewCheck, ReviewObservation, ReviewOutcome, ReviewTarget},
     tracker::{Ticket, normalized},
 };
 use reqwest::{Method, Url};
@@ -23,6 +23,8 @@ const COMMENT: &str = "url body createdAt author { login }";
 struct Handoff<'a> {
     commit: &'a str,
 }
+
+type ReviewError = (ReviewOutcome, String);
 
 impl Publisher {
     pub fn review_tool_specs() -> [Value; 2] {
@@ -52,9 +54,12 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         args: &Value,
+        track: impl FnOnce(ReviewTarget) + Send,
         mut observe: impl FnMut(ReviewObservation) + Send,
     ) -> Result<String, String> {
-        let result = self.handoff_in_scope(ticket, cwd, args, &mut observe).await;
+        let result = self
+            .handoff_in_scope(ticket, cwd, args, track, &mut observe)
+            .await;
         match &result {
             Ok(url) => {
                 tracing::info!(event = "review_ready", issue_id = %ticket.id, issue_identifier = %ticket.identifier, %url)
@@ -71,9 +76,12 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         args: &Value,
+        track: impl FnOnce(ReviewTarget) + Send,
         observe: &mut (impl FnMut(ReviewObservation) + Send),
     ) -> Result<String, String> {
-        let review = self.review.as_ref().ok_or("request: review is disabled")?;
+        if !self.review_enabled() {
+            return Err("request: review is disabled".into());
+        }
         let Handoff { commit } =
             Handoff::deserialize(args).map_err(|_| "request: expected the full commit SHA")?;
         if !valid_sha(commit) || git_head(cwd).await?.trim() != commit {
@@ -86,45 +94,156 @@ impl Publisher {
             .find_pull(&branch)
             .await?
             .ok_or("find_pr: no published pull request")?;
-        let pull = self.read_review_pull(number, &branch).await?;
-        require_published_commit(&pull, commit)?;
-        let pull_url = self.pull_url(number);
-        let observation = |awaiting_review, ci| ReviewObservation {
-            pull_url: pull_url.clone(),
+        let target = ReviewTarget {
+            number,
+            pull_url: self.pull_url(number),
             commit: commit.into(),
-            awaiting_review,
-            ci,
         };
-        observe(observation(true, None));
-        self.verify_ci(&review.workflow, &branch, number, commit, |status| {
-            observe(observation(true, Some((status, OffsetDateTime::now_utc()))));
+        self.published_pull(&target, &branch)
+            .await
+            .map_err(|(_, reason)| reason)?;
+        observe(target.observation(true, None));
+        track(target.clone());
+        self.advance_review(ticket, issue, &branch, &target, |ci| {
+            observe(target.observation(true, Some(ci)));
         })
-        .await?;
-        let pull = self.read_review_pull(number, &branch).await?;
-        require_published_commit(&pull, commit)?;
-        if pull["draft"] == true {
-            self.mark_ready(&pull, number, &branch, commit).await?;
-        } else if pull["draft"] != false {
-            return Err("ready_pr: invalid draft state".into());
-        }
-        self.remove_label(ticket, issue, &review.label).await?;
-        observe(observation(false, None));
-        Ok(pull_url)
+        .await
+        .map_err(|(_, reason)| reason)?;
+        observe(target.observation(false, None));
+        Ok(target.pull_url)
     }
 
-    async fn read_review_pull(&self, number: u64, branch: &str) -> Result<Value, String> {
+    pub async fn follow_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> ReviewCheck {
+        let mut ci = None;
+        let result = async {
+            let issue = ticket_number(ticket).map_err(|error| (ReviewOutcome::Blocked, error))?;
+            if target.pull_url != self.pull_url(target.number) || !valid_sha(&target.commit) {
+                return Err((
+                    ReviewOutcome::Blocked,
+                    "invalid publication identity".into(),
+                ));
+            }
+            let head = git_head(cwd)
+                .await
+                .map_err(|error| (ReviewOutcome::Changed, error))?;
+            if head.trim() != target.commit {
+                return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
+            }
+            let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
+            self.published_pull(target, &branch).await?;
+            self.advance_review(ticket, issue, &branch, target, |observation| {
+                ci = Some(observation);
+            })
+            .await
+        }
+        .await;
+        let outcome = match result {
+            Ok(()) => ReviewOutcome::Ready,
+            Err((outcome, reason)) => {
+                if outcome != ReviewOutcome::Waiting {
+                    tracing::warn!(event = "review_follow_up", issue_id = %ticket.id, commit = %target.commit, ?outcome, %reason);
+                }
+                outcome
+            }
+        };
+        ReviewCheck { ci, outcome }
+    }
+
+    async fn advance_review(
+        &self,
+        ticket: &Ticket,
+        issue: u64,
+        branch: &str,
+        target: &ReviewTarget,
+        observe: impl FnOnce(CiObservation) + Send,
+    ) -> Result<(), ReviewError> {
+        let review = self
+            .review
+            .as_ref()
+            .ok_or((ReviewOutcome::Blocked, "request: review is disabled".into()))?;
+        let ci = self
+            .verify_ci(
+                &review.workflow,
+                branch,
+                target.number,
+                &target.commit,
+                observe,
+            )
+            .await;
+        if matches!(ci, Err((ReviewOutcome::Failed, _))) {
+            self.published_pull(target, branch).await?;
+        }
+        ci?;
+        let issue = issue.to_string();
+        let labels = self
+            .issue_labels(ticket, &issue)
+            .await
+            .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+        let label = matching_label(&labels, &review.label)
+            .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+        let pull = self.published_pull(target, branch).await?;
+        if pull["draft"] == true {
+            if label.is_none() {
+                return Err((
+                    ReviewOutcome::Withdrawn,
+                    "ready_pr: routing label is absent".into(),
+                ));
+            }
+            self.mark_ready(&pull, target.number, branch, &target.commit)
+                .await
+                .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+        } else if pull["draft"] != false {
+            return Err((
+                ReviewOutcome::Unavailable,
+                "ready_pr: invalid draft state".into(),
+            ));
+        }
+        if let Some(label) = label {
+            self.remove_label(ticket, &issue, label)
+                .await
+                .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+        }
+        Ok(())
+    }
+
+    async fn published_pull(
+        &self,
+        target: &ReviewTarget,
+        branch: &str,
+    ) -> Result<Value, ReviewError> {
+        let pull = self.read_review_pull(target.number, branch).await?;
+        require_published_commit(&pull, &target.commit)
+            .map_err(|error| (ReviewOutcome::Changed, error))?;
+        Ok(pull)
+    }
+
+    async fn read_review_pull(&self, number: u64, branch: &str) -> Result<Value, ReviewError> {
         let pull = self
             .api
             .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
             .await
-            .map_err(|error| format!("read_pr: {error}"))?;
+            .map_err(|error| (ReviewOutcome::Unavailable, format!("read_pr: {error}")))?;
+        if pull["number"].as_u64().is_none() || pull["state"].as_str().is_none() {
+            return Err((
+                ReviewOutcome::Unavailable,
+                "read_pr: invalid GitHub response".into(),
+            ));
+        }
         if self.scoped_pull_number(&pull, branch) != Some(number) {
-            return Err("read_pr: pull request is outside the configured destination".into());
+            return Err((
+                ReviewOutcome::Blocked,
+                "read_pr: pull request is outside the configured destination".into(),
+            ));
         }
         if pull["state"] != "open" {
-            return Err(format!(
-                "read_pr: {} is closed or merged",
-                self.pull_url(number)
+            return Err((
+                ReviewOutcome::Blocked,
+                format!("read_pr: {} is closed or merged", self.pull_url(number)),
             ));
         }
         Ok(pull)
@@ -136,8 +255,8 @@ impl Publisher {
         branch: &str,
         number: u64,
         commit: &str,
-        observe: impl FnOnce(CiStatus) + Send,
-    ) -> Result<(), String> {
+        observe: impl FnOnce(CiObservation) + Send,
+    ) -> Result<(), ReviewError> {
         let mut url = self.url(&["actions", "workflows", workflow, "runs"]);
         url.query_pairs_mut().extend_pairs([
             ("event", "pull_request"),
@@ -149,10 +268,13 @@ impl Publisher {
             .api
             .request(Method::GET, url, None)
             .await
-            .map_err(|error| format!("ci: {error}"))?;
-        let (id, run) = data["workflow_runs"]
+            .map_err(|error| (ReviewOutcome::Unavailable, format!("ci: {error}")))?;
+        let run = data["workflow_runs"]
             .as_array()
-            .ok_or("ci: invalid GitHub response")?
+            .ok_or((
+                ReviewOutcome::Unavailable,
+                "ci: invalid GitHub response".into(),
+            ))?
             .iter()
             .filter(|run| {
                 run["event"] == "pull_request"
@@ -163,27 +285,52 @@ impl Publisher {
                         .is_some_and(|pulls| pulls.iter().any(|pull| pull["number"] == number))
             })
             .filter_map(|run| Some((run["id"].as_u64()?, run)))
-            .max_by_key(|(id, _)| *id)
-            .ok_or("ci: no run for this pull request and commit yet")?;
+            .max_by_key(|(id, _)| *id);
+        let observed_at = OffsetDateTime::now_utc();
+        let Some((id, run)) = run else {
+            observe(CiObservation {
+                status: CiStatus::Pending,
+                observed_at,
+                run_url: None,
+            });
+            return Err((
+                ReviewOutcome::Waiting,
+                "ci: no run for this pull request and commit yet".into(),
+            ));
+        };
         let run_url = format!("https://github.com/{}/actions/runs/{id}", self.repository);
-        observe(match (run["status"].as_str(), run["conclusion"].as_str()) {
+        let status = match (run["status"].as_str(), run["conclusion"].as_str()) {
             (Some("completed"), Some("success")) => CiStatus::Success,
             (Some("completed"), Some(_)) => CiStatus::Failed,
             (Some("queued" | "requested" | "pending" | "waiting" | "in_progress"), _) => {
                 CiStatus::Pending
             }
             _ => CiStatus::Unknown,
+        };
+        let result = match status {
+            CiStatus::Success => Ok(()),
+            CiStatus::Failed => {
+                let conclusion = run["conclusion"].as_str().expect("classified conclusion");
+                Err((
+                    ReviewOutcome::Failed,
+                    format!("ci: workflow concluded with {conclusion} ({run_url})"),
+                ))
+            }
+            CiStatus::Pending => Err((
+                ReviewOutcome::Waiting,
+                format!("ci: workflow is still running ({run_url})"),
+            )),
+            CiStatus::Unknown => Err((
+                ReviewOutcome::Waiting,
+                format!("ci: workflow status is unknown ({run_url})"),
+            )),
+        };
+        observe(CiObservation {
+            status,
+            observed_at,
+            run_url: Some(run_url),
         });
-        if run["status"] != "completed" {
-            return Err(format!("ci: workflow is still running ({run_url})"));
-        }
-        if run["conclusion"] != "success" {
-            let conclusion = run["conclusion"].as_str().unwrap_or("unknown");
-            return Err(format!(
-                "ci: workflow concluded with {conclusion} ({run_url})"
-            ));
-        }
-        Ok(())
+        result
     }
 
     async fn mark_ready(
@@ -220,27 +367,23 @@ impl Publisher {
         Ok(())
     }
 
-    async fn remove_label(&self, ticket: &Ticket, issue: u64, label: &str) -> Result<(), String> {
-        let issue = issue.to_string();
-        let before = self.issue_labels(ticket, &issue).await?;
-        let Some(name) = matching_label(&before, label)? else {
-            return Ok(());
-        };
+    async fn remove_label(&self, ticket: &Ticket, issue: &str, name: &str) -> Result<(), String> {
+        let label = normalized(name);
         let result = self
             .api
             .request(
                 Method::DELETE,
-                self.url(&["issues", &issue, "labels", name]),
+                self.url(&["issues", issue, "labels", name]),
                 None,
             )
             .await;
         if let Ok(labels) = &result
-            && matches!(matching_label(labels, label), Ok(None))
+            && matches!(matching_label(labels, &label), Ok(None))
         {
             return Ok(());
         }
-        let after = self.issue_labels(ticket, &issue).await?;
-        if matching_label(&after, label)?.is_some() {
+        let after = self.issue_labels(ticket, issue).await?;
+        if matching_label(&after, &label)?.is_some() {
             return Err(format!(
                 "remove_label: {}",
                 result
@@ -313,7 +456,10 @@ impl Publisher {
         let Some(number) = self.find_pull(&branch).await? else {
             return Ok(json!({"pull_request": null}).to_string());
         };
-        let pull = self.read_review_pull(number, &branch).await?;
+        let pull = self
+            .read_review_pull(number, &branch)
+            .await
+            .map_err(|(_, reason)| reason)?;
         let commit = pull["head"]["sha"]
             .as_str()
             .filter(|sha| valid_sha(sha))

@@ -33,6 +33,7 @@
     completed: 'Tentative terminée',
     local_handoff: 'Copie remise à l’opérateur',
     published: 'PR publiée',
+    ci_waiting: 'Suivi de la CI',
     review_ready: 'PR prête pour revue',
     retryable_failure: 'Échec avec relance',
     failed: 'Échec définitif',
@@ -61,6 +62,12 @@
     workspace_handoff_failed: 'Enregistrement de la remise locale impossible',
     issue_refresh_failed: 'Lecture du ticket impossible',
     review_handoff_pending: 'Remise en revue en attente',
+    ci_waiting: 'Prochain contrôle de la CI',
+    ci_check_unavailable: 'Contrôle de la CI à réessayer',
+    ci_failed: 'Échec de la CI',
+    review_publication_changed: 'Publication modifiée',
+    review_configuration_changed: 'Configuration de revue modifiée',
+    review_pull_blocked: 'PR indisponible pour la revue',
     review_feedback_failed: 'Lecture des retours de revue impossible',
     slot_unavailable: 'Le créneau d’exécution est occupé',
     workspace_preparation_failed: 'Préparation de la copie de travail impossible',
@@ -136,8 +143,10 @@
     {#if row.last_event.reason && !reasonAlreadyShown} · {reason(row.last_event.reason)}{/if}
   </p>
   <p class="ci" data-ci={row.review?.ci?.status ?? 'unknown'}>
-    {ciLabels[row.review?.ci?.status ?? 'unknown']}
+    {row.review?.ci?.status === 'pending' && !row.review.ci.run_url
+      ? 'En attente du run CI' : ciLabels[row.review?.ci?.status ?? 'unknown']}
     {#if row.review?.ci} · {@render timestamp(row.review.ci.observed_at)}{/if}
+    {#if row.review?.ci?.run_url} · <a href={row.review.ci.run_url}>Run GitHub Actions</a>{/if}
     {#if row.review?.awaiting_review} · En attente de remise en revue{/if}
   </p>
 {/snippet}
@@ -184,11 +193,12 @@
       <section aria-labelledby="retrying">
         <h2 id="retrying">Relances <span>{snapshot.counts.retrying}</span></h2>
         {#each snapshot.retrying as row (row.issue_id)}
+          {@const checkingCi = row.reason === 'ci_waiting' || row.reason === 'ci_check_unavailable'}
           <article>
             {@render ticket(row)}
-            <p>Tentative {row.attempt} · Dans {seconds(Math.ceil((Date.parse(row.due_at) - now) / 1000))}
+            <p>{checkingCi ? reason(row.reason) : `Tentative ${row.attempt}`} · Dans {seconds(Math.ceil((Date.parse(row.due_at) - now) / 1000))}
               · {@render timestamp(row.due_at)}</p>
-            <p>{reason(row.reason)}{#if row.agent_kind} · {agents[row.agent_kind]}{/if}</p>
+            {#if !checkingCi}<p>{reason(row.reason)}{#if row.agent_kind} · {agents[row.agent_kind]}{/if}</p>{/if}
             {@render details(row, row.reason === row.last_event.reason)}
           </article>
         {:else}

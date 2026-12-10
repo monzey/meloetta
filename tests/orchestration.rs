@@ -5,14 +5,18 @@ use axum::{
 };
 use meloetta::{
     adapters::codex::Codex,
-    agent::{Agent, CiStatus, Outcome, ReviewObservation, Run, SessionEvent, TokenUsage},
+    agent::{
+        Agent, CiObservation, CiStatus, Outcome, ReviewCheck, ReviewObservation, ReviewOutcome,
+        ReviewTarget, Run, SessionEvent, TokenUsage,
+    },
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
-    workflow::{AgentKind, CodexSettings, Workflow},
+    workflow::{AgentKind, CodexSettings, GitHubPublishSettings, GitHubReviewSettings, Workflow},
     workspace::Workspaces,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -97,11 +101,47 @@ struct Launch {
 struct FakeAgent {
     launches: mpsc::UnboundedSender<Launch>,
     announce_session: bool,
+    review: Option<FakeReview>,
+}
+
+#[derive(Clone)]
+struct FakeReview {
+    tracker: FakeTracker,
+    checks: Arc<Mutex<VecDeque<ReviewCheck>>>,
 }
 
 impl Agent for FakeAgent {
     fn supports_publication(&self, kind: AgentKind) -> bool {
         kind == AgentKind::Codex
+    }
+
+    async fn follow_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        let review = self.review.as_ref()?;
+        assert!(cwd.exists());
+        assert_eq!(target.number, 42);
+        assert_eq!(target.commit, "a".repeat(40));
+        let check = review
+            .checks
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected CI check");
+        if check.outcome == ReviewOutcome::Ready {
+            let mut state = review.tracker.0.lock().unwrap();
+            let issue = state
+                .tickets
+                .iter_mut()
+                .find(|issue| issue.id == ticket.id)
+                .unwrap();
+            assert_eq!(issue.labels, ["meloetta"]);
+            issue.labels.clear();
+        }
+        Some(check)
     }
 
     fn run(
@@ -239,6 +279,7 @@ impl Fixture {
             FakeAgent {
                 launches: launch,
                 announce_session,
+                review: None,
             },
         );
         Self::spawn(temp, workspaces, tracker, launches, runner)
@@ -288,6 +329,7 @@ impl Fixture {
                     FakeAgent {
                         launches: launch.clone(),
                         announce_session: false,
+                        review: None,
                     },
                 ))
             })
@@ -474,6 +516,243 @@ async fn dashboard_json(router: &Router, path: &str) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
 
+const CI_RUN: &str = "https://github.com/test/project/actions/runs/50";
+
+fn review_target() -> ReviewTarget {
+    ReviewTarget {
+        number: 42,
+        pull_url: "https://github.com/test/project/pull/42".into(),
+        commit: "a".repeat(40),
+    }
+}
+
+fn review_check(outcome: ReviewOutcome, ci: Option<(CiStatus, Option<&str>)>) -> ReviewCheck {
+    ReviewCheck {
+        outcome,
+        ci: ci.map(|(status, run_url)| CiObservation {
+            status,
+            observed_at: time::OffsetDateTime::now_utc(),
+            run_url: run_url.map(str::to_owned),
+        }),
+    }
+}
+
+fn review_fixture(
+    tickets: Vec<Ticket>,
+    checks: impl IntoIterator<Item = ReviewCheck>,
+) -> (Fixture, Router, Arc<Mutex<VecDeque<ReviewCheck>>>) {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let content = std::fs::read_to_string(&path).unwrap().replacen(
+        "\nagent:",
+        "\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\nagent:",
+        1,
+    );
+    std::fs::write(&path, content).unwrap();
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = tickets;
+    let (sender, launches) = mpsc::unbounded_channel();
+    let checks = Arc::new(Mutex::new(checks.into_iter().collect()));
+    let review = FakeReview {
+        tracker: tracker.clone(),
+        checks: checks.clone(),
+    };
+    let mut runner = Orchestrator::from_workflow(path, move |workflow| {
+        let settings = &workflow.settings.workspace;
+        Ok((
+            Workspaces::new(&settings.root, &settings.source).unwrap(),
+            review.tracker.clone(),
+            FakeAgent {
+                launches: sender.clone(),
+                announce_session: false,
+                review: Some(review.clone()),
+            },
+        ))
+    })
+    .unwrap();
+    let router = runner.enable_dashboard().router();
+    (
+        Fixture::spawn(temp, workspaces, tracker, launches, runner),
+        router,
+        checks,
+    )
+}
+
+async fn track_published(launch: Launch) {
+    let target = review_target();
+    launch
+        .events
+        .send(SessionEvent::ReviewObserved {
+            key: launch.run.key,
+            observation: target.observation(true, None),
+        })
+        .unwrap();
+    launch
+        .events
+        .send(SessionEvent::TrackReview {
+            key: launch.run.key,
+            target,
+        })
+        .unwrap();
+    launch
+        .finish
+        .send(Outcome::Transient("review_handoff_pending"))
+        .unwrap();
+    step(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ci_waits_and_hands_off_while_another_ticket_runs() {
+    let (mut fixture, dashboard, checks) = review_fixture(
+        vec![ticket("first", 1), ticket("second", 2)],
+        [
+            review_check(ReviewOutcome::Waiting, Some((CiStatus::Pending, None))),
+            review_check(
+                ReviewOutcome::Waiting,
+                Some((CiStatus::Pending, Some(CI_RUN))),
+            ),
+            review_check(
+                ReviewOutcome::Ready,
+                Some((CiStatus::Success, Some(CI_RUN))),
+            ),
+        ],
+    );
+    let first = fixture.launch().await;
+    let copy = first.run.cwd.clone();
+    track_published(first).await;
+    step(100).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, "second");
+    step(29_899).await;
+    assert_eq!(checks.lock().unwrap().len(), 3);
+    step(1).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["issue_id"], "second");
+    assert_eq!(state["retrying"][0]["reason"], "ci_waiting");
+    assert!(state["retrying"][0]["agent_kind"].is_null());
+    assert_eq!(state["retrying"][0]["review"]["ci"]["status"], "pending");
+    assert!(state["retrying"][0]["review"]["ci"]["run_url"].is_null());
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["review"]["ci"]["run_url"], CI_RUN);
+    assert!(
+        row["review"]["ci"]["observed_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["last_result"]["event"], "review_ready");
+    assert_eq!(row["review"]["ci"]["status"], "success");
+    assert_eq!(row["review"]["awaiting_review"], false);
+    assert!(row["retry"].is_null());
+    second.finish.send(Outcome::Permanent("test")).unwrap();
+    step(90_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(copy.exists());
+    assert!(checks.lock().unwrap().is_empty());
+    assert_eq!(fixture.tracker.0.lock().unwrap().tickets[0].state, "open");
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn temporary_ci_error_keeps_the_observation_and_failure_resumes_with_run() {
+    let (mut fixture, dashboard, _) = review_fixture(
+        vec![ticket("first", 1)],
+        [
+            review_check(
+                ReviewOutcome::Waiting,
+                Some((CiStatus::Pending, Some(CI_RUN))),
+            ),
+            review_check(ReviewOutcome::Unavailable, None),
+            review_check(
+                ReviewOutcome::Failed,
+                Some((CiStatus::Failed, Some(CI_RUN))),
+            ),
+        ],
+    );
+    let first = fixture.launch().await;
+    let copy = first.run.cwd.clone();
+    track_published(first).await;
+    step(30_000).await;
+    let previous = dashboard_json(&dashboard, "/api/v1/first").await;
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["review"]["ci"], previous["review"]["ci"]);
+    assert_eq!(row["retry"]["reason"], "ci_check_unavailable");
+    assert!(fixture.launches.try_recv().is_err());
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["review"]["ci"]["status"], "failed");
+    assert_eq!(row["retry"]["reason"], "ci_failed");
+    step(9_999).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.cwd, copy);
+    assert!(second.run.prompt.contains(&review_target().commit));
+    assert!(second.run.prompt.contains(CI_RUN));
+    second.finish.send(Outcome::Permanent("test")).unwrap();
+    step(90_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_publication_leaves_ci_watch_and_uses_existing_recovery() {
+    let (mut fixture, dashboard, _) = review_fixture(
+        vec![ticket("first", 1)],
+        [review_check(ReviewOutcome::Changed, None)],
+    );
+    let first = fixture.launch().await;
+    track_published(first).await;
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["retry"]["reason"], "review_publication_changed");
+    assert_eq!(row["review"]["awaiting_review"], false);
+    assert_eq!(
+        fixture.tracker.0.lock().unwrap().tickets[0].labels,
+        ["meloetta"]
+    );
+    step(10_000).await;
+    let second = fixture.launch().await;
+    assert!(second.run.prompt.contains("github_review_feedback"));
+    second.finish.send(Outcome::Permanent("test")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ci_watch_stops_when_routing_is_withdrawn_or_review_configuration_changes() {
+    for changed_config in [false, true] {
+        let (mut fixture, dashboard, _) = review_fixture(vec![ticket("first", 1)], []);
+        let first = fixture.launch().await;
+        track_published(first).await;
+        if changed_config {
+            let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+            fixture.replace_workflow(&content.replace("nix.yml", "other.yml"));
+            step(100).await;
+            let row = dashboard_json(&dashboard, "/api/v1/first").await;
+            assert_eq!(row["retry"]["reason"], "review_configuration_changed");
+            step(29_900).await;
+            fixture
+                .launch()
+                .await
+                .finish
+                .send(Outcome::Permanent("test"))
+                .unwrap();
+        } else {
+            fixture.tracker.0.lock().unwrap().tickets[0].labels.clear();
+            step(30_000).await;
+            let row = dashboard_json(&dashboard, "/api/v1/first").await;
+            assert!(row["retry"].is_null());
+            assert_eq!(row["review"]["awaiting_review"], false);
+            assert!(fixture.launches.try_recv().is_err());
+        }
+        fixture.stop().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
     let (temp, workspaces, workflow) = workspace_fixture(100, 1);
@@ -491,6 +770,7 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
         FakeAgent {
             launches,
             announce_session: true,
+            review: None,
         },
     );
     let router = runner.enable_dashboard().router();
@@ -513,7 +793,11 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
     observe(
         &launch,
         "a",
-        Some((CiStatus::Pending, time::OffsetDateTime::now_utc())),
+        Some(CiObservation {
+            status: CiStatus::Pending,
+            observed_at: time::OffsetDateTime::now_utc(),
+            run_url: None,
+        }),
     );
     launch
         .events
@@ -1105,6 +1389,7 @@ async fn all_agents_on_quota_wait_for_the_first_reset_and_show_the_reason() {
         FakeAgent {
             launches: sender,
             announce_session: false,
+            review: None,
         },
     );
     let dashboard = runner.enable_dashboard().router();
@@ -1250,9 +1535,16 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
     let first = fixture.launch().await;
     first
         .events
-        .send(SessionEvent::Published { key: first.run.key })
+        .send(SessionEvent::TrackReview {
+            key: first.run.key,
+            target: review_target(),
+        })
         .unwrap();
     first.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(10_000).await;
     let second = fixture.launch().await;
     assert_eq!(second.run.agent_kind, AgentKind::Codex);
     assert_eq!(second.run.cwd, first.run.cwd);
@@ -1512,6 +1804,7 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
             FakeAgent {
                 launches,
                 announce_session: true,
+                review: None,
             },
         );
         let router = runner.enable_dashboard().router();

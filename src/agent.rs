@@ -2,7 +2,7 @@ use crate::tracker::Ticket;
 use crate::workflow::AgentKind;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -45,11 +45,56 @@ pub enum CiStatus {
     Failed,
 }
 
+#[derive(Debug)]
+pub struct CiObservation {
+    pub status: CiStatus,
+    pub observed_at: OffsetDateTime,
+    pub run_url: Option<String>,
+}
+
 pub struct ReviewObservation {
     pub pull_url: String,
     pub commit: String,
     pub awaiting_review: bool,
-    pub ci: Option<(CiStatus, OffsetDateTime)>,
+    pub ci: Option<CiObservation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewTarget {
+    pub number: u64,
+    pub pull_url: String,
+    pub commit: String,
+}
+
+impl ReviewTarget {
+    pub fn observation(
+        &self,
+        awaiting_review: bool,
+        ci: Option<CiObservation>,
+    ) -> ReviewObservation {
+        ReviewObservation {
+            pull_url: self.pull_url.clone(),
+            commit: self.commit.clone(),
+            awaiting_review,
+            ci,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewOutcome {
+    Waiting,
+    Ready,
+    Failed,
+    Changed,
+    Withdrawn,
+    Blocked,
+    Unavailable,
+}
+
+pub struct ReviewCheck {
+    pub ci: Option<CiObservation>,
+    pub outcome: ReviewOutcome,
 }
 
 pub enum SessionEvent {
@@ -72,8 +117,9 @@ pub enum SessionEvent {
     HandoffFailed {
         key: u64,
     },
-    Published {
+    TrackReview {
         key: u64,
+        target: ReviewTarget,
     },
     ReviewObserved {
         key: u64,
@@ -93,6 +139,15 @@ pub enum SessionEvent {
 pub trait Agent {
     fn supports_publication(&self, _kind: AgentKind) -> bool {
         false
+    }
+
+    fn follow_review(
+        &self,
+        _ticket: &Ticket,
+        _cwd: &Path,
+        _target: &ReviewTarget,
+    ) -> impl Future<Output = Option<ReviewCheck>> + Send {
+        async { None }
     }
 
     fn run(

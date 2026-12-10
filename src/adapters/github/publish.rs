@@ -1,10 +1,14 @@
-use super::http_client;
+use super::{http_client, rate_limit_delay};
 use crate::{tracker::Ticket, workflow::GitHubReviewSettings};
-use reqwest::{Client, Method, Url};
+use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration};
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    process::Command,
+    sync::Mutex,
+    time::{Instant, timeout},
+};
 
 pub const TOKEN_ENV: &str = "MELOETTA_GITHUB_PUBLISH_TOKEN";
 pub const TOOL_NAME: &str = "github_publish";
@@ -39,11 +43,50 @@ trait Api: Send + Sync {
 struct GitHubHttp {
     client: Client,
     token: Arc<str>,
+    limit: Mutex<PublicationRateLimit>,
+}
+
+#[derive(Default)]
+struct PublicationRateLimit {
+    until: Option<Instant>,
+    consecutive: u32,
+}
+
+impl PublicationRateLimit {
+    fn observe(&mut self, status: StatusCode, headers: &HeaderMap, body: Option<&Value>) {
+        let secondary = matches!(status, StatusCode::FORBIDDEN | StatusCode::OK)
+            && body
+                .and_then(|body| {
+                    body["message"]
+                        .as_str()
+                        .or_else(|| body.pointer("/errors/0/message").and_then(Value::as_str))
+                })
+                .is_some_and(|message| {
+                    let message = message.to_ascii_lowercase();
+                    message.contains("secondary rate limit") || message.contains("abuse detection")
+                });
+        let fallback = Duration::from_secs(60 * (1 << self.consecutive.min(4)));
+        if let Some(delay) = rate_limit_delay(
+            headers,
+            status == StatusCode::TOO_MANY_REQUESTS || secondary,
+            fallback,
+        ) {
+            let now = Instant::now();
+            self.until = Some(now.checked_add(delay).unwrap_or(now + fallback));
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else if status.is_success() {
+            *self = Self::default();
+        }
+    }
 }
 
 impl Api for GitHubHttp {
     fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_> {
         Box::pin(async move {
+            let mut limit = self.limit.lock().await;
+            if limit.until.is_some_and(|until| until > Instant::now()) {
+                return Err("GitHub rate limit still active".into());
+            }
             let mut request = self
                 .client
                 .request(method, url)
@@ -54,16 +97,14 @@ impl Api for GitHubHttp {
                 request = request.json(&payload);
             }
             let response = request.send().await.map_err(|_| "GitHub request failed")?;
-            if !response.status().is_success() {
-                return Err(format!(
-                    "GitHub returned HTTP {}",
-                    response.status().as_u16()
-                ));
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.json().await;
+            limit.observe(status, &headers, body.as_ref().ok());
+            if !status.is_success() {
+                return Err(format!("GitHub returned HTTP {}", status.as_u16()));
             }
-            response
-                .json()
-                .await
-                .map_err(|_| "invalid GitHub response".into())
+            body.map_err(|_| "invalid GitHub response".into())
         })
     }
 }
@@ -124,6 +165,7 @@ impl Publisher {
         let api = Arc::new(GitHubHttp {
             client: http_client()?,
             token: token.clone(),
+            limit: Mutex::default(),
         });
         Ok(Self {
             repository: repository.into(),
@@ -170,22 +212,21 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         arguments: &Value,
-    ) -> Result<crate::agent::ReviewObservation, String> {
+    ) -> Result<crate::agent::ReviewTarget, String> {
         let result = self.publish_in_scope(ticket, cwd, arguments).await;
         match &result {
-            Ok(url) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
-                issue_identifier = %ticket.identifier, %url),
+            Ok(number) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
+                issue_identifier = %ticket.identifier, url = %self.pull_url(*number)),
             Err(error) => tracing::warn!(event = "publication_failed", issue_id = %ticket.id,
                 issue_identifier = %ticket.identifier, %error),
         }
-        result.map(|pull_url| crate::agent::ReviewObservation {
-            pull_url,
+        result.map(|number| crate::agent::ReviewTarget {
+            number,
+            pull_url: self.pull_url(number),
             commit: arguments["commit"]
                 .as_str()
                 .expect("verified publication SHA")
                 .into(),
-            awaiting_review: self.review_enabled(),
-            ci: None,
         })
     }
 
@@ -194,7 +235,7 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         arguments: &Value,
-    ) -> Result<String, String> {
+    ) -> Result<u64, String> {
         let number = ticket_number(ticket)?;
         let request = Publication::deserialize(arguments)
             .map_err(|_| "request: expected commit, summary, checks and optional draft")?;
@@ -284,7 +325,7 @@ impl Publisher {
         if pull["head"]["sha"] != request.commit {
             return Err("create_pr: pull request does not point to the requested commit".into());
         }
-        Ok(self.pull_url(number))
+        Ok(number)
     }
 
     fn url(&self, parts: &[&str]) -> Url {
@@ -361,7 +402,7 @@ impl Publisher {
         commit: &str,
         review: &str,
         draft: bool,
-    ) -> Result<String, String> {
+    ) -> Result<u64, String> {
         let url = self.url(&["pulls", &number.to_string()]);
         let pull = self
             .api
@@ -407,7 +448,7 @@ impl Publisher {
                 return Err(unexpected_head.into());
             }
         }
-        Ok(self.pull_url(number))
+        Ok(number)
     }
 
     fn pull_number(&self, pull: &Value, branch: &str) -> Option<u64> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     adapters::codex::Codex,
-    agent::{Agent, CiStatus, Outcome, ReviewObservation, Run, SessionEvent},
+    agent::{Agent, CiStatus, Outcome, ReviewObservation, ReviewOutcome, Run, SessionEvent},
     orchestrator::Orchestrator,
     tracker::Tracker,
     workflow::{CodexSettings, Workflow},
@@ -32,6 +32,8 @@ struct State {
     pull_after_lookup: Option<Value>,
     refresh_response: Option<Value>,
     ci: Option<&'static str>,
+    change_head_after_ci: bool,
+    ready_mutations: usize,
     label: bool,
     fail_removal: bool,
     lose_removal_reply: bool,
@@ -99,6 +101,7 @@ impl Api for FakeGitHub {
                     });
                     if query.contains("markPullRequestReadyForReview") {
                         assert_eq!(payload["variables"]["id"], "PR_27");
+                        state.ready_mutations += 1;
                         state.pull.as_mut().unwrap()["draft"] = json!(false);
                         json!({"data":{"markPullRequestReadyForReview":{"pullRequest":scope}}})
                     } else {
@@ -144,6 +147,13 @@ impl Api for FakeGitHub {
                 ("GET", "/repos/test/project/actions/workflows/nix.yml/runs") => {
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
                     assert_eq!(query["event"], "pull_request");
+                    assert_eq!(query["branch"], "meloetta/GH-12");
+                    if state.ci == Some("unavailable") {
+                        return Err("GitHub returned HTTP 503".into());
+                    }
+                    if std::mem::take(&mut state.change_head_after_ci) {
+                        state.wrong_head_on = Some(Method::GET);
+                    }
                     let conclusion = state.ci.map(|ci| {
                         if matches!(ci, "stale" | "other-pr") {
                             "success"
@@ -498,7 +508,7 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
             observation.pull_url,
             "https://github.com/test/project/pull/27"
         );
-        assert_eq!(observation.ci.unwrap().0, CiStatus::Pending);
+        assert_eq!(observation.ci.as_ref().unwrap().status, CiStatus::Pending);
         assert!(observation.awaiting_review);
     }
     for ci in ["stale", "other-pr", "failure"] {
@@ -513,8 +523,15 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
         let observations = fixture.observations.lock().unwrap();
         let status = observations
             .iter()
-            .find_map(|observation| observation.ci.map(|(status, _)| status));
-        assert_eq!(status, (ci == "failure").then_some(CiStatus::Failed));
+            .find_map(|observation| observation.ci.as_ref().map(|ci| ci.status));
+        assert_eq!(
+            status,
+            Some(if ci == "failure" {
+                CiStatus::Failed
+            } else {
+                CiStatus::Pending
+            })
+        );
     }
     {
         let mut state = fixture.github.state.lock().unwrap();
@@ -542,8 +559,92 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
     }
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.ready_mutations, 1);
     assert_eq!(state.removals, 2);
     assert!(!state.label);
+}
+
+#[tokio::test]
+async fn autonomous_handoff_rechecks_the_head_and_replays_without_duplicate_mutations() {
+    let fixture = Fixture::new();
+    fixture.github.state.lock().unwrap().label = true;
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(true);
+    let target = publisher.publish(&ticket, &fixture.cwd, &json!({
+        "commit": fixture.commit, "summary": "Change verified", "checks": "cargo test passed"
+    })).await.unwrap();
+
+    fixture.github.state.lock().unwrap().ci = Some("unavailable");
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &target)
+        .await;
+    assert_eq!(check.outcome, ReviewOutcome::Unavailable);
+    assert!(check.ci.is_none());
+
+    fixture.github.state.lock().unwrap().ci = Some("failure");
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &target)
+        .await;
+    assert_eq!(check.outcome, ReviewOutcome::Failed);
+    assert_eq!(
+        check.ci.unwrap().run_url.as_deref(),
+        Some("https://github.com/test/project/actions/runs/50")
+    );
+
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        state.ci = Some("success");
+        state.change_head_after_ci = true;
+    }
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &target)
+        .await;
+    assert_eq!(check.outcome, ReviewOutcome::Changed);
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.ready_mutations, 0);
+        assert_eq!(state.removals, 0);
+        state.wrong_head_on = None;
+    }
+    for _ in 0..2 {
+        let check = publisher
+            .follow_review(&ticket, &fixture.cwd, &target)
+            .await;
+        assert_eq!(check.outcome, ReviewOutcome::Ready);
+        assert_eq!(check.ci.unwrap().status, CiStatus::Success);
+    }
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.ready_mutations, 1);
+    assert_eq!(state.removals, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_rate_limit_honors_server_delay_and_backs_off_without_headers() {
+    let mut limit = PublicationRateLimit::default();
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "85".parse().unwrap());
+    limit.observe(StatusCode::TOO_MANY_REQUESTS, &headers, None);
+    assert_eq!(
+        limit.until.unwrap() - Instant::now(),
+        Duration::from_secs(85)
+    );
+    tokio::time::advance(Duration::from_secs(85)).await;
+
+    headers.clear();
+    let response = json!({"message":"You have exceeded a secondary rate limit."});
+    limit.observe(StatusCode::FORBIDDEN, &headers, Some(&response));
+    assert_eq!(
+        limit.until.unwrap() - Instant::now(),
+        Duration::from_secs(120)
+    );
+    let response = json!({"errors":[{"message":"You have exceeded a secondary rate limit."}]});
+    limit.observe(StatusCode::OK, &headers, Some(&response));
+    assert_eq!(
+        limit.until.unwrap() - Instant::now(),
+        Duration::from_secs(240)
+    );
+    limit.observe(StatusCode::OK, &headers, None);
+    assert!(limit.until.is_none());
 }
 
 #[tokio::test]

@@ -8,13 +8,21 @@ use meloetta::{
             publish::{Publisher, TOKEN_ENV},
         },
     },
-    agent::{Agent, Run, SessionEvent},
+    agent::{Agent, ReviewCheck, ReviewTarget, Run, SessionEvent},
     dashboard,
     orchestrator::Orchestrator,
+    tracker::Ticket,
     workflow::{AgentKind, Workflow},
     workspace::Workspaces,
 };
-use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    ffi::OsString,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -75,6 +83,7 @@ async fn main() -> ExitCode {
 struct WorkflowAgents {
     codex: Option<Codex>,
     antigravity: Option<Antigravity>,
+    publisher: Option<Arc<Publisher>>,
 }
 
 impl Agent for WorkflowAgents {
@@ -90,6 +99,19 @@ impl Agent for WorkflowAgents {
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Unknown => false,
         }
+    }
+
+    async fn follow_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        let publisher = self
+            .publisher
+            .as_deref()
+            .filter(|publisher| publisher.review_enabled())?;
+        Some(publisher.follow_review(ticket, cwd, target).await)
     }
 
     fn run(
@@ -132,7 +154,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .any(|kind| kind == AgentKind::Codex)
         .then(|| Codex::new(config.codex.clone(), tracker_secret.into()));
     let tracker_token = config.tracker.provider.token()?;
-    if let Some(publication) = &config.github_publish {
+    let publisher = if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
@@ -141,12 +163,23 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         }
         let publisher = Arc::new(publisher);
         antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));
-        codex = codex.map(|agent| agent.with_publisher(publisher));
-    }
+        codex = codex.map(|agent| agent.with_publisher(publisher.clone()));
+        Some(publisher)
+    } else {
+        None
+    };
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?;
-    Ok((workspaces, tracker, WorkflowAgents { codex, antigravity }))
+    Ok((
+        workspaces,
+        tracker,
+        WorkflowAgents {
+            codex,
+            antigravity,
+            publisher,
+        },
+    ))
 }
 
 fn dashboard_listener(
