@@ -169,11 +169,11 @@ La page affiche les tentatives actives, les relances, les derniers résultats
 et les métriques Codex. Pour chaque publication suivie, elle indique le dernier
 état CI observé, son horodatage et le lien du run GitHub Actions dès qu’il est
 disponible. Le suivi continue entre les tentatives. Les données sont conservées
-en mémoire jusqu’au redémarrage. [Contrat du tableau de bord](specs/011-live-dashboard/contracts/dashboard.md) ·
+en mémoire jusqu’au redémarrage. [Contrat du tableau de bord](specs/016-solid-dashboard/contracts/dashboard.md) ·
 [Suivi de la CI](specs/015-follow-pull-request-ci/contracts/ci-follow-up.md)
 
-Les paquets Nix et binaires publiés embarquent la page compilée. Depuis les
-sources, construis-la dans devenv avant de lancer Cargo.
+Vite compile l’interface Solid avant son intégration aux paquets Nix et aux
+binaires publiés. Depuis les sources, construis-la dans devenv avant de lancer Cargo.
 
 ```sh
 npm --prefix dashboard ci

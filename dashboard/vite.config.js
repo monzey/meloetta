@@ -1,4 +1,4 @@
-import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
+import solid from 'vite-plugin-solid';
 
-export default defineConfig({ plugins: [svelte()] });
+export default defineConfig({ plugins: [solid()] });

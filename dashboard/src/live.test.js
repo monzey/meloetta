@@ -36,3 +36,31 @@ test('loads initial state and resynchronizes after the stream reconnects', async
   assert.deepEqual(statuses, ['live', 'reconnecting', 'live']);
   assert.ok(events.closed);
 });
+
+test('recovers through the event stream when the initial snapshot is unavailable', async () => {
+  const statuses = [];
+  const values = [];
+  let receive;
+  const disconnect = connectDashboard({
+    update: ({ revision }) => values.push(revision),
+    status: (status) => statuses.push(status),
+    fetchState: async () => ({ ok: false }),
+    openEvents: () => ({
+      addEventListener(_name, callback) {
+        receive = callback;
+      },
+      close() {},
+    }),
+  });
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(statuses, ['reconnecting']);
+    assert.deepEqual(values, []);
+
+    receive({ data: JSON.stringify({ revision: 1 }) });
+    assert.deepEqual(statuses, ['reconnecting', 'live']);
+    assert.deepEqual(values, [1]);
+  } finally {
+    disconnect();
+  }
+});
