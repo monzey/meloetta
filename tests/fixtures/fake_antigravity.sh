@@ -58,7 +58,20 @@ case "$scenario" in
     truncated)
         exit 0
         ;;
+    usage)
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","usage":{"input_tokens":10,"output_tokens":-3,"total_tokens":12}}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}' \
+            '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}}}' \
+            '{"event":"step_update","step_update":{"step_index":5,"usage":{"input_tokens":"invalid","total_tokens":null}}}' \
+            '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":14,"total_tokens":17}}}'
+        exit 0
+        ;;
+    result_usage)
+        echo '{"event":"result","result":{"status":"SUCCESS","usage":{"output_tokens":0,"total_tokens":25}}}'
+        exit 0
+        ;;
 esac
 printf worked > changes.txt
-printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","usage":{"total_tokens":999}}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS"}}'
 if [[ "$scenario" == bad_exit ]]; then exit 1; fi

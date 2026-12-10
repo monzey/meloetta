@@ -147,6 +147,16 @@ pub enum AgentKind {
     Unknown,
 }
 
+impl AgentKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AntigravitySettings {

@@ -29,11 +29,33 @@ pub struct Run {
     pub max_turns: u64,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Retain the highest absolute reading for each counter and return its increase.
+    pub(crate) fn update(&mut self, usage: &Self) -> Self {
+        fn increase(previous: &mut Option<u64>, next: Option<u64>) -> Option<u64> {
+            let next = next?;
+            let current = previous.unwrap_or_default();
+            *previous = Some(current.max(next));
+            Some(next.saturating_sub(current))
+        }
+
+        Self {
+            input_tokens: increase(&mut self.input_tokens, usage.input_tokens),
+            output_tokens: increase(&mut self.output_tokens, usage.output_tokens),
+            total_tokens: increase(&mut self.total_tokens, usage.total_tokens),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.input_tokens.is_none() && self.output_tokens.is_none() && self.total_tokens.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

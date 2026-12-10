@@ -2,6 +2,7 @@
   import { Collapsible } from '@ark-ui/svelte/collapsible';
   import { onMount } from 'svelte';
   import { connectDashboard } from './live.js';
+  import Metrics from './Metrics.svelte';
 
   let snapshot = $state(null);
   let connection = $state('loading');
@@ -110,12 +111,6 @@
     };
   });
 
-  let elapsed = $derived(snapshot
-    ? snapshot.codex_totals.seconds_running + (connection === 'live' &&
-      snapshot.running.some((row) => row.agent_kind === 'codex')
-      ? Math.max(0, now - Date.parse(snapshot.generated_at)) / 1000
-      : 0)
-    : 0);
 </script>
 
 {#snippet timestamp(value)}
@@ -163,12 +158,7 @@
   </header>
 
   {#if snapshot}
-    <dl class="metrics" aria-label="Métriques Codex">
-      <div><dt>Tokens d’entrée</dt><dd>{number.format(snapshot.codex_totals.input_tokens)}</dd></div>
-      <div><dt>Tokens de sortie</dt><dd>{number.format(snapshot.codex_totals.output_tokens)}</dd></div>
-      <div><dt>Total de tokens</dt><dd>{number.format(snapshot.codex_totals.total_tokens)}</dd></div>
-      <div><dt>Durée cumulée</dt><dd>{seconds(elapsed)}</dd></div>
-    </dl>
+    <Metrics {snapshot} {now} live={connection === 'live'} />
 
     <div class="queues">
       <section aria-labelledby="running">
@@ -177,10 +167,10 @@
           <article>
             {@render ticket(row)}
             <p>{row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
-              ? 'Remise en revue' : 'En cours'} · {row.agent_kind === 'antigravity'
-                ? 'Antigravity · métriques Codex indisponibles' : 'Codex'} · {row.turn_count} tour(s)</p>
+              ? 'Remise en revue' : 'En cours'} · {agents[row.agent_kind] ?? row.agent_kind} · {row.turn_count} tour(s)</p>
+            <Metrics {snapshot} {now} live={connection === 'live'} attempt={row} />
             {#if row.resume_reason}
-              <p>{agents[row.resumed_from]} · {reason(row.resume_reason)}
+              <p>{agents[row.resumed_from] ?? row.resumed_from} · {reason(row.resume_reason)}
                 {#if row.quota_retry_at} · Nouvelle vérification le {@render timestamp(row.quota_retry_at)}{/if}
               </p>
             {/if}
@@ -198,7 +188,7 @@
             {@render ticket(row)}
             <p>{checkingCi ? reason(row.reason) : `Tentative ${row.attempt}`} · Dans {seconds(Math.ceil((Date.parse(row.due_at) - now) / 1000))}
               · {@render timestamp(row.due_at)}</p>
-            {#if !checkingCi}<p>{reason(row.reason)}{#if row.agent_kind} · {agents[row.agent_kind]}{/if}</p>{/if}
+            {#if !checkingCi}<p>{reason(row.reason)}{#if row.agent_kind} · {agents[row.agent_kind] ?? row.agent_kind}{/if}</p>{/if}
             {@render details(row, row.reason === row.last_event.reason)}
           </article>
         {:else}
