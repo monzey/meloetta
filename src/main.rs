@@ -1,21 +1,24 @@
+use futures_util::future::Either;
 use meloetta::{
     adapters::{
+        antigravity::Antigravity,
         codex::Codex,
         github::{
             GitHub,
             publish::{Publisher, TOKEN_ENV},
         },
     },
+    agent::{Agent, Run, SessionEvent},
     dashboard,
     orchestrator::Orchestrator,
-    workflow::Workflow,
+    workflow::{AgentKind, Workflow},
     workspace::Workspaces,
 };
 use std::{ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{mpsc, watch},
 };
 
 struct Args {
@@ -69,24 +72,49 @@ async fn main() -> ExitCode {
     }
 }
 
-fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, Codex), String> {
+enum WorkflowAgent {
+    Codex(Codex),
+    Antigravity(Antigravity),
+}
+
+impl Agent for WorkflowAgent {
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = meloetta::agent::Outcome> + Send + 'static {
+        match self {
+            Self::Codex(agent) => Either::Left(agent.run(run, stop, events)),
+            Self::Antigravity(agent) => Either::Right(agent.run(run, stop, events)),
+        }
+    }
+}
+
+fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgent), String> {
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
+    let tracker_secret = config.tracker.provider.token_name();
+    let antigravity = match config.agent.kind {
+        AgentKind::Antigravity => Some(Antigravity::new(&config.antigravity, tracker_secret)?),
+        _ => None,
+    };
     let tracker_token = config.tracker.provider.token()?;
-    let agent = Codex::new(
-        config.codex.clone(),
-        config.tracker.provider.token_name().into(),
-    );
-    let agent = if let Some(publication) = &config.github_publish {
-        let token =
-            std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
-        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
-        if let Some(review) = &publication.review {
-            publisher = publisher.with_review(review.clone());
-        }
-        agent.with_publisher(publisher)
+    let agent = if let Some(agent) = antigravity {
+        WorkflowAgent::Antigravity(agent)
     } else {
-        agent
+        let mut agent = Codex::new(config.codex.clone(), tracker_secret.into());
+        if let Some(publication) = &config.github_publish {
+            let token =
+                std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
+            let mut publisher =
+                Publisher::new(repository, &publication.base, token, &tracker_token)?;
+            if let Some(review) = &publication.review {
+                publisher = publisher.with_review(review.clone());
+            }
+            agent = agent.with_publisher(publisher);
+        }
+        WorkflowAgent::Codex(agent)
     };
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
@@ -189,5 +217,21 @@ mod tests {
         .unwrap();
         let error = Orchestrator::from_workflow(path, configure).err().unwrap();
         assert_eq!(error, "tracker credential is missing");
+    }
+
+    #[test]
+    fn antigravity_preflight_names_the_unavailable_executable() {
+        let directory = tempfile::tempdir().unwrap();
+        let not_executable = directory.path().join("not-executable");
+        std::fs::write(&not_executable, "").unwrap();
+        for executable in [not_executable, directory.path().join("missing")] {
+            let workflow = Workflow::parse(&format!(
+                "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\nagent:\n  kind: antigravity\nantigravity:\n  executable: {}\n---\n",
+                executable.display(),
+            )).unwrap();
+            let error = configure(&workflow).err().unwrap();
+            assert!(error.contains("Antigravity executable is unavailable"));
+            assert!(error.contains(executable.to_str().unwrap()));
+        }
     }
 }

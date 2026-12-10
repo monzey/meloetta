@@ -3,6 +3,7 @@
 use crate::{
     agent::{CiStatus, ReviewObservation},
     tracker::Ticket,
+    workflow::AgentKind,
 };
 use axum::{
     Json, Router,
@@ -74,10 +75,11 @@ struct Issue {
 pub(crate) struct Active {
     #[serde(skip)]
     pub issue_id: String,
+    pub agent_kind: AgentKind,
     pub attempt: u32,
     pub turn_count: u64,
     pub started_at: String,
-    pub tokens: Tokens,
+    pub tokens: Option<Tokens>,
     pub phase: &'static str,
     #[serde(skip)]
     pub started: Instant,
@@ -307,9 +309,14 @@ impl Projection {
             .collect();
         let seconds_running = self
             .ended_runtime
-            .saturating_add(self.running.as_ref().map_or(Duration::ZERO, |row| {
-                now.saturating_duration_since(row.started)
-            }))
+            .saturating_add(
+                self.running
+                    .as_ref()
+                    .filter(|row| row.agent_kind == AgentKind::Codex)
+                    .map_or(Duration::ZERO, |row| {
+                        now.saturating_duration_since(row.started)
+                    }),
+            )
             .as_secs_f64();
         json!({
             "generated_at": date(OffsetDateTime::now_utc()),

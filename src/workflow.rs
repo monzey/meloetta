@@ -1,5 +1,5 @@
 use crate::tracker::{Ticket, normalized};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
@@ -19,6 +19,8 @@ pub struct Settings {
     pub agent: AgentSettings,
     #[serde(default)]
     pub codex: CodexSettings,
+    #[serde(default)]
+    pub antigravity: AntigravitySettings,
     pub github_publish: Option<GitHubPublishSettings>,
     #[serde(default)]
     pub server: ServerSettings,
@@ -110,6 +112,7 @@ impl Default for Polling {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentSettings {
+    pub kind: AgentKind,
     max_concurrent_agents: u64,
     pub max_turns: u64,
     pub max_retry_backoff_ms: u64,
@@ -118,9 +121,38 @@ pub struct AgentSettings {
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
+            kind: AgentKind::Codex,
             max_concurrent_agents: 1,
             max_turns: 20,
             max_retry_backoff_ms: 300_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    #[default]
+    Codex,
+    Antigravity,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AntigravitySettings {
+    pub executable: PathBuf,
+    pub turn_timeout_ms: u64,
+    pub stall_timeout_ms: i64,
+}
+
+impl Default for AntigravitySettings {
+    fn default() -> Self {
+        Self {
+            executable: "agy".into(),
+            turn_timeout_ms: 3_600_000,
+            stall_timeout_ms: 300_000,
         }
     }
 }
@@ -284,6 +316,25 @@ impl Workflow {
         if tracker.active_states != ["open"] || tracker.terminal_states != ["closed"] {
             return Err("GitHub tracker requires open and closed states".into());
         }
+        match settings.agent.kind {
+            AgentKind::Unknown => {
+                return Err("unknown agent.kind; expected codex or antigravity".into());
+            }
+            AgentKind::Antigravity if settings.github_publish.is_some() => {
+                return Err("agent.kind antigravity does not support GitHub publication or review (github_publish)".into());
+            }
+            AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
+                return Err("antigravity.turn_timeout_ms must be positive".into());
+            }
+            AgentKind::Codex
+                if settings.codex.read_timeout_ms == 0
+                    || settings.codex.turn_timeout_ms == 0
+                    || settings.codex.command.trim().is_empty() =>
+            {
+                return Err("expected a nonempty Codex command and positive Codex timeouts".into());
+            }
+            _ => {}
+        }
         if let Some(review) = settings
             .github_publish
             .as_mut()
@@ -304,12 +355,9 @@ impl Workflow {
             || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0
             || settings.polling.interval_ms == 0
-            || settings.codex.read_timeout_ms == 0
-            || settings.codex.turn_timeout_ms == 0
-            || settings.codex.command.trim().is_empty()
         {
             return Err(
-                "expected a single slot, a nonempty agent command, and positive max_turns and timeouts"
+                "expected a single slot and positive max_turns, polling interval and retry backoff"
                     .into(),
             );
         }

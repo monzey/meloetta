@@ -167,3 +167,35 @@ fn review_requires_a_routing_label_and_a_workflow_file() {
     assert!(parse("meloetta", "../nix.yml").is_err());
     assert!(parse("meloetta", "").is_err());
 }
+
+#[test]
+fn selects_agent_at_workflow_level() {
+    use meloetta::workflow::AgentKind;
+
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+    assert_eq!(parse("").unwrap().settings.agent.kind, AgentKind::Codex);
+    let antigravity = "agent:\n  kind: antigravity\n";
+    let config = parse(antigravity).unwrap().settings;
+    assert_eq!(config.agent.kind, AgentKind::Antigravity);
+    assert_eq!(config.antigravity.executable, std::path::Path::new("agy"));
+    assert!(
+        parse("agent:\n  kind: unknown\n")
+            .err()
+            .unwrap()
+            .contains("agent.kind")
+    );
+    for publication in [
+        "github_publish:\n  base: main\n",
+        "github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\n",
+    ] {
+        let diagnostic = parse(&format!("{antigravity}{publication}")).err().unwrap();
+        assert!(diagnostic.contains("publication") && diagnostic.contains("review"));
+    }
+    assert!(
+        parse(&format!(
+            "{antigravity}antigravity:\n  turn_timeout_ms: 0\n"
+        ))
+        .is_err()
+    );
+}

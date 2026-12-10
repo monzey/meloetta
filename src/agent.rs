@@ -9,6 +9,7 @@ use tokio::time::Instant;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
+    LocalHandoff,
     HandedOff,
     ReviewReady,
     Transient(&'static str),
