@@ -11,7 +11,7 @@ use meloetta::{
     },
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
-    workflow::{AgentKind, CodexSettings, Workflow},
+    workflow::{AgentKind, CodexSettings, HooksSettings, Workflow},
     workspace::Workspaces,
 };
 use serde_json::{Value, json};
@@ -864,6 +864,16 @@ async fn dashboard_shows_attempt_retry_ci_and_failure_with_safe_reasons() {
 
 #[derive(Clone, Default)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    fn events(&self, issue_id: &str) -> Vec<Value> {
+        let raw = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["fields"]["issue_id"] == issue_id)
+            .collect()
+    }
+}
 
 impl Write for LogCapture {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -2379,7 +2389,10 @@ async fn dashboard_exposes_title_live_activity_lifecycle_turn_summary_and_git_ov
     );
 
     let detail = dashboard_json(&router, "/api/v1/GH-40").await;
-    assert_eq!(detail["issue_title"], "Afficher le fil d'activité en direct");
+    assert_eq!(
+        detail["issue_title"],
+        "Afficher le fil d'activité en direct"
+    );
     assert_eq!(detail["last_turn_summary"], "Compte rendu complet du tour.");
     let timeline = detail["activity"].as_array().unwrap();
     assert!(timeline.iter().any(|step| {
@@ -2388,9 +2401,11 @@ async fn dashboard_exposes_title_live_activity_lifecycle_turn_summary_and_git_ov
                 .as_str()
                 .is_some_and(|s| s.contains("Tentative lancée (Codex)"))
     }));
-    assert!(timeline.iter().any(|step| {
-        step["kind"] == "command" && step["summary"] == "cargo test --locked"
-    }));
+    assert!(
+        timeline
+            .iter()
+            .any(|step| { step["kind"] == "command" && step["summary"] == "cargo test --locked" })
+    );
     assert_eq!(detail["git"]["commits_ahead_total"], 1);
     assert_eq!(
         detail["git"]["commits_ahead"][0]["subject"],
@@ -2413,5 +2428,369 @@ async fn dashboard_exposes_title_live_activity_lifecycle_turn_summary_and_git_ov
     let after_cleanup = dashboard_json(&router, "/api/v1/GH-40").await;
     assert_eq!(after_cleanup["git"], Value::Null);
     assert_eq!(after_cleanup["last_event"]["event"], "withdrawn");
+    fixture.stop().await;
+}
+
+async fn wait_for_event(capture: &LogCapture, issue_id: &str, event: &str) -> Value {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = capture
+                .events(issue_id)
+                .into_iter()
+                .find(|entry| entry["fields"]["event"] == event)
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for event {event} on {issue_id}"))
+}
+
+async fn wait_for_predicate(mut check: impl FnMut() -> bool, label: &str) {
+    timeout(Duration::from_secs(5), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+#[tokio::test]
+async fn workspace_hooks_run_in_lifecycle_order_and_skip_after_create_on_reuse() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(50, 1);
+    let trace = temp.path().join("lifecycle.log");
+    workflow.settings.hooks = HooksSettings {
+        after_create: Some(format!(
+            "printf 'after_create:%s\\n' \"$PWD\" >> '{}'\n",
+            trace.display()
+        )),
+        before_run: Some(format!(
+            "printf 'before_run:%s\\n' \"$PWD\" >> '{}'\n",
+            trace.display()
+        )),
+        after_run: Some(format!(
+            "printf 'after_run:%s\\n' \"$PWD\" >> '{}'\n",
+            trace.display()
+        )),
+        before_remove: Some(format!(
+            "printf 'before_remove:%s\\n' \"$PWD\" >> '{}'\n",
+            trace.display()
+        )),
+        timeout_ms: 5_000,
+    };
+    let issue = ticket("GH-610", 1);
+    let copy = workspaces.path(&issue);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![issue.clone()];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    // Attempt 1: after_create -> before_run -> agent -> after_run
+    let first = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = copy.display().to_string();
+    assert_eq!(
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("after_create:{expected}"),
+            format!("before_run:{expected}"),
+        ]
+    );
+    first.finish.send(Outcome::Completed).unwrap();
+
+    // Attempt 2 (continuation after 1s): no after_create, before_run -> agent
+    let second = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("after_create:{expected}"),
+            format!("before_run:{expected}"),
+            format!("after_run:{expected}"),
+            format!("before_run:{expected}"),
+        ]
+    );
+
+    // Terminal withdrawal: agent cancelled -> after_run -> before_remove -> directory removed
+    fixture.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+    let mut stop = second.stop;
+    timeout(
+        Duration::from_secs(5),
+        stop.wait_for(|requested| *requested),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    second.finish.send(Outcome::Cancelled).unwrap();
+    wait_for_predicate(|| !copy.exists(), "terminal workspace removal").await;
+    assert_eq!(
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("after_create:{expected}"),
+            format!("before_run:{expected}"),
+            format!("after_run:{expected}"),
+            format!("before_run:{expected}"),
+            format!("after_run:{expected}"),
+            format!("before_remove:{expected}"),
+        ]
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn blocking_hooks_abort_preparation_or_attempt_on_failure_and_timeout() {
+    let capture = capture_logs();
+    let cases = [
+        (
+            "GH-611",
+            HooksSettings {
+                after_create: Some("echo bad-create >&2; exit 2".into()),
+                before_run: Some("echo should-not-run > \"$PWD/before-ran\"".into()),
+                after_run: Some("echo should-not-run > \"$PWD/after-ran\"".into()),
+                before_remove: None,
+                timeout_ms: 5_000,
+            },
+            false,
+            "after_create_hook_failed",
+        ),
+        (
+            "GH-612",
+            HooksSettings {
+                after_create: Some("sleep 30".into()),
+                before_run: Some("echo should-not-run".into()),
+                after_run: Some("echo should-not-run".into()),
+                before_remove: None,
+                timeout_ms: 150,
+            },
+            false,
+            "after_create_hook_timeout",
+        ),
+        (
+            "GH-613",
+            HooksSettings {
+                after_create: Some("touch .created".into()),
+                before_run: Some("echo bad-before >&2; exit 4".into()),
+                after_run: Some("touch .after-should-not-run".into()),
+                before_remove: None,
+                timeout_ms: 5_000,
+            },
+            true,
+            "before_run_hook_failed",
+        ),
+        (
+            "GH-614",
+            HooksSettings {
+                after_create: Some("touch .created".into()),
+                before_run: Some("sleep 30".into()),
+                after_run: Some("touch .after-should-not-run".into()),
+                before_remove: None,
+                timeout_ms: 150,
+            },
+            true,
+            "before_run_hook_timeout",
+        ),
+    ];
+
+    for (issue_id, hooks, copy_should_exist, expected_reason) in cases {
+        let (temp, workspaces, mut workflow) = workspace_fixture(50, 1);
+        workflow.settings.hooks = hooks;
+        let issue = ticket(issue_id, 1);
+        let copy = workspaces.path(&issue);
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = vec![issue];
+        let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+        let retry_log = wait_for_event(capture, issue_id, "retry_scheduled").await;
+        assert_eq!(retry_log["fields"]["reason"], expected_reason);
+        assert!(
+            fixture.launches.try_recv().is_err(),
+            "agent must not launch when {expected_reason}"
+        );
+        assert_eq!(copy.exists(), copy_should_exist);
+        if copy_should_exist {
+            assert!(copy.join(".created").exists());
+            assert!(!copy.join(".after-should-not-run").exists());
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn nonblocking_hooks_allow_attempt_continuation_and_cleanup_on_failure_and_timeout() {
+    let capture = capture_logs();
+    let (temp, workspaces, mut workflow) = workspace_fixture(50, 1);
+    let startup_ticket = Ticket {
+        state: "closed".into(),
+        dispatchable: false,
+        labels: Vec::new(),
+        ..ticket("GH-615-closed", 1)
+    };
+    let active_ticket = ticket("GH-615-open", 1);
+    let (_tx, mut stop) = watch::channel(false);
+    let startup_copy = workspaces
+        .prepare(&startup_ticket, &mut stop)
+        .await
+        .unwrap();
+    let active_copy = workspaces.path(&active_ticket);
+    let markers = temp.path().join("nonblocking.log");
+
+    workflow.settings.hooks = HooksSettings {
+        after_create: None,
+        before_run: None,
+        after_run: Some(format!(
+            "echo after_run >> '{}'\nexit 11\n",
+            markers.display()
+        )),
+        before_remove: Some(format!(
+            "echo before_remove >> '{}'\nsleep 30\n",
+            markers.display()
+        )),
+        timeout_ms: 150,
+    };
+
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![startup_ticket.clone(), active_ticket.clone()];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    // Startup cleanup: before_remove times out, logs warning, and still removes closed copy
+    let first = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!startup_copy.exists());
+    assert!(capture.events(&startup_ticket.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "before_remove"
+    }));
+
+    // Attempt 1 completes; after_run exits 11, logs warning, and continuation retry STILL launches attempt 2
+    first.finish.send(Outcome::Completed).unwrap();
+    let second = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(capture.events(&active_ticket.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_failed" && entry["fields"]["hook"] == "after_run"
+    }));
+
+    // Active ticket closes during continuation retry refresh: before_remove times out and workspace is STILL deleted
+    second.finish.send(Outcome::Completed).unwrap();
+    wait_for_predicate(
+        || {
+            capture
+                .events(&active_ticket.id)
+                .iter()
+                .filter(|entry| entry["fields"]["event"] == "retry_scheduled")
+                .count()
+                >= 2
+        },
+        "second continuation retry scheduled",
+    )
+    .await;
+    fixture.tracker.0.lock().unwrap().tickets[1].state = "closed".into();
+    fixture.tracker.0.lock().unwrap().tickets[1].dispatchable = false;
+    wait_for_predicate(|| !active_copy.exists(), "retry terminal workspace removal").await;
+    assert!(capture.events(&active_ticket.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "before_remove"
+    }));
+    fixture.stop().await;
+
+    // Verify terminal withdrawal with failing before_remove + timing-out after_run
+    let (temp2, workspaces2, mut workflow2) = workspace_fixture(50, 1);
+    let ticket2 = ticket("GH-616-withdraw", 1);
+    let copy2 = workspaces2.path(&ticket2);
+    workflow2.settings.hooks = HooksSettings {
+        after_create: None,
+        before_run: None,
+        after_run: Some("sleep 30".into()),
+        before_remove: Some("echo cleanup-err >&2; exit 8".into()),
+        timeout_ms: 150,
+    };
+    let tracker2 = FakeTracker::default();
+    tracker2.0.lock().unwrap().tickets = vec![ticket2.clone()];
+    let mut fixture2 = Fixture::with_tracker(temp2, workspaces2, workflow2, tracker2, false);
+    let run2 = timeout(Duration::from_secs(5), fixture2.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture2.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+    let mut stop2 = run2.stop;
+    timeout(
+        Duration::from_secs(5),
+        stop2.wait_for(|requested| *requested),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    run2.finish.send(Outcome::Cancelled).unwrap();
+    wait_for_predicate(|| !copy2.exists(), "withdrawn workspace removal").await;
+    assert!(capture.events(&ticket2.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "after_run"
+    }));
+    assert!(capture.events(&ticket2.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_failed" && entry["fields"]["hook"] == "before_remove"
+    }));
+    fixture2.stop().await;
+}
+
+#[tokio::test]
+async fn reloading_workflow_reapplies_hooks_and_keeps_last_good_on_invalid_timeout() {
+    let issue = ticket("GH-617-reload", 1);
+    let (mut fixture, _) = Fixture::with_reload(vec![issue]);
+    let trace = fixture._temp.path().join("reload-hooks.log");
+    let root = fixture._temp.path().join("workspaces");
+    let source = fixture._temp.path().join("source");
+
+    let workflow_with_hooks = |version: &str, timeout_ms: i64| {
+        format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\nhooks:\n  before_run: |\n    echo {version} >> '{}'\n  timeout_ms: {timeout_ms}\npolling:\n  interval_ms: 50\nagent:\n  max_retry_backoff_ms: 12000\n  max_turns: 1\n---\n{{{{ issue.description }}}}",
+            root.display(),
+            source.display(),
+            trace.display()
+        )
+    };
+
+    // First attempt launches before reload (no hooks configured yet)
+    let first = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!trace.exists());
+
+    // Reload with valid hooks v1
+    fixture.replace_workflow(&workflow_with_hooks("v1", 5_000));
+    first.finish.send(Outcome::Completed).unwrap();
+    let second = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "v1\n");
+
+    // Attempt invalid reload (timeout_ms: 0) -> must keep v1 hooks
+    fixture.replace_workflow(&workflow_with_hooks("v-invalid", 0));
+    second.finish.send(Outcome::Completed).unwrap();
+    // Wait a moment while dispatch is blocked by invalid workflow, then restore valid v2
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    fixture.replace_workflow(&workflow_with_hooks("v2", 2_000));
+    let third = timeout(Duration::from_secs(5), fixture.launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "v1\nv2\n");
+    third.finish.send(Outcome::Permanent("done")).unwrap();
     fixture.stop().await;
 }

@@ -40,7 +40,7 @@ fn is_executable(path: &Path) -> bool {
     })
 }
 
-async fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+pub(crate) async fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     if let Some(id) = child.id() {
         let group = -(id as libc::pid_t);
         // The child was launched in a new group so its descendants can be stopped together.

@@ -1,13 +1,17 @@
 use meloetta::{
     tracker::Ticket,
-    workspace::{MAX_GIT_COMMITS, MAX_GIT_FILES, Workspaces, key},
+    workflow::HooksSettings,
+    workspace::{MAX_GIT_COMMITS, MAX_GIT_FILES, Workspaces, is_hook_error, key},
 };
+use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs,
+    io::{self, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::Command,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{process::Command as AsyncCommand, sync::watch, time};
@@ -279,7 +283,7 @@ async fn refuses_symlinks_and_leaves_no_ready_copy_after_clone_failure() {
     let (_tx, mut stop) = watch::channel(false);
     symlink(&source, &path).unwrap();
     assert!(workspaces.prepare(&ticket, &mut stop).await.is_err());
-    assert!(workspaces.cleanup(&ticket).is_err());
+    assert!(workspaces.cleanup(&ticket).await.is_err());
     assert!(source.join(".git").exists());
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(&source, dir.path().join("moved")).unwrap();
@@ -323,7 +327,12 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     };
 
     // Absent copy returns None without error
-    assert!(workspaces.git_overview(&ticket.id, &ticket.identifier).await.is_none());
+    assert!(
+        workspaces
+            .git_overview(&ticket.id, &ticket.identifier)
+            .await
+            .is_none()
+    );
 
     let (_tx, mut stop) = watch::channel(false);
     let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
@@ -348,7 +357,11 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     // to verify git_overview never executes repository hooks or external helpers.
     let hook_marker = dir.path().join("hook-ran");
     let hook = copy.join(".git/hooks/fsmonitor-watchman");
-    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display())).unwrap();
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+    )
+    .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &copy,
@@ -377,13 +390,27 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     assert!(overview.base_ref.is_some());
     assert_eq!(overview.commits_ahead_total, 2);
     assert_eq!(overview.commits_ahead.len(), 2);
-    assert_eq!(overview.commits_ahead[0].subject, "fix: second local commit");
-    assert_eq!(overview.commits_ahead[1].subject, "feat: first local commit");
+    assert_eq!(
+        overview.commits_ahead[0].subject,
+        "fix: second local commit"
+    );
+    assert_eq!(
+        overview.commits_ahead[1].subject,
+        "feat: first local commit"
+    );
     assert!(overview.dirty);
     assert_eq!(overview.files_total, 4);
     for file in &overview.files {
-        assert!(!file.path.starts_with('/'), "must be relative: {}", file.path);
-        assert!(!file.path.contains(".."), "must stay in copy: {}", file.path);
+        assert!(
+            !file.path.starts_with('/'),
+            "must be relative: {}",
+            file.path
+        );
+        assert!(
+            !file.path.contains(".."),
+            "must stay in copy: {}",
+            file.path
+        );
     }
     let find_file = |name: &str| overview.files.iter().find(|f| f.path == name).unwrap();
     assert_eq!(find_file("tracked.txt").status, "modified");
@@ -396,7 +423,12 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     assert!(!copy.join(".git/index.lock").exists());
 
     // Wrong owner returns None
-    assert!(workspaces.git_overview("other-id", &ticket.identifier).await.is_none());
+    assert!(
+        workspaces
+            .git_overview("other-id", &ticket.identifier)
+            .await
+            .is_none()
+    );
 
     // Detached HEAD reports branch: None while keeping SHA
     git(
@@ -421,8 +453,13 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     assert!(!hook_marker.exists());
 
     // Cleaned copy returns None
-    workspaces.cleanup(&ticket).unwrap();
-    assert!(workspaces.git_overview(&ticket.id, &ticket.identifier).await.is_none());
+    workspaces.cleanup(&ticket).await.unwrap();
+    assert!(
+        workspaces
+            .git_overview(&ticket.id, &ticket.identifier)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -458,4 +495,436 @@ async fn git_overview_bounds_commits_and_files() {
     assert_eq!(overview.commits_ahead_total, MAX_GIT_COMMITS + 5);
     assert_eq!(overview.files.len(), MAX_GIT_FILES);
     assert_eq!(overview.files_total, MAX_GIT_FILES + 5);
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    fn events(&self, issue_id: &str) -> Vec<Value> {
+        let raw = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["fields"]["issue_id"] == issue_id)
+            .collect()
+    }
+}
+
+impl Write for LogCapture {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_logs() -> &'static LogCapture {
+    static CAPTURE: OnceLock<LogCapture> = OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture
+    })
+}
+
+fn pid_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn after_create_runs_once_in_workspace_and_scrubs_configured_secrets() {
+    let capture = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let log_file = dir.path().join("after-create.log");
+    let hooks = HooksSettings {
+        after_create: Some(format!(
+            "printf '%s|%s|%s\\n' \"$PWD\" \"${{CARGO_PKG_NAME:-unset}}\" \"${{MELOETTA_GITHUB_PUBLISH_TOKEN:-unset}}\" >> '{}'\n",
+            log_file.display()
+        )),
+        ..HooksSettings::default()
+    };
+    let workspaces = Workspaces::new(&root, &source)
+        .unwrap()
+        .with_hooks(hooks)
+        .with_removed_env("CARGO_PKG_NAME");
+    let ticket = Ticket {
+        id: "hook-create-once".into(),
+        identifier: "GH-601".into(),
+        ..Ticket::default()
+    };
+    let (_tx, mut stop) = watch::channel(false);
+
+    let first = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+    let second = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+    assert_eq!(first, second);
+
+    let lines: Vec<_> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines, vec![format!("{}|unset|unset", first.display())]);
+
+    let events = capture.events(&ticket.id);
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_started" && entry["fields"]["hook"] == "after_create"
+    }));
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_completed" && entry["fields"]["hook"] == "after_create"
+    }));
+}
+
+#[tokio::test]
+async fn after_create_failure_timeout_and_cancellation_leave_no_copy_and_truncate_logs() {
+    let capture = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let (_tx, mut stop) = watch::channel(false);
+
+    // 1. Failure with large output (> 2000 chars) removes partial copy and truncates output
+    let failing = Workspaces::new(&root, &source)
+        .unwrap()
+        .with_hooks(HooksSettings {
+            after_create: Some("printf '%0.sX' {1..2500}; echo >&2; exit 7".into()),
+            timeout_ms: 5_000,
+            ..HooksSettings::default()
+        });
+    let failed_ticket = Ticket {
+        id: "hook-create-fail".into(),
+        identifier: "GH-602".into(),
+        ..Ticket::default()
+    };
+    let error = failing
+        .prepare(&failed_ticket, &mut stop)
+        .await
+        .unwrap_err();
+    assert!(is_hook_error(&error));
+    assert!(!failing.path(&failed_ticket).exists());
+    let fail_log = capture
+        .events(&failed_ticket.id)
+        .into_iter()
+        .find(|entry| entry["fields"]["event"] == "hook_failed")
+        .expect("hook_failed log");
+    assert_eq!(fail_log["fields"]["hook"], "after_create");
+    assert_eq!(fail_log["fields"]["exit_code"], 7);
+    let output = fail_log["fields"]["output"]
+        .as_str()
+        .expect("truncated output");
+    assert!(output.ends_with("..."));
+    assert!(output.chars().count() <= 512);
+
+    // 2. Timeout terminates child process group and removes partial copy
+    let pid_file = dir.path().join("after-create-sleep.pid");
+    let timing_out = Workspaces::new(&root, &source)
+        .unwrap()
+        .with_hooks(HooksSettings {
+            after_create: Some(format!(
+                "sleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            )),
+            timeout_ms: 400,
+            ..HooksSettings::default()
+        });
+    let timeout_ticket = Ticket {
+        id: "hook-create-timeout".into(),
+        identifier: "GH-603".into(),
+        ..Ticket::default()
+    };
+    let error = timing_out
+        .prepare(&timeout_ticket, &mut stop)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(is_hook_error(&error));
+    assert!(!timing_out.path(&timeout_ticket).exists());
+    let sleep_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_alive(sleep_pid),
+        "child sleep process should be terminated"
+    );
+    assert!(capture.events(&timeout_ticket.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "after_create"
+    }));
+
+    // 3. Cancellation interrupts after_create and removes partial copy
+    let started_marker = dir.path().join("after-create-started");
+    let cancelling = Workspaces::new(&root, &source)
+        .unwrap()
+        .with_hooks(HooksSettings {
+            after_create: Some(format!("touch '{}'\nsleep 30\n", started_marker.display())),
+            timeout_ms: 5_000,
+            ..HooksSettings::default()
+        });
+    let cancel_ticket = Ticket {
+        id: "hook-create-cancel".into(),
+        identifier: "GH-604".into(),
+        ..Ticket::default()
+    };
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let marker = started_marker.clone();
+    let trigger = tokio::spawn(async move {
+        while !marker.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = cancel_tx.send(true);
+    });
+    let error = cancelling
+        .prepare(&cancel_ticket, &mut cancel_rx)
+        .await
+        .unwrap_err();
+    trigger.await.unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!cancelling.path(&cancel_ticket).exists());
+    assert!(capture.events(&cancel_ticket.id).iter().any(|entry| {
+        entry["fields"]["event"] == "hook_cancelled" && entry["fields"]["hook"] == "after_create"
+    }));
+}
+
+#[tokio::test]
+async fn before_run_executes_in_workspace_and_fails_on_error_timeout_or_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let (_tx, mut stop) = watch::channel(false);
+    let ticket = Ticket {
+        id: "hook-before-run".into(),
+        identifier: "GH-605".into(),
+        ..Ticket::default()
+    };
+    let base = Workspaces::new(&root, &source).unwrap();
+    let copy = base.prepare(&ticket, &mut stop).await.unwrap();
+
+    // Success runs in workspace cwd
+    let cwd_file = dir.path().join("before-run.cwd");
+    let ok_ws = base.clone().with_hooks(HooksSettings {
+        before_run: Some(format!("printf '%s' \"$PWD\" > '{}'\n", cwd_file.display())),
+        ..HooksSettings::default()
+    });
+    ok_ws
+        .run_before_run(&ticket, &copy, &mut stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&cwd_file).unwrap(),
+        copy.display().to_string()
+    );
+
+    // Wrong owner refused without executing hook
+    let foreign_marker = dir.path().join("foreign-before-run");
+    let foreign_ticket = Ticket {
+        id: "other-owner".into(),
+        ..ticket.clone()
+    };
+    let foreign_ws = base.clone().with_hooks(HooksSettings {
+        before_run: Some(format!("touch '{}'\n", foreign_marker.display())),
+        ..HooksSettings::default()
+    });
+    assert!(
+        foreign_ws
+            .run_before_run(&foreign_ticket, &copy, &mut stop)
+            .await
+            .is_err()
+    );
+    assert!(!foreign_marker.exists());
+
+    // Non-zero exit fails
+    let fail_ws = base.clone().with_hooks(HooksSettings {
+        before_run: Some("echo 'bad setup' >&2; exit 3".into()),
+        ..HooksSettings::default()
+    });
+    let error = fail_ws
+        .run_before_run(&ticket, &copy, &mut stop)
+        .await
+        .unwrap_err();
+    assert!(is_hook_error(&error));
+
+    // Timeout fails with TimedOut and stops descendants
+    let pid_file = dir.path().join("before-run-sleep.pid");
+    let timeout_ws = base.clone().with_hooks(HooksSettings {
+        before_run: Some(format!(
+            "sleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        )),
+        timeout_ms: 400,
+        ..HooksSettings::default()
+    });
+    let error = timeout_ws
+        .run_before_run(&ticket, &copy, &mut stop)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let sleep_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!pid_alive(sleep_pid));
+
+    // Cancellation stops before_run
+    let started_marker = dir.path().join("before-run-started");
+    let cancel_ws = base.with_hooks(HooksSettings {
+        before_run: Some(format!("touch '{}'\nsleep 30\n", started_marker.display())),
+        timeout_ms: 5_000,
+        ..HooksSettings::default()
+    });
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let marker = started_marker.clone();
+    let trigger = tokio::spawn(async move {
+        while !marker.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = cancel_tx.send(true);
+    });
+    let error = cancel_ws
+        .run_before_run(&ticket, &copy, &mut cancel_rx)
+        .await
+        .unwrap_err();
+    trigger.await.unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
+#[tokio::test]
+async fn after_run_and_before_remove_log_errors_and_preserve_safety_and_cleanup() {
+    let capture = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let (_tx, mut stop) = watch::channel(false);
+    let ticket = Ticket {
+        id: "hook-nonblocking".into(),
+        identifier: "GH-606".into(),
+        ..Ticket::default()
+    };
+    let base = Workspaces::new(&root, &source).unwrap();
+
+    // before_remove does NOT run when workspace is absent
+    let absent_marker = dir.path().join("absent-before-remove");
+    base.clone()
+        .with_hooks(HooksSettings {
+            before_remove: Some(format!("touch '{}'\n", absent_marker.display())),
+            ..HooksSettings::default()
+        })
+        .cleanup(&ticket)
+        .await
+        .unwrap();
+    assert!(!absent_marker.exists());
+
+    // Prepare workspace and test after_run failure & timeout (logged, not fatal)
+    let copy = base.prepare(&ticket, &mut stop).await.unwrap();
+    let after_cwd = dir.path().join("after-run.cwd");
+    base.clone()
+        .with_hooks(HooksSettings {
+            after_run: Some(format!(
+                "printf '%s' \"$PWD\" > '{}'\necho after-boom >&2\nexit 9\n",
+                after_cwd.display()
+            )),
+            ..HooksSettings::default()
+        })
+        .run_after_run(&ticket, &copy)
+        .await;
+    assert_eq!(
+        fs::read_to_string(&after_cwd).unwrap(),
+        copy.display().to_string()
+    );
+    base.clone()
+        .with_hooks(HooksSettings {
+            after_run: Some("sleep 30".into()),
+            timeout_ms: 150,
+            ..HooksSettings::default()
+        })
+        .run_after_run(&ticket, &copy)
+        .await;
+    let events = capture.events(&ticket.id);
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_failed" && entry["fields"]["hook"] == "after_run"
+    }));
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "after_run"
+    }));
+
+    // Wrong owner does NOT run before_remove and refuses deletion
+    let foreign_ticket = Ticket {
+        id: "wrong-owner".into(),
+        ..ticket.clone()
+    };
+    let foreign_remove_marker = dir.path().join("foreign-remove");
+    assert!(
+        base.clone()
+            .with_hooks(HooksSettings {
+                before_remove: Some(format!("touch '{}'\n", foreign_remove_marker.display())),
+                ..HooksSettings::default()
+            })
+            .cleanup(&foreign_ticket)
+            .await
+            .is_err()
+    );
+    assert!(!foreign_remove_marker.exists());
+    assert!(copy.exists());
+
+    // before_remove failure still deletes workspace
+    let remove_cwd = dir.path().join("before-remove-fail.cwd");
+    base.clone()
+        .with_hooks(HooksSettings {
+            before_remove: Some(format!(
+                "printf '%s' \"$PWD\" > '{}'\nexit 5\n",
+                remove_cwd.display()
+            )),
+            ..HooksSettings::default()
+        })
+        .cleanup(&ticket)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&remove_cwd).unwrap(),
+        copy.display().to_string()
+    );
+    assert!(!copy.exists());
+
+    // before_remove timeout still deletes workspace and kills descendants
+    let copy2 = base.prepare(&ticket, &mut stop).await.unwrap();
+    let pid_file = dir.path().join("before-remove-sleep.pid");
+    base.with_hooks(HooksSettings {
+        before_remove: Some(format!(
+            "sleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        )),
+        timeout_ms: 400,
+        ..HooksSettings::default()
+    })
+    .cleanup(&ticket)
+    .await
+    .unwrap();
+    assert!(!copy2.exists());
+    let sleep_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!pid_alive(sleep_pid));
+    let events = capture.events(&ticket.id);
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_failed" && entry["fields"]["hook"] == "before_remove"
+    }));
+    assert!(events.iter().any(|entry| {
+        entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "before_remove"
+    }));
 }

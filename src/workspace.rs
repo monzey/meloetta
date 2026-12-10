@@ -1,12 +1,14 @@
 use crate::{
+    adapters::{github::publish::TOKEN_ENV, terminate},
     agent::{MAX_ACTIVITY_SUMMARY_CHARS, sanitize_summary},
     tracker::Ticket,
+    workflow::HooksSettings,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs,
+    fmt, fs,
     io::{self, Read},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -17,17 +19,67 @@ use std::{
     process::Stdio,
     time::{Duration, Instant as WallInstant},
 };
-use tokio::{process::Command, sync::watch};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    sync::watch,
+};
 
 pub const MAX_GIT_COMMITS: usize = 20;
 pub const MAX_GIT_FILES: usize = 50;
 const GIT_OVERVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_GIT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HOOK_CAPTURE_BYTES: usize = 4096;
+const MAX_HOOK_LOG_CHARS: usize = 512;
+const HOOK_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookKind {
+    AfterCreate,
+    BeforeRun,
+    AfterRun,
+    BeforeRemove,
+}
+
+impl HookKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterCreate => "after_create",
+            Self::BeforeRun => "before_run",
+            Self::AfterRun => "after_run",
+            Self::BeforeRemove => "before_remove",
+        }
+    }
+
+    fn is_fatal(self) -> bool {
+        matches!(self, Self::AfterCreate | Self::BeforeRun)
+    }
+}
+
+#[derive(Debug)]
+struct HookError {
+    hook: HookKind,
+    reason: String,
+}
+
+impl fmt::Display for HookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} hook failed: {}", self.hook.as_str(), self.reason)
+    }
+}
+
+impl std::error::Error for HookError {}
+
+pub fn is_hook_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<HookError>())
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Workspaces {
     root: PathBuf,
     source: PathBuf,
+    hooks: HooksSettings,
+    removed_env: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -136,7 +188,296 @@ impl Workspaces {
         if fs::metadata(&root)?.permissions().mode() & 0o022 != 0 {
             return Err(failure("workspace root is writable by other users"));
         }
-        Ok(Self { root, source })
+        Ok(Self {
+            root,
+            source,
+            hooks: HooksSettings::default(),
+            removed_env: Vec::new(),
+        })
+    }
+
+    pub fn with_hooks(mut self, hooks: HooksSettings) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn with_removed_env(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !name.is_empty() && !self.removed_env.contains(&name) {
+            self.removed_env.push(name);
+        }
+        self
+    }
+
+    fn validate_workspace_dir(&self, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() || !path.starts_with(&self.root) || path == self.root {
+            return Err(failure("workspace path is outside workspace root"));
+        }
+        no_symlinks(path)?;
+        let canonical = fs::canonicalize(path)?;
+        if canonical != path || !canonical.starts_with(&self.root) {
+            return Err(failure("workspace path escaped workspace root"));
+        }
+        if !fs::symlink_metadata(path)?.is_dir() {
+            return Err(failure("workspace path is not a directory"));
+        }
+        Ok(())
+    }
+
+    async fn run_hook(
+        &self,
+        hook: HookKind,
+        ticket: &Ticket,
+        cwd: &Path,
+        script: &str,
+        timeout: Duration,
+        stop: Option<&mut watch::Receiver<bool>>,
+    ) -> io::Result<()> {
+        if script.trim().is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.validate_workspace_dir(cwd) {
+            let reason = error.to_string();
+            log_hook_failure(hook, ticket, cwd, None, None, 0, None, &reason);
+            return Err(io::Error::other(HookError { hook, reason }));
+        }
+        if stop.as_ref().is_some_and(|signal| *signal.borrow()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("{} hook cancelled", hook.as_str()),
+            ));
+        }
+        let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+        let started = WallInstant::now();
+        tracing::info!(
+            event = "hook_started",
+            hook = hook.as_str(),
+            issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier,
+            path = %cwd.display(),
+            timeout_ms,
+        );
+        let mut command = Command::new("bash");
+        command
+            .args(["--noprofile", "--norc", "-lc", script])
+            .current_dir(cwd)
+            .env_remove(TOKEN_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        for name in &self.removed_env {
+            command.env_remove(name);
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let reason = format!("cannot spawn hook shell: {error}");
+                log_hook_failure(hook, ticket, cwd, None, None, duration_ms, None, &reason);
+                return Err(io::Error::other(HookError { hook, reason }));
+            }
+        };
+        let stdout_task = tokio::spawn(drain_bounded(child.stdout.take().expect("piped stdout")));
+        let stderr_task = tokio::spawn(drain_bounded(child.stderr.take().expect("piped stderr")));
+
+        enum WaitOutcome {
+            Exited(io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+
+        let outcome = match stop {
+            Some(stop) => tokio::select! {
+                biased;
+                _ = async { let _ = stop.wait_for(|requested| *requested).await; } => WaitOutcome::Cancelled,
+                result = tokio::time::timeout(timeout, child.wait()) => match result {
+                    Ok(status) => WaitOutcome::Exited(status),
+                    Err(_) => WaitOutcome::TimedOut,
+                },
+            },
+            None => match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(status) => WaitOutcome::Exited(status),
+                Err(_) => WaitOutcome::TimedOut,
+            },
+        };
+
+        match outcome {
+            WaitOutcome::TimedOut => {
+                let _ = terminate(&mut child).await;
+                let output = collect_hook_output(stdout_task, stderr_task).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                log_hook_timeout(
+                    hook,
+                    ticket,
+                    cwd,
+                    timeout_ms,
+                    duration_ms,
+                    output.as_deref(),
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    HookError {
+                        hook,
+                        reason: format!("timed out after {timeout_ms}ms"),
+                    },
+                ))
+            }
+            WaitOutcome::Cancelled => {
+                let _ = terminate(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let duration_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    event = "hook_cancelled",
+                    hook = hook.as_str(),
+                    issue_id = %ticket.id,
+                    issue_identifier = %ticket.identifier,
+                    path = %cwd.display(),
+                    duration_ms,
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("{} hook cancelled", hook.as_str()),
+                ))
+            }
+            WaitOutcome::Exited(Ok(status)) if status.success() => {
+                let _ = collect_hook_output(stdout_task, stderr_task).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    event = "hook_completed",
+                    hook = hook.as_str(),
+                    issue_id = %ticket.id,
+                    issue_identifier = %ticket.identifier,
+                    path = %cwd.display(),
+                    duration_ms,
+                );
+                Ok(())
+            }
+            WaitOutcome::Exited(Ok(status)) => {
+                let output = collect_hook_output(stdout_task, stderr_task).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let exit_code = status.code();
+                let signal = status.signal();
+                let reason = match (exit_code, signal) {
+                    (Some(code), _) => format!("exit status {code}"),
+                    (None, Some(sig)) => format!("terminated by signal {sig}"),
+                    (None, None) => "non-zero exit status".into(),
+                };
+                log_hook_failure(
+                    hook,
+                    ticket,
+                    cwd,
+                    exit_code,
+                    signal,
+                    duration_ms,
+                    output.as_deref(),
+                    &reason,
+                );
+                Err(io::Error::other(HookError { hook, reason }))
+            }
+            WaitOutcome::Exited(Err(error)) => {
+                let _ = terminate(&mut child).await;
+                let output = collect_hook_output(stdout_task, stderr_task).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let reason = format!("cannot wait for hook: {error}");
+                log_hook_failure(
+                    hook,
+                    ticket,
+                    cwd,
+                    None,
+                    None,
+                    duration_ms,
+                    output.as_deref(),
+                    &reason,
+                );
+                Err(io::Error::other(HookError { hook, reason }))
+            }
+        }
+    }
+
+    pub async fn run_before_run(
+        &self,
+        ticket: &Ticket,
+        path: &Path,
+        stop: &mut watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        let Some(script) = self
+            .hooks
+            .before_run
+            .as_deref()
+            .filter(|script| !script.trim().is_empty())
+        else {
+            return Ok(());
+        };
+        if let Err(error) = self
+            .validate_workspace_dir(path)
+            .and_then(|()| self.ownership(path, ticket))
+        {
+            let reason = error.to_string();
+            log_hook_failure(
+                HookKind::BeforeRun,
+                ticket,
+                path,
+                None,
+                None,
+                0,
+                None,
+                &reason,
+            );
+            return Err(io::Error::other(HookError {
+                hook: HookKind::BeforeRun,
+                reason,
+            }));
+        }
+        self.run_hook(
+            HookKind::BeforeRun,
+            ticket,
+            path,
+            script,
+            self.hooks.timeout(),
+            Some(stop),
+        )
+        .await
+    }
+
+    pub async fn run_after_run(&self, ticket: &Ticket, path: &Path) {
+        let Some(script) = self
+            .hooks
+            .after_run
+            .as_deref()
+            .filter(|script| !script.trim().is_empty())
+        else {
+            return;
+        };
+        if let Err(error) = self
+            .validate_workspace_dir(path)
+            .and_then(|()| self.ownership(path, ticket))
+        {
+            let reason = error.to_string();
+            log_hook_failure(
+                HookKind::AfterRun,
+                ticket,
+                path,
+                None,
+                None,
+                0,
+                None,
+                &reason,
+            );
+            return;
+        }
+        let _ = self
+            .run_hook(
+                HookKind::AfterRun,
+                ticket,
+                path,
+                script,
+                self.hooks.timeout(),
+                None,
+            )
+            .await;
     }
 
     pub fn path(&self, ticket: &Ticket) -> PathBuf {
@@ -237,17 +578,54 @@ impl Workspaces {
         if !head.status.success() {
             return Err(failure("cannot identify cloned commit"));
         }
-        let commit = String::from_utf8_lossy(&head.stdout);
-        fs::write(staging.path().join(OWNER), &ticket.id)?;
+        let commit = String::from_utf8_lossy(&head.stdout).trim().to_owned();
         if *stop.borrow() {
             return Err(failure("workspace preparation cancelled"));
         }
         fs::rename(staging.path(), &path)?;
-        tracing::info!(event = "workspace_created", issue_id = %ticket.id, commit = commit.trim());
+        if let Some(script) = self
+            .hooks
+            .after_create
+            .as_deref()
+            .filter(|script| !script.trim().is_empty())
+            && let Err(error) = self
+                .run_hook(
+                    HookKind::AfterCreate,
+                    ticket,
+                    &path,
+                    script,
+                    self.hooks.timeout(),
+                    Some(stop),
+                )
+                .await
+        {
+            self.remove_partial(&path);
+            return Err(error);
+        }
+        if *stop.borrow() {
+            self.remove_partial(&path);
+            return Err(failure("workspace preparation cancelled"));
+        }
+        let write_owner = || -> io::Result<()> {
+            no_symlinks(&path)?;
+            no_symlinks(&path.join(OWNER))?;
+            fs::write(path.join(OWNER), &ticket.id)
+        };
+        if let Err(error) = write_owner() {
+            self.remove_partial(&path);
+            return Err(error);
+        }
+        tracing::info!(event = "workspace_created", issue_id = %ticket.id, commit = %commit);
         Ok(path)
     }
 
-    pub fn cleanup(&self, ticket: &Ticket) -> io::Result<()> {
+    fn remove_partial(&self, path: &Path) {
+        if no_symlinks(path).is_ok() && path.starts_with(&self.root) && path != self.root {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+
+    pub async fn cleanup(&self, ticket: &Ticket) -> io::Result<()> {
         let path = self.path(ticket);
         no_symlinks(&path)?;
         let staging = self
@@ -262,6 +640,27 @@ impl Workspaces {
                 return Ok(());
             }
             self.ownership(&path, ticket)?;
+            if let Some(script) = self
+                .hooks
+                .before_remove
+                .as_deref()
+                .filter(|script| !script.trim().is_empty())
+            {
+                let _ = self
+                    .run_hook(
+                        HookKind::BeforeRemove,
+                        ticket,
+                        &path,
+                        script,
+                        self.hooks.timeout(),
+                        None,
+                    )
+                    .await;
+            }
+            no_symlinks(&path)?;
+            if !path.try_exists()? {
+                return Ok(());
+            }
             fs::DirBuilder::new().mode(0o700).create(&staging)?;
             if let Err(error) =
                 fs::write(&owner, &ticket.id).and_then(|()| fs::rename(&path, &tree))
@@ -279,7 +678,11 @@ impl Workspaces {
         fs::remove_dir_all(&staging)
     }
 
-    pub async fn git_overview(&self, issue_id: &str, issue_identifier: &str) -> Option<GitOverview> {
+    pub async fn git_overview(
+        &self,
+        issue_id: &str,
+        issue_identifier: &str,
+    ) -> Option<GitOverview> {
         let workspace_key = key(issue_identifier);
         let path = self.root.join(&workspace_key);
         if no_symlinks(&path).is_err() {
@@ -307,8 +710,9 @@ impl Workspaces {
         if owner != issue_id {
             return None;
         }
-        let multi_thread = tokio::runtime::Handle::try_current()
-            .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
         if multi_thread {
             tokio::task::spawn_blocking(move || read_git_overview_blocking(&path))
                 .await
@@ -443,9 +847,13 @@ fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| head_sha[..7].to_owned());
-    let branch = git_text_blocking(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"], deadline)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let branch = git_text_blocking(
+        cwd,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        deadline,
+    )
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty());
 
     let base_ref = resolve_base_ref(cwd, deadline);
     let (commits_ahead, commits_ahead_total) = if let Some(base) = base_ref.as_deref() {
@@ -472,11 +880,18 @@ fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
 
     let stats = git_bytes_blocking(
         cwd,
-        &["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "HEAD",
+        ],
         deadline,
     )
-        .map(|raw| parse_numstat(&raw))
-        .unwrap_or_default();
+    .map(|raw| parse_numstat(&raw))
+    .unwrap_or_default();
     let status_bytes = git_bytes_blocking(
         cwd,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -504,7 +919,12 @@ fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
 fn resolve_base_ref(cwd: &Path, deadline: WallInstant) -> Option<String> {
     if let Some(origin_head) = git_text_blocking(
         cwd,
-        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
         deadline,
     ) {
         let candidate = origin_head.trim();
@@ -665,4 +1085,149 @@ fn is_safe_relative_path(path: &str) -> bool {
     Path::new(path)
         .components()
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+async fn drain_bounded<R: AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 2048];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_HOOK_CAPTURE_BYTES.saturating_sub(captured.len());
+                if remaining > 0 {
+                    let take = remaining.min(n);
+                    captured.extend_from_slice(&buffer[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (captured, truncated)
+}
+
+async fn collect_stream(mut task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    match tokio::time::timeout(HOOK_DRAIN_GRACE, &mut task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            task.abort();
+            (Vec::new(), false)
+        }
+    }
+}
+
+async fn collect_hook_output(
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+) -> Option<String> {
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
+        tokio::join!(collect_stream(stdout_task), collect_stream(stderr_task));
+    format_hook_output(&stdout, stdout_truncated, &stderr, stderr_truncated)
+}
+
+fn format_hook_output(
+    stdout: &[u8],
+    stdout_truncated: bool,
+    stderr: &[u8],
+    stderr_truncated: bool,
+) -> Option<String> {
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    let out = out.trim();
+    let err = err.trim();
+    let combined = match (out.is_empty(), err.is_empty()) {
+        (true, true) => return None,
+        (false, true) => out.to_owned(),
+        (true, false) => err.to_owned(),
+        (false, false) => format!("{out}\n{err}"),
+    };
+    if combined.chars().count() > MAX_HOOK_LOG_CHARS || stdout_truncated || stderr_truncated {
+        let mut text: String = combined
+            .chars()
+            .take(MAX_HOOK_LOG_CHARS.saturating_sub(3))
+            .collect();
+        text.push_str("...");
+        Some(text)
+    } else {
+        Some(combined)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_hook_failure(
+    hook: HookKind,
+    ticket: &Ticket,
+    cwd: &Path,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    duration_ms: u64,
+    output: Option<&str>,
+    reason: &str,
+) {
+    if hook.is_fatal() {
+        tracing::error!(
+            event = "hook_failed",
+            hook = hook.as_str(),
+            issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier,
+            path = %cwd.display(),
+            exit_code,
+            signal,
+            duration_ms,
+            output,
+            %reason,
+        );
+    } else {
+        tracing::warn!(
+            event = "hook_failed",
+            hook = hook.as_str(),
+            issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier,
+            path = %cwd.display(),
+            exit_code,
+            signal,
+            duration_ms,
+            output,
+            %reason,
+        );
+    }
+}
+
+fn log_hook_timeout(
+    hook: HookKind,
+    ticket: &Ticket,
+    cwd: &Path,
+    timeout_ms: u64,
+    duration_ms: u64,
+    output: Option<&str>,
+) {
+    if hook.is_fatal() {
+        tracing::error!(
+            event = "hook_timed_out",
+            hook = hook.as_str(),
+            issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier,
+            path = %cwd.display(),
+            timeout_ms,
+            duration_ms,
+            output,
+        );
+    } else {
+        tracing::warn!(
+            event = "hook_timed_out",
+            hook = hook.as_str(),
+            issue_id = %ticket.id,
+            issue_identifier = %ticket.identifier,
+            path = %cwd.display(),
+            timeout_ms,
+            duration_ms,
+            output,
+        );
+    }
 }

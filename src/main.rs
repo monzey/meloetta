@@ -190,7 +190,9 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
     };
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
-        .map_err(|error| format!("invalid workspace configuration: {error}"))?;
+        .map_err(|error| format!("invalid workspace configuration: {error}"))?
+        .with_hooks(config.hooks.clone())
+        .with_removed_env(tracker_secret);
     Ok((
         workspaces,
         tracker,
