@@ -17,6 +17,8 @@ printf '%s\n' '{"event":"init","conversation_id":"agy-test","init":{}}'
 printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE"}}'
 case "$scenario" in
     wait)
+        # Bash may report the worker's termination after Meloetta closes stderr.
+        exec 2> wait.stderr
         trap 'wait "$worker" || true; printf stopped > stopped.txt; exit 0' TERM
         sleep 30 &
         worker=$!
