@@ -15,6 +15,8 @@ use tokio::{process::Command as AsyncCommand, sync::watch, time};
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .unwrap();
@@ -326,12 +328,6 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     let (_tx, mut stop) = watch::channel(false);
     let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
 
-    // Plant an executable hook to verify hooks are never executed
-    let hook_marker = dir.path().join("hook-ran");
-    let hook = copy.join(".git/hooks/post-checkout");
-    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display())).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-
     // Create a local branch and 2 commits ahead of origin/HEAD
     git(&copy, &["checkout", "-qb", "meloetta/GH-40"]);
     fs::write(copy.join("ahead1.txt"), "one\n").unwrap();
@@ -347,6 +343,29 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     git(&copy, &["add", "staged.txt"]);
     fs::remove_file(copy.join("removed.txt")).unwrap();
     fs::write(copy.join("untracked.txt"), "untracked\n").unwrap();
+
+    // Plant an executable hook and repo-local fsmonitor/diff config AFTER setup
+    // to verify git_overview never executes repository hooks or external helpers.
+    let hook_marker = dir.path().join("hook-ran");
+    let hook = copy.join(".git/hooks/fsmonitor-watchman");
+    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &copy,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'", hook_marker.display()),
+        ],
+    );
+    git(
+        &copy,
+        &[
+            "config",
+            "diff.external",
+            &format!("touch '{}'", hook_marker.display()),
+        ],
+    );
 
     let overview = workspaces
         .git_overview(&ticket.id, &ticket.identifier)
@@ -380,13 +399,26 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
     assert!(workspaces.git_overview("other-id", &ticket.identifier).await.is_none());
 
     // Detached HEAD reports branch: None while keeping SHA
-    git(&copy, &["checkout", "--detach", "-q", "HEAD"]);
+    git(
+        &copy,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "checkout",
+            "--detach",
+            "-q",
+            "HEAD",
+        ],
+    );
     let detached = workspaces
         .git_overview(&ticket.id, &ticket.identifier)
         .await
         .unwrap();
     assert_eq!(detached.branch, None);
     assert_eq!(detached.head_sha, overview.head_sha);
+    assert!(!hook_marker.exists());
 
     // Cleaned copy returns None
     workspaces.cleanup(&ticket).unwrap();

@@ -470,7 +470,11 @@ fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
         (Vec::new(), 0)
     };
 
-    let stats = git_bytes_blocking(cwd, &["diff", "--numstat", "-z", "HEAD"], deadline)
+    let stats = git_bytes_blocking(
+        cwd,
+        &["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD"],
+        deadline,
+    )
         .map(|raw| parse_numstat(&raw))
         .unwrap_or_default();
     let status_bytes = git_bytes_blocking(
