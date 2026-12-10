@@ -1,7 +1,7 @@
 use futures_util::future::Either;
 use meloetta::{
     adapters::{
-        antigravity::Antigravity,
+        antigravity::{Antigravity, request_publication},
         codex::Codex,
         github::{
             GitHub,
@@ -95,26 +95,28 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgent),
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
     let tracker_secret = config.tracker.provider.token_name();
-    let antigravity = match config.agent.kind {
-        AgentKind::Antigravity => Some(Antigravity::new(&config.antigravity, tracker_secret)?),
-        _ => None,
+    let agent = match config.agent.kind {
+        AgentKind::Antigravity => {
+            WorkflowAgent::Antigravity(Antigravity::new(&config.antigravity, tracker_secret)?)
+        }
+        _ => WorkflowAgent::Codex(Codex::new(config.codex.clone(), tracker_secret.into())),
     };
     let tracker_token = config.tracker.provider.token()?;
-    let agent = if let Some(agent) = antigravity {
-        WorkflowAgent::Antigravity(agent)
-    } else {
-        let mut agent = Codex::new(config.codex.clone(), tracker_secret.into());
-        if let Some(publication) = &config.github_publish {
-            let token =
-                std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
-            let mut publisher =
-                Publisher::new(repository, &publication.base, token, &tracker_token)?;
-            if let Some(review) = &publication.review {
-                publisher = publisher.with_review(review.clone());
-            }
-            agent = agent.with_publisher(publisher);
+    let agent = if let Some(publication) = &config.github_publish {
+        let token =
+            std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
+        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
+        if let Some(review) = &publication.review {
+            publisher = publisher.with_review(review.clone());
         }
-        WorkflowAgent::Codex(agent)
+        match agent {
+            WorkflowAgent::Antigravity(agent) => {
+                WorkflowAgent::Antigravity(agent.with_publisher(publisher))
+            }
+            WorkflowAgent::Codex(agent) => WorkflowAgent::Codex(agent.with_publisher(publisher)),
+        }
+    } else {
+        agent
     };
     let tracker = GitHub::new(repository, tracker_token)?;
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
@@ -142,7 +144,25 @@ fn dashboard_listener(
 }
 
 async fn run() -> Result<(), String> {
-    let Some(args) = args(std::env::args_os().skip(1))? else {
+    let mut command_line = std::env::args_os().skip(1).peekable();
+    if command_line
+        .peek()
+        .is_some_and(|argument| argument == "agent-tool")
+    {
+        command_line.next();
+        return match command_line.collect::<Vec<_>>().as_slice() {
+            [socket, tool, arguments] => {
+                let tool = tool.to_str().ok_or("expected a UTF-8 tool name")?;
+                let arguments = arguments.to_str().ok_or("expected a UTF-8 JSON object")?;
+                let reply =
+                    request_publication(std::path::Path::new(socket), tool, arguments).await?;
+                println!("{reply}");
+                Ok(())
+            }
+            _ => Err("Usage: meloetta agent-tool <socket> <tool> '<JSON>'".into()),
+        };
+    }
+    let Some(args) = args(command_line)? else {
         println!("Usage: meloetta [--workflow <path>] [--port <0..65535>]");
         return Ok(());
     };

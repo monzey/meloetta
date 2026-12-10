@@ -1,6 +1,6 @@
 use crate::{
     adapters::{
-        github::publish::{FEEDBACK_TOOL, HANDOFF_TOOL, Publisher, TOOL_NAME},
+        github::publish::{FEEDBACK_TOOL, HANDOFF_TOOL, PublicationSession, Publisher, TOOL_NAME},
         terminate,
     },
     agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
@@ -27,8 +27,7 @@ struct Session<'a> {
     key: u64,
     thread_id: Option<String>,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
-    handed_off: Option<Outcome>,
-    review_retry: Option<&'static str>,
+    publication: PublicationSession,
 }
 
 impl Codex {
@@ -110,8 +109,7 @@ impl Agent for Codex {
                 key: run.key,
                 thread_id: None,
                 events: &events,
-                handed_off: None,
-                review_retry: None,
+                publication: PublicationSession::default(),
             };
             let result = tokio::select! {
                 biased;
@@ -120,7 +118,7 @@ impl Agent for Codex {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
-            let handed_off = session.handed_off.take();
+            let handed_off = session.publication.handed_off.take();
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
@@ -334,7 +332,7 @@ impl Session<'_> {
             });
             self.wait_for_turn(thread, turn, silence, run, publisher)
                 .await?;
-            if self.handed_off == Some(Outcome::ReviewReady) {
+            if self.publication.handed_off == Some(Outcome::ReviewReady) {
                 return Ok(());
             }
             let (reply, refreshed) = oneshot::channel();
@@ -345,11 +343,12 @@ impl Session<'_> {
                 })
                 .map_err(|_| Outcome::Cancelled)?;
             refreshed.await.map_err(|_| Outcome::Cancelled)??;
-            if self.handed_off.is_some() || self.review_retry.is_some() {
+            if self.publication.handed_off.is_some() || self.publication.review_retry.is_some() {
                 break;
             }
         }
-        self.review_retry
+        self.publication
+            .review_retry
             .map_or(Ok(()), |reason| Err(Outcome::Transient(reason)))
     }
 
@@ -379,7 +378,8 @@ impl Session<'_> {
                 })
             {
                 let result = self
-                    .call_tool(publisher, run, tool, &params["arguments"])
+                    .publication
+                    .call(publisher, run, self.events, tool, &params["arguments"])
                     .await;
                 let (success, text) = match result {
                     Ok(url) => (true, url),
@@ -417,69 +417,6 @@ impl Session<'_> {
                     _ => Err(Outcome::Permanent("agent_turn_failed")),
                 };
             }
-        }
-    }
-
-    async fn call_tool(
-        &mut self,
-        publisher: &Publisher,
-        run: &Run,
-        tool: &str,
-        args: &Value,
-    ) -> Result<String, String> {
-        if self.handed_off.is_some() {
-            return Err("request: publication already handed off".into());
-        }
-        let (events, key) = (self.events, self.key);
-        let observe = |observation| {
-            let _ = events.send(SessionEvent::ReviewObserved { key, observation });
-        };
-        match tool {
-            TOOL_NAME => {
-                let observation = publisher.publish(&run.ticket, &run.cwd, args).await?;
-                let url = observation.pull_url.clone();
-                observe(observation);
-                if publisher.review_enabled() {
-                    self.review_retry = Some("review_handoff_pending");
-                } else {
-                    self.handed_off = Some(Outcome::HandedOff);
-                }
-                Ok(url)
-            }
-            FEEDBACK_TOOL => {
-                let result = publisher.feedback(&run.ticket, args, observe).await;
-                if result.is_err() {
-                    self.review_retry.get_or_insert("review_feedback_failed");
-                } else if self.review_retry == Some("review_feedback_failed") {
-                    self.review_retry = None;
-                }
-                result
-            }
-            HANDOFF_TOOL => {
-                let (ready, acknowledged) = oneshot::channel();
-                self.events
-                    .send(SessionEvent::HandoffStarted {
-                        key: self.key,
-                        ready,
-                    })
-                    .map_err(|_| "request: inactive attempt")?;
-                acknowledged
-                    .await
-                    .map_err(|_| "request: inactive attempt")?;
-                let result = publisher
-                    .handoff(&run.ticket, &run.cwd, args, observe)
-                    .await;
-                if result.is_ok() {
-                    self.handed_off = Some(Outcome::ReviewReady);
-                } else {
-                    self.review_retry = Some("review_handoff_pending");
-                    let _ = self
-                        .events
-                        .send(SessionEvent::HandoffFailed { key: self.key });
-                }
-                result
-            }
-            _ => unreachable!("tool name was checked"),
         }
     }
 }

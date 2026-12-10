@@ -136,3 +136,100 @@ async fn incomplete_page_is_a_batch_error() {
         assert_eq!(requests.await.unwrap().len(), 2);
     }
 }
+
+#[tokio::test]
+async fn antigravity_publication_command_recovers_diagnostics_without_credentials() {
+    use meloetta::{
+        adapters::{antigravity::Antigravity, github::publish::Publisher},
+        agent::{Agent, Outcome, Run, SessionEvent},
+        tracker::Ticket,
+        workflow::AntigravitySettings,
+    };
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+    use tokio::{
+        sync::{mpsc, watch},
+        time::timeout,
+    };
+
+    const TEST: &str = "antigravity_publication_command_recovers_diagnostics_without_credentials";
+    if std::env::var_os("MELOETTA_PUBLICATION_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_PUBLICATION_TEST_CHILD", "1")
+            .env("MELOETTA_GITHUB_TOKEN", "test-read-token")
+            .env("MELOETTA_GITHUB_PUBLISH_TOKEN", "test-write-token")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("fake agy");
+    fs::write(
+        &executable,
+        include_str!("fixtures/fake_antigravity_publish.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("helper"), env!("CARGO_BIN_EXE_meloetta")).unwrap();
+    let agent = Antigravity::new(
+        &AntigravitySettings {
+            executable,
+            ..Default::default()
+        },
+        "MELOETTA_GITHUB_TOKEN",
+    )
+    .unwrap()
+    .with_publisher(
+        Publisher::new(
+            "test/project",
+            "main",
+            "test-write-token".into(),
+            "test-read-token",
+        )
+        .unwrap(),
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(
+        Run {
+            key: 1,
+            ticket: Ticket {
+                id: "321".into(),
+                identifier: "GH-12".into(),
+                state: "open".into(),
+                native_ref: Some(json!({"number":12})),
+                ..Ticket::default()
+            },
+            cwd: dir.path().canonicalize().unwrap(),
+            prompt: "Check the publication diagnostic.".into(),
+            max_turns: 1,
+        },
+        cancel,
+        events,
+    ));
+    let outcome = timeout(Duration::from_secs(10), async {
+        while let Some(event) = receiver.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                reply.send(Ok(())).unwrap();
+            }
+        }
+        session.await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Transient("antigravity_publication_pending")
+    );
+    let reply: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("reply")).unwrap()).unwrap();
+    assert_eq!(reply["success"], false);
+    assert_eq!(
+        reply["text"],
+        "request: expected a full commit SHA and nonempty summary and checks within the tool limits"
+    );
+    let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
+    assert!(!std::path::Path::new(socket.trim()).exists());
+}
