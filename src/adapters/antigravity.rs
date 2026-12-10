@@ -1,7 +1,7 @@
 use crate::{
     adapters::{
         github::publish::{PublicationSession, Publisher},
-        terminate,
+        publication, resolve_executable, terminate,
     },
     agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     workflow::{AgentKind, AntigravitySettings},
@@ -10,9 +10,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env,
-    ffi::CString,
-    fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -26,7 +23,6 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) mod publication;
 pub use publication::request_publication;
 
 #[derive(Clone)]
@@ -40,19 +36,8 @@ pub struct Antigravity {
 impl Antigravity {
     pub fn new(settings: &AntigravitySettings, tracker_secret: &str) -> Result<Self, String> {
         let path = &settings.executable;
-        let executable = if path.is_absolute() {
-            is_executable(path).then(|| path.clone())
-        } else if path.file_name() == Some(path.as_os_str()) {
-            env::var_os("PATH").and_then(|paths| {
-                env::split_paths(&paths)
-                    .filter_map(|directory| std::path::absolute(directory.join(path)).ok())
-                    .find(|candidate| is_executable(candidate))
-            })
-        } else {
-            None
-        };
         Ok(Self {
-            executable: executable.ok_or_else(|| {
+            executable: resolve_executable(path).ok_or_else(|| {
                 format!(
                     "Antigravity executable is unavailable (antigravity.executable): {}",
                     path.display()
@@ -111,15 +96,6 @@ impl Antigravity {
     }
 }
 
-fn is_executable(path: &Path) -> bool {
-    if !fs::metadata(path).is_ok_and(|entry| entry.is_file()) {
-        return false;
-    }
-    CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
-        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
-    })
-}
-
 impl Agent for Antigravity {
     fn supports_publication(&self, kind: AgentKind) -> bool {
         kind == AgentKind::Antigravity && self.publisher.is_some()
@@ -141,7 +117,7 @@ impl Agent for Antigravity {
             }
             let mut run = run;
             let channel = if let Some(publisher) = &agent.publisher {
-                match publication::Channel::open(publisher.review_enabled()) {
+                match publication::Channel::open("Antigravity", publisher.review_enabled()) {
                     Ok((channel, instructions)) => {
                         run.prompt.push_str("\n\n");
                         run.prompt.push_str(&instructions);

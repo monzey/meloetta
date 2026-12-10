@@ -24,13 +24,13 @@ struct Request {
     arguments: Value,
 }
 
-pub(super) struct Channel {
+pub(crate) struct Channel {
     listener: UnixListener,
     _directory: tempfile::TempDir,
 }
 
 impl Channel {
-    pub(super) fn open(review: bool) -> io::Result<(Self, String)> {
+    pub(crate) fn open(agent_label: &str, review: bool) -> io::Result<(Self, String)> {
         let directory = tempfile::Builder::new()
             .prefix("mlt-")
             .permissions(Permissions::from_mode(0o700))
@@ -43,7 +43,7 @@ impl Channel {
             shell_path(&socket)?
         );
         let mut instructions = format!(
-            "Use Antigravity's local command tool for Meloetta's GitHub operations in this attempt. \
+            "Use {agent_label}'s local command tool for Meloetta's GitHub operations in this attempt. \
              Run this command with the workflow's JSON arguments:\n\n\
              {command} {TOOL_NAME} '<JSON object>'"
         );
@@ -67,7 +67,7 @@ impl Channel {
         ))
     }
 
-    pub(super) async fn serve(
+    pub(crate) async fn serve(
         &self,
         publisher: &Publisher,
         session: &mut PublicationSession,

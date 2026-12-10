@@ -50,3 +50,84 @@ test('renders global, per-agent and active metrics with live durations', async (
     await server.close();
   }
 });
+
+test('renders Grok in active attempts, retries, failovers, reason labels and per-agent metrics', async () => {
+  const server = await createServer({
+    configFile: false,
+    plugins: [solid({ ssr: true })],
+    server: { middlewareMode: true, ws: false },
+  });
+  try {
+    const { SnapshotView } = await server.ssrLoadModule('/src/App.jsx');
+    const { createComponent, renderToString } = await server.ssrLoadModule('solid-js/web');
+    const generated_at = '2026-12-10T12:00:00Z';
+    const stamp = { event: 'agent_activity', at: generated_at, reason: null };
+    const snapshot = {
+      generated_at,
+      counts: { running: 1, retrying: 1 },
+      running: [
+        {
+          issue_id: '43',
+          issue_identifier: 'GH-43',
+          issue_url: 'https://github.com/monzey/meloetta/issues/43',
+          last_event: stamp,
+          last_result: null,
+          review: null,
+          agent_kind: 'grok',
+          resumed_from: 'antigravity',
+          resume_reason: 'agent_quota_exhausted',
+          quota_retry_at: '2026-12-10T13:00:00Z',
+          attempt: 2,
+          turn_count: 1,
+          started_at: generated_at,
+          seconds_running: 4,
+          tokens: { input_tokens: 100, output_tokens: 7, total_tokens: 107 },
+          phase: 'running',
+        },
+      ],
+      retrying: [
+        {
+          issue_id: '44',
+          issue_identifier: 'GH-44',
+          issue_url: null,
+          last_event: { event: 'retry_scheduled', at: generated_at, reason: 'grok_turn_timeout' },
+          last_result: null,
+          review: null,
+          attempt: 1,
+          due_at: '2026-12-10T12:01:00Z',
+          delay_ms: 60000,
+          reason: 'grok_turn_timeout',
+          agent_kind: 'grok',
+        },
+      ],
+      issues: [
+        {
+          issue_id: '45',
+          issue_identifier: 'GH-45',
+          issue_url: null,
+          last_event: { event: 'failed', at: generated_at, reason: 'grok_permission_denied' },
+          last_result: { event: 'failed', at: generated_at, reason: 'grok_authentication_required' },
+          review: null,
+        },
+      ],
+      agent_totals: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
+      metrics_by_agent: {
+        grok: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
+      },
+    };
+    const html = renderToString(() => createComponent(SnapshotView, {
+      snapshot,
+      now: Date.parse(generated_at) + 1000,
+      live: true,
+    }));
+    assert.match(html, /Métriques par agent.*Grok.*>100<.*>7<.*>107<.*>5 s</s);
+    assert.match(html, /Tentatives actives.*GH-43.*En cours.*Grok.*1.*tour\(s\)/s);
+    assert.match(html, /Antigravity.*Quota épuisé/s);
+    assert.match(html, /Relances.*GH-44.*Délai de la tentative Grok dépassé.*Grok/s);
+    assert.match(html, /Authentification Grok requise/);
+    assert.match(html, /Action refusée par Grok/);
+    assert.match(html, /Activité de l’agent/);
+  } finally {
+    await server.close();
+  }
+});

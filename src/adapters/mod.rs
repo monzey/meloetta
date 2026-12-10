@@ -1,12 +1,44 @@
 pub mod antigravity;
 pub mod codex;
 pub mod github;
+pub mod grok;
+pub mod publication;
 
-use std::{io, time::Duration};
+use std::{
+    env,
+    ffi::CString,
+    fs, io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     process::Child,
     time::{Instant, timeout_at},
 };
+
+pub(crate) fn resolve_executable(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        is_executable(path).then(|| path.to_path_buf())
+    } else if path.file_name() == Some(path.as_os_str()) {
+        env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .filter_map(|directory| std::path::absolute(directory.join(path)).ok())
+                .find(|candidate| is_executable(candidate))
+        })
+    } else {
+        None
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !fs::metadata(path).is_ok_and(|entry| entry.is_file()) {
+        return false;
+    }
+    CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
+        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+    })
+}
 
 async fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     if let Some(id) = child.id() {

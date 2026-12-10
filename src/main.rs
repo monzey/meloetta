@@ -1,12 +1,14 @@
 use futures_util::future::Either;
 use meloetta::{
     adapters::{
-        antigravity::{Antigravity, request_publication},
+        antigravity::Antigravity,
         codex::Codex,
         github::{
             GitHub,
             publish::{Publisher, TOKEN_ENV},
         },
+        grok::Grok,
+        publication::request_publication,
     },
     agent::{Agent, ReviewCheck, ReviewTarget, Run, SessionEvent},
     dashboard,
@@ -83,6 +85,7 @@ async fn main() -> ExitCode {
 struct WorkflowAgents {
     codex: Option<Codex>,
     antigravity: Option<Antigravity>,
+    grok: Option<Grok>,
     publisher: Option<Arc<Publisher>>,
 }
 
@@ -95,6 +98,10 @@ impl Agent for WorkflowAgents {
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Antigravity => self
                 .antigravity
+                .as_ref()
+                .is_some_and(|agent| agent.supports_publication(kind)),
+            AgentKind::Grok => self
+                .grok
                 .as_ref()
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Unknown => false,
@@ -127,12 +134,18 @@ impl Agent for WorkflowAgents {
                     .expect("configured Codex")
                     .run(run, stop, events),
             ),
-            AgentKind::Antigravity => Either::Right(
+            AgentKind::Antigravity => Either::Right(Either::Left(
                 self.antigravity
                     .as_ref()
                     .expect("configured Antigravity")
                     .run(run, stop, events),
-            ),
+            )),
+            AgentKind::Grok => Either::Right(Either::Right(
+                self.grok
+                    .as_ref()
+                    .expect("configured Grok")
+                    .run(run, stop, events),
+            )),
             AgentKind::Unknown => unreachable!("agent preferences are validated"),
         }
     }
@@ -147,6 +160,12 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .preference()
         .any(|kind| kind == AgentKind::Antigravity)
         .then(|| Antigravity::new(&config.antigravity, tracker_secret))
+        .transpose()?;
+    let mut grok = config
+        .agent
+        .preference()
+        .any(|kind| kind == AgentKind::Grok)
+        .then(|| Grok::new(&config.grok, tracker_secret))
         .transpose()?;
     let mut codex = config
         .agent
@@ -163,6 +182,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         }
         let publisher = Arc::new(publisher);
         antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));
+        grok = grok.map(|agent| agent.with_publisher(publisher.clone()));
         codex = codex.map(|agent| agent.with_publisher(publisher.clone()));
         Some(publisher)
     } else {
@@ -177,6 +197,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         WorkflowAgents {
             codex,
             antigravity,
+            grok,
             publisher,
         },
     ))
@@ -310,6 +331,28 @@ mod tests {
             let error = configure(&workflow).err().unwrap();
             assert!(error.contains("Antigravity executable is unavailable"));
             assert!(error.contains(executable.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn grok_preflight_names_the_unavailable_executable() {
+        let directory = tempfile::tempdir().unwrap();
+        let not_executable = directory.path().join("not-executable");
+        std::fs::write(&not_executable, "").unwrap();
+        for executable in [not_executable, directory.path().join("missing")] {
+            for selection in [
+                "agent:\n  kind: grok\n",
+                "agent:\n  kind: codex\n  fallback: [grok]\n",
+            ] {
+                let workflow = Workflow::parse(&format!(
+                    "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\n{selection}grok:\n  executable: {}\n---\n",
+                    executable.display(),
+                ))
+                .unwrap();
+                let error = configure(&workflow).err().unwrap();
+                assert!(error.contains("Grok executable is unavailable"));
+                assert!(error.contains(executable.to_str().unwrap()));
+            }
         }
     }
 }
