@@ -1,7 +1,7 @@
 //! Read-only projection of the orchestrator and its same-origin HTTP interface.
 
 use crate::{
-    agent::{CiStatus, ReviewObservation},
+    agent::{CiStatus, ReviewObservation, TokenUsage},
     tracker::Ticket,
     workflow::AgentKind,
 };
@@ -18,16 +18,57 @@ use axum::{
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::BTreeMap, convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration,
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    io,
+    net::Ipv4Addr,
+    sync::Arc,
+    time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{net::TcpListener, sync::watch, time::Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub(crate) struct Tokens {
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Totals {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    pub runtime: Duration,
+}
+
+impl Totals {
+    pub fn add_usage(&mut self, usage: TokenUsage) {
+        self.add(Self {
+            input_tokens: usage.input_tokens.unwrap_or_default(),
+            output_tokens: usage.output_tokens.unwrap_or_default(),
+            total_tokens: usage.total_tokens.unwrap_or_default(),
+            runtime: Duration::ZERO,
+        });
+    }
+
+    fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.runtime = self.runtime.saturating_add(other.runtime);
+    }
+
+    pub fn sum(totals: &HashMap<AgentKind, Self>) -> Self {
+        let mut sum = Self::default();
+        for &total in totals.values() {
+            sum.add(total);
+        }
+        sum
+    }
+
+    fn json(self) -> serde_json::Value {
+        json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "seconds_running": self.runtime.as_secs_f64(),
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -83,7 +124,7 @@ pub(crate) struct Active {
     pub attempt: u32,
     pub turn_count: u64,
     pub started_at: String,
-    pub tokens: Option<Tokens>,
+    pub tokens: Option<TokenUsage>,
     pub phase: &'static str,
     #[serde(skip)]
     pub started: Instant,
@@ -104,8 +145,7 @@ struct Projection {
     issues: BTreeMap<String, Issue>,
     pub running: Option<Active>,
     pub retrying: Vec<Retry>,
-    pub tokens: Tokens,
-    pub ended_runtime: Duration,
+    pub metrics_by_agent: HashMap<AgentKind, Totals>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +154,7 @@ struct ActiveRow<'a> {
     issue: &'a Issue,
     #[serde(flatten)]
     attempt: &'a Active,
+    seconds_running: f64,
 }
 
 #[derive(Serialize)]
@@ -226,15 +267,13 @@ impl Dashboard {
         &self,
         running: Option<Active>,
         retrying: Vec<Retry>,
-        tokens: Tokens,
-        ended_runtime: Duration,
+        metrics_by_agent: HashMap<AgentKind, Totals>,
     ) {
         let projection = Projection {
             issues: self.issues.clone(),
             running,
             retrying,
-            tokens,
-            ended_runtime,
+            metrics_by_agent,
         };
         self.sender.send_if_modified(|current| {
             if **current == projection {
@@ -277,7 +316,7 @@ pub(crate) fn deadline(now: OffsetDateTime, delay: Duration) -> String {
 }
 
 impl Projection {
-    fn active<'a>(&'a self, issue: &'a Issue) -> Option<ActiveRow<'a>> {
+    fn active<'a>(&'a self, issue: &'a Issue, now: Instant) -> Option<ActiveRow<'a>> {
         let active = self
             .running
             .as_ref()
@@ -285,6 +324,7 @@ impl Projection {
         Some(ActiveRow {
             issue,
             attempt: active,
+            seconds_running: now.saturating_duration_since(active.started).as_secs_f64(),
         })
     }
 
@@ -304,7 +344,7 @@ impl Projection {
         let running = self.running.as_ref().and_then(|row| {
             self.issues
                 .get(&row.issue_id)
-                .and_then(|issue| self.active(issue))
+                .and_then(|issue| self.active(issue, now))
         });
         let retrying: Vec<_> = self
             .retrying
@@ -315,29 +355,28 @@ impl Projection {
                     .map(|issue| self.retry(issue, row, now))
             })
             .collect();
-        let seconds_running = self
-            .ended_runtime
-            .saturating_add(
-                self.running
-                    .as_ref()
-                    .filter(|row| row.agent_kind == AgentKind::Codex)
-                    .map_or(Duration::ZERO, |row| {
-                        now.saturating_duration_since(row.started)
-                    }),
-            )
-            .as_secs_f64();
+        let mut metrics = self.metrics_by_agent.clone();
+        if let Some(row) = &self.running {
+            let total = metrics.entry(row.agent_kind).or_default();
+            total.runtime = total
+                .runtime
+                .saturating_add(now.saturating_duration_since(row.started));
+        }
+        let global = Totals::sum(&metrics);
+        let codex = metrics.get(&AgentKind::Codex).copied().unwrap_or_default();
+        let by_agent: BTreeMap<_, _> = metrics
+            .into_iter()
+            .map(|(agent, totals)| (agent.as_str(), totals.json()))
+            .collect();
         json!({
             "generated_at": date(OffsetDateTime::now_utc()),
             "counts": { "running": usize::from(running.is_some()), "retrying": retrying.len() },
             "running": running.into_iter().collect::<Vec<_>>(),
             "retrying": retrying,
             "issues": self.issues.values().collect::<Vec<_>>(),
-            "codex_totals": {
-                "input_tokens": self.tokens.input_tokens,
-                "output_tokens": self.tokens.output_tokens,
-                "total_tokens": self.tokens.total_tokens,
-                "seconds_running": seconds_running,
-            },
+            "agent_totals": global.json(),
+            "metrics_by_agent": by_agent,
+            "codex_totals": codex.json(),
         })
     }
 }
@@ -388,14 +427,15 @@ async fn issue(
         ))
         .into_response();
     };
+    let now = Instant::now();
     let retry = projection
         .retrying
         .iter()
         .find(|row| row.issue_id == issue.issue_id)
-        .map(|row| projection.retry(issue, row, Instant::now()));
+        .map(|row| projection.retry(issue, row, now));
     no_store(Json(IssueDetail {
         issue,
-        running: projection.active(issue),
+        running: projection.active(issue, now),
         retry,
     }))
     .into_response()
@@ -506,7 +546,7 @@ mod tests {
         };
         for event in ["attempt_launched", "turn_completed", "failed"] {
             dashboard.record(&ticket, event, None, true);
-            dashboard.publish(None, vec![], Tokens::default(), Duration::ZERO);
+            dashboard.publish(None, vec![], HashMap::new());
         }
         let mut reconnect = get(&router, "/api/v1/events")
             .await

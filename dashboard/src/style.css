@@ -39,6 +39,9 @@ a { color: var(--accent); text-underline-offset: .2em; }
 .connection.live { color: var(--good); }
 .metrics, .queues, .results { display: grid; gap: .75rem; }
 .metrics { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); margin: 0 0 1.5rem; }
+#metrics-by-agent ~ h3 { margin-bottom: .45rem; }
+.attempt-metrics { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .55rem 0; }
+.attempt-metrics dd { margin: 0; font-size: 1rem; }
 .queues, .results { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
 .metrics div, article, .empty {
   padding: .9rem 1rem;

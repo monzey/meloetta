@@ -3,11 +3,12 @@ use crate::{
         github::publish::{PublicationSession, Publisher},
         terminate,
     },
-    agent::{Agent, Outcome, Run, SessionEvent},
+    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
     workflow::{AgentKind, AntigravitySettings},
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     env,
     ffi::CString,
     fs,
@@ -427,6 +428,7 @@ async fn read_stream(
     let mut terminal = None;
     let mut blocked = None;
     let mut tool_failed = false;
+    let mut usage = StreamUsage::default();
     while line(&mut stdout, &mut buffer).await? {
         let message: Value = serde_json::from_slice(&buffer)
             .map_err(|_| Outcome::Permanent("antigravity_invalid_json"))?;
@@ -441,7 +443,8 @@ async fn read_stream(
                 });
             }
             Some("step_update") => {
-                let error = &message["step_update"]["tool_info"]["error"];
+                let step = &message["step_update"];
+                let error = &step["tool_info"]["error"];
                 if !error.is_null() {
                     tool_failed = true;
                     for detail in [&error["type"], &error["message"], error] {
@@ -454,6 +457,14 @@ async fn read_stream(
                     }
                 }
                 let _ = events.send(SessionEvent::Activity { key });
+                if let Some(tokens) = token_usage(&step["usage"]) {
+                    usage.step(step["step_index"].as_u64(), &tokens);
+                    let _ = events.send(SessionEvent::Metrics {
+                        key,
+                        usage: usage.total.clone(),
+                        rate_limits: None,
+                    });
+                }
             }
             Some("result") if terminal.is_none() => {
                 let result = &message["result"];
@@ -465,6 +476,14 @@ async fn read_stream(
                     _ => Err(Outcome::Transient("antigravity_result_failed")),
                 });
                 let _ = events.send(SessionEvent::Activity { key });
+                if let Some(usage) = token_usage(&result["usage"]) {
+                    // The result already includes usage reported by individual steps.
+                    let _ = events.send(SessionEvent::Metrics {
+                        key,
+                        usage,
+                        rate_limits: None,
+                    });
+                }
             }
             Some("result") | None => return Err(Outcome::Permanent("antigravity_invalid_frame")),
             _ => {}
@@ -478,4 +497,41 @@ async fn read_stream(
         return Err(Outcome::Transient("antigravity_tool_failed"));
     }
     Ok(())
+}
+
+fn token_usage(usage: &Value) -> Option<TokenUsage> {
+    let usage = TokenUsage {
+        input_tokens: usage["input_tokens"].as_u64(),
+        output_tokens: usage["output_tokens"].as_u64(),
+        total_tokens: usage["total_tokens"].as_u64(),
+    };
+    (!usage.is_empty()).then_some(usage)
+}
+
+#[derive(Default)]
+struct StreamUsage {
+    by_step: HashMap<u64, TokenUsage>,
+    indexed_total: TokenUsage,
+    total: TokenUsage,
+}
+
+impl StreamUsage {
+    fn step(&mut self, index: Option<u64>, usage: &TokenUsage) {
+        fn add(total: &mut Option<u64>, delta: Option<u64>) {
+            if let Some(delta) = delta {
+                *total = Some(total.unwrap_or_default().saturating_add(delta));
+            }
+        }
+
+        if let Some(index) = index {
+            let delta = self.by_step.entry(index).or_default().update(usage);
+            add(&mut self.indexed_total.input_tokens, delta.input_tokens);
+            add(&mut self.indexed_total.output_tokens, delta.output_tokens);
+            add(&mut self.indexed_total.total_tokens, delta.total_tokens);
+            self.total.update(&self.indexed_total);
+        } else {
+            // Without an index a report may duplicate a previously counted step.
+            self.total.update(usage);
+        }
+    }
 }
