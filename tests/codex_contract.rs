@@ -1,6 +1,6 @@
 use meloetta::{
     adapters::codex::Codex,
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
     workflow::CodexSettings,
 };
 use serde_json::json;
@@ -37,7 +37,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
         for _ in 0..2 {
             assert!(matches!(
                 received.recv().await,
-                Some(SessionEvent::Activity { key: 4 })
+                Some(SessionEvent::Activity { key: 4, .. })
             ));
         }
         let total = TokenUsage {
@@ -51,7 +51,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
         ));
         assert!(matches!(
             received.recv().await,
-            Some(SessionEvent::Activity { key: 4 })
+            Some(SessionEvent::Activity { key: 4, .. })
         ));
         assert!(
             matches!(received.recv().await, Some(SessionEvent::Started { key: 4, session_id })
@@ -59,7 +59,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
         );
         assert!(matches!(
             received.recv().await,
-            Some(SessionEvent::Activity { key: 4 })
+            Some(SessionEvent::Activity { key: 4, .. })
         ));
         for (expected_usage, expected_limits) in [
             (total, Some(json!({"primary":{"used_percent":10}}))),
@@ -89,7 +89,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
         for _ in 0..5 {
             assert!(matches!(
                 received.recv().await,
-                Some(SessionEvent::Activity { key: 4 })
+                Some(SessionEvent::Activity { key: 4, .. })
             ));
         }
         let Some(SessionEvent::TurnCompleted { key: 4, reply }) = received.recv().await else {
@@ -184,4 +184,87 @@ async fn reports_explicit_account_quota_only() {
             .await;
         assert_eq!(result, expected, "{scenario}");
     }
+}
+
+#[tokio::test]
+async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let agent = Codex::new(
+        CodexSettings {
+            command: format!("bash '{script}' activity"),
+            ..CodexSettings::default()
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    );
+    let (_stop, receiver) = watch::channel(false);
+    let (events, mut received) = mpsc::unbounded_channel();
+    let cwd = dir.path().canonicalize().unwrap();
+    let attempt = agent.run(
+        Run {
+            agent_kind: meloetta::workflow::AgentKind::Codex,
+            key: 11,
+            ticket: Default::default(),
+            cwd,
+            prompt: "fixture prompt".into(),
+            max_turns: 1,
+        },
+        receiver,
+        events,
+    );
+    let (result, (steps, summaries)) = tokio::join!(attempt, async {
+        let mut steps = Vec::new();
+        let mut summaries = Vec::new();
+        while let Some(event) = received.recv().await {
+            match event {
+                SessionEvent::Activity {
+                    step, turn_summary, ..
+                } => {
+                    if let Some(step) = step {
+                        steps.push(step);
+                    }
+                    if let Some(summary) = turn_summary {
+                        summaries.push(summary);
+                    }
+                }
+                SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+                _ => {}
+            }
+        }
+        (steps, summaries)
+    });
+    assert_eq!(result, Outcome::Completed);
+    let serialized = serde_json::to_string(&steps).unwrap();
+    assert!(!serialized.contains("ghp_1234567890abcdef"));
+    assert!(!serialized.contains("RAW_COMMAND_OUTPUT_DO_NOT_EXPOSE"));
+    assert!(!serialized.contains("RAW_DIFF_DO_NOT_EXPOSE"));
+    assert!(!serialized.contains("RAW_TOOL_ARG"));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Command
+            && s.status == Some(ActivityStatus::Running)
+            && s.summary.contains("MELOETTA_TOKEN=[REDACTED]")
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Command
+            && s.status == Some(ActivityStatus::Completed)
+            && s.summary == "cargo test --locked"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::File
+            && s.status == Some(ActivityStatus::Completed)
+            && s.summary == "src/orchestrator.rs"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Tool && s.summary == "github/search"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Thinking && s.summary == "Analyse des tests"
+    }));
+    assert_eq!(
+        summaries,
+        vec!["Implémentation terminée avec succès.\nTests verts."]
+    );
 }

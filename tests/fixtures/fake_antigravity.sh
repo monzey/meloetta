@@ -71,6 +71,16 @@ case "$scenario" in
         echo '{"event":"result","result":{"status":"SUCCESS","usage":{"output_tokens":0,"total_tokens":25}}}'
         exit 0
         ;;
+    activity)
+        actual_cwd=$(pwd -P)
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","tool_info":{"name":"run_command","args":{"CommandLine":"cargo test --locked TOKEN=ghp_1234567890abcdef"},"stdout":"RAW_STDOUT_LEAK"}}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_info":{"name":"edit_file","args":{"Path":"'"$actual_cwd"'/src/orchestrator.rs"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","tool_info":{"name":"run_command","args":{"CommandLine":"'\''/usr/bin/meloetta'\'' agent-tool '\''/tmp/mlt-secret/rpc'\'' github_publish '\''{\"commit\":\"abc\"}'\''"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"thinking","summary":"Vérification du diff"}}' \
+            '{"event":"result","result":{"status":"SUCCESS","summary":"Correctif appliqué et vérifié."}}'
+        exit 0
+        ;;
 esac
 printf worked > changes.txt
 printf '%s\n' '{"event":"result","result":{"status":"SUCCESS"}}'

@@ -3,11 +3,19 @@ use crate::{
         github::publish::{FEEDBACK_TOOL, HANDOFF_TOOL, PublicationSession, Publisher, TOOL_NAME},
         terminate,
     },
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+    },
     workflow::{AgentKind, CodexSettings},
 };
 use serde_json::{Value, json};
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -26,6 +34,8 @@ struct Session<'a> {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     key: u64,
+    cwd: PathBuf,
+    has_publisher: bool,
     thread_id: Option<String>,
     rate_limits: Option<serde_json::Map<String, Value>>,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
@@ -113,6 +123,8 @@ impl Agent for Codex {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 key: run.key,
+                cwd: run.cwd.clone(),
+                has_publisher: publisher.is_some(),
                 thread_id: None,
                 rate_limits: None,
                 events: &events,
@@ -173,7 +185,7 @@ impl Session<'_> {
             serde_json::from_slice(&line).map_err(|_| Outcome::Permanent("invalid_agent_json"))?;
         let event = self
             .metrics_event(&message)
-            .unwrap_or(SessionEvent::Activity { key: self.key });
+            .unwrap_or_else(|| self.activity_event(&message));
         if let SessionEvent::Metrics {
             rate_limits: Some(limits),
             ..
@@ -183,6 +195,15 @@ impl Session<'_> {
         }
         let _ = self.events.send(event);
         Ok(message)
+    }
+
+    fn activity_event(&self, message: &Value) -> SessionEvent {
+        let (step, turn_summary) = extract_activity(message, &self.cwd, self.has_publisher);
+        SessionEvent::Activity {
+            key: self.key,
+            step,
+            turn_summary,
+        }
     }
 
     fn quota_error(&self, error: &Value) -> Option<Outcome> {
@@ -488,4 +509,269 @@ fn tool_reply(id: &Value, success: bool, text: &str) -> Value {
             "contentItems": [{"type": "inputText", "text": text}]
         }
     })
+}
+
+fn extract_activity(
+    message: &Value,
+    cwd: &Path,
+    has_publisher: bool,
+) -> (Option<ActivityStep>, Option<String>) {
+    let Some(method) = message["method"].as_str() else {
+        return (None, None);
+    };
+    let params = &message["params"];
+    match method {
+        "item/started" | "item/completed" => {
+            let item = &params["item"];
+            let is_started = method == "item/started";
+            let status = if is_started {
+                Some(ActivityStatus::Running)
+            } else {
+                Some(completed_item_status(item))
+            };
+            extract_item_activity(item, cwd, status, is_started)
+        }
+        "item/tool/call" => {
+            let Some(tool) = params["tool"].as_str() else {
+                return (None, None);
+            };
+            if has_publisher && matches!(tool, TOOL_NAME | FEEDBACK_TOOL | HANDOFF_TOOL) {
+                return (None, None);
+            }
+            (
+                ActivityStep::new(ActivityKind::Tool, tool, Some(ActivityStatus::Running)),
+                None,
+            )
+        }
+        "codex/event/exec_command_begin" | "codex/event/exec_command_end" => {
+            let msg = &params["msg"];
+            let status = if method == "codex/event/exec_command_begin" {
+                ActivityStatus::Running
+            } else if msg["exit_code"].as_i64().is_some_and(|code| code != 0) {
+                ActivityStatus::Failed
+            } else {
+                ActivityStatus::Completed
+            };
+            let Some(command) = extract_command_text(&msg["command"]) else {
+                return (None, None);
+            };
+            (command_step(&command, Some(status)), None)
+        }
+        "codex/event/patch_apply_begin" | "codex/event/patch_apply_end" => {
+            let msg = &params["msg"];
+            let status = if method == "codex/event/patch_apply_begin" {
+                ActivityStatus::Running
+            } else if msg["success"].as_bool() == Some(false) {
+                ActivityStatus::Failed
+            } else {
+                ActivityStatus::Completed
+            };
+            let Some(summary) = extract_paths_summary(&msg["changes"], cwd) else {
+                return (None, None);
+            };
+            (
+                ActivityStep::new(ActivityKind::File, &summary, Some(status)),
+                None,
+            )
+        }
+        "codex/event/agent_message" | "codex/event/task_complete" => {
+            let msg = &params["msg"];
+            let text = msg["message"]
+                .as_str()
+                .or_else(|| msg["last_agent_message"].as_str());
+            let Some(text) = text else {
+                return (None, None);
+            };
+            let step = ActivityStep::new(ActivityKind::Message, text, Some(ActivityStatus::Completed));
+            let summary = sanitize_turn_summary(text);
+            (step, summary)
+        }
+        "codex/event/agent_reasoning" => {
+            let Some(text) = params["msg"]["text"].as_str() else {
+                return (None, None);
+            };
+            (
+                ActivityStep::new(ActivityKind::Thinking, text, Some(ActivityStatus::Running)),
+                None,
+            )
+        }
+        "turn/completed" => {
+            let turn = &params["turn"];
+            let text = turn["summary"]
+                .as_str()
+                .or_else(|| turn["message"].as_str())
+                .or_else(|| turn["output"].as_str());
+            let summary = text.and_then(sanitize_turn_summary);
+            (None, summary)
+        }
+        _ => (None, None),
+    }
+}
+
+fn completed_item_status(item: &Value) -> ActivityStatus {
+    match item["status"].as_str() {
+        Some("failed" | "declined" | "error" | "interrupted") => ActivityStatus::Failed,
+        _ if item["exitCode"]
+            .as_i64()
+            .or_else(|| item["exit_code"].as_i64())
+            .is_some_and(|code| code != 0) =>
+        {
+            ActivityStatus::Failed
+        }
+        _ => ActivityStatus::Completed,
+    }
+}
+
+fn extract_item_activity(
+    item: &Value,
+    cwd: &Path,
+    status: Option<ActivityStatus>,
+    is_started: bool,
+) -> (Option<ActivityStep>, Option<String>) {
+    let Some(kind) = item["type"].as_str() else {
+        return (None, None);
+    };
+    match kind {
+        "commandExecution" | "command_execution" => {
+            let command = extract_command_text(&item["command"])
+                .or_else(|| extract_command_text(&item["parsedCmd"]))
+                .or_else(|| extract_command_text(&item["cmd"]));
+            let step = command.and_then(|cmd| command_step(&cmd, status));
+            (step, None)
+        }
+        "fileChange" | "file_change" => {
+            let summary = extract_paths_summary(&item["changes"], cwd)
+                .or_else(|| {
+                    item["path"]
+                        .as_str()
+                        .or_else(|| item["file"].as_str())
+                        .and_then(|path| relative_path_summary(path, Some(cwd)))
+                });
+            let step = summary.and_then(|text| ActivityStep::new(ActivityKind::File, &text, status));
+            (step, None)
+        }
+        "mcpToolCall"
+        | "mcp_tool_call"
+        | "toolCall"
+        | "tool_call"
+        | "dynamicToolCall"
+        | "dynamic_tool_call" => {
+            let tool = item["tool"].as_str().or_else(|| item["name"].as_str());
+            let label = match (item["server"].as_str(), tool) {
+                (Some(server), Some(tool)) if !server.is_empty() && !tool.is_empty() => {
+                    Some(format!("{server}/{tool}"))
+                }
+                (_, Some(tool)) if !tool.is_empty() => Some(tool.to_owned()),
+                _ => None,
+            };
+            let step = label.and_then(|name| ActivityStep::new(ActivityKind::Tool, &name, status));
+            (step, None)
+        }
+        "webSearch" | "web_search" => {
+            let label = item["query"].as_str().unwrap_or("web_search");
+            (ActivityStep::new(ActivityKind::Tool, label, status), None)
+        }
+        "reasoning" | "thinking" => {
+            let text = extract_text_blocks(&item["summary"])
+                .or_else(|| item["text"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "Réflexion".into());
+            (ActivityStep::new(ActivityKind::Thinking, &text, status), None)
+        }
+        "agentMessage" | "agent_message" | "message" => {
+            let text = item["text"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| extract_text_blocks(&item["content"]));
+            let Some(text) = text else {
+                return (None, None);
+            };
+            let step = ActivityStep::new(ActivityKind::Message, &text, status);
+            let summary = if is_started {
+                None
+            } else {
+                sanitize_turn_summary(&text)
+            };
+            (step, summary)
+        }
+        _ => (None, None),
+    }
+}
+
+fn command_step(command: &str, status: Option<ActivityStatus>) -> Option<ActivityStep> {
+    if let Some(tool) = extract_agent_tool_name(command) {
+        return ActivityStep::new(ActivityKind::Tool, tool, status);
+    }
+    ActivityStep::new(ActivityKind::Command, command, status)
+}
+
+fn extract_command_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Some(parts) = value.as_array() {
+        let joined = parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    None
+}
+
+fn extract_paths_summary(value: &Value, cwd: &Path) -> Option<String> {
+    let mut paths = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .or_else(|| item["path"].as_str())
+                    .or_else(|| item["file"].as_str());
+                if let Some(rel) = raw.and_then(|path| relative_path_summary(path, Some(cwd)))
+                    && !paths.contains(&rel)
+                {
+                    paths.push(rel);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in map.keys() {
+                if let Some(rel) = relative_path_summary(key, Some(cwd))
+                    && !paths.contains(&rel)
+                {
+                    paths.push(rel);
+                }
+            }
+        }
+        _ => {}
+    }
+    format_path_list(&paths)
+}
+
+fn format_path_list(paths: &[String]) -> Option<String> {
+    match paths {
+        [] => None,
+        [only] => Some(only.clone()),
+        [first, second] => Some(format!("{first}, {second}")),
+        [first, rest @ ..] => Some(format!("{first} (+{} autres)", rest.len())),
+    }
+}
+
+fn extract_text_blocks(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return (!text.trim().is_empty()).then(|| text.to_owned());
+    }
+    if let Some(items) = value.as_array() {
+        let joined = items
+            .iter()
+            .filter_map(|item| item.as_str().or_else(|| item["text"].as_str()))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    None
 }

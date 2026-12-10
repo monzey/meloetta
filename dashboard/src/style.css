@@ -2,6 +2,7 @@
   color-scheme: dark;
   --canvas: #11121a;
   --panel: #1b1d29;
+  --panel-alt: #222536;
   --border: #36394c;
   --text: #f3f1fa;
   --muted: #bbbcd1;
@@ -17,14 +18,21 @@
 * { box-sizing: border-box; }
 body { margin: 0; }
 main { width: min(100% - 2rem, 72rem); margin: 0 auto; padding: 2rem 0 4rem; }
-.page-header, .ticket-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
-.page-header { justify-content: space-between; margin-bottom: 1.5rem; }
-.product { color: var(--accent); font-size: .82rem; font-weight: 700; letter-spacing: .12em; }
-h1, h2, h3, p { margin: 0; }
+.page-header, .ticket-heading, .ticket-identity, .ticket-actions, .detail-header, .detail-links, .timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .75rem;
+}
+.page-header, .ticket-heading, .detail-header { justify-content: space-between; }
+.page-header { margin-bottom: 1.5rem; }
+.product, .detail-kicker { color: var(--accent); font-size: .82rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+h1, h2, h3, h4, p { margin: 0; }
 h1 { font-size: clamp(1.9rem, 5vw, 2.8rem); line-height: 1.1; }
 h2 { font-size: 1.2rem; margin-bottom: .75rem; }
 h3 { font-size: 1rem; }
-h2 span { color: var(--muted); font-weight: 400; margin-left: .4rem; }
+h4 { font-size: .92rem; margin: .85rem 0 .4rem; color: var(--muted); }
+h2 span, h3 span, h4 span { color: var(--muted); font-weight: 400; margin-left: .4rem; }
 p + p { margin-top: .35rem; }
 section { margin-bottom: 1.5rem; }
 a { color: var(--accent); text-underline-offset: .2em; }
@@ -51,12 +59,46 @@ a { color: var(--accent); text-underline-offset: .2em; }
 }
 article + article { margin-top: .75rem; }
 .results article { margin-top: 0; }
-dt, .event, .empty { color: var(--muted); }
+dt, .event, .empty, .empty-inline { color: var(--muted); }
 dd { margin: .2rem 0 0; font-size: 1.45rem; font-weight: 650; font-variant-numeric: tabular-nums; }
 .ticket-heading { margin-bottom: .45rem; }
+.ticket-identity { min-width: 0; flex: 1 1 14rem; }
+.ticket-title { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+.detail-title { font-weight: 400; color: var(--muted); }
 .ci[data-ci="success"] { color: var(--good); }
 .ci[data-ci="pending"] { color: var(--warning); }
 .ci[data-ci="failed"], .result[data-result="failed"] { color: var(--failure); }
+
+.detail-trigger, .detail-close {
+  border: 1px solid var(--border);
+  border-radius: .45rem;
+  background: var(--panel-alt);
+  color: var(--text);
+  font: inherit;
+  font-size: .88rem;
+  padding: .35rem .75rem;
+  min-height: 44px;
+  cursor: pointer;
+}
+.detail-trigger:hover, .detail-close:hover { border-color: var(--accent); color: var(--accent); }
+
+.current-activity {
+  margin: .5rem 0;
+  padding: .45rem .65rem;
+  border-left: 3px solid var(--accent);
+  border-radius: .35rem;
+  background: var(--panel-alt);
+  font-size: .92rem;
+  overflow-wrap: anywhere;
+}
+.current-activity[data-status="failed"] { border-left-color: var(--failure); }
+.current-activity[data-status="completed"] { border-left-color: var(--good); }
+.activity-kind { font-weight: 650; color: var(--accent); }
+.activity-status[data-status="running"] { color: var(--warning); }
+.activity-status[data-status="completed"] { color: var(--good); }
+.activity-status[data-status="failed"] { color: var(--failure); }
+.activity-summary { overflow-wrap: anywhere; }
+
 .disclosure {
   display: flex;
   align-items: center;
@@ -72,3 +114,78 @@ dd { margin: .2rem 0 0; font-size: 1.45rem; font-weight: 650; font-variant-numer
   text-underline-offset: .2em;
 }
 code { overflow-wrap: anywhere; }
+
+.detail-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 9, 14, 0.72);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 20;
+}
+.detail-panel {
+  width: min(100%, 42rem);
+  height: 100%;
+  overflow-y: auto;
+  background: var(--canvas);
+  border-left: 1px solid var(--border);
+  padding: 1.25rem 1.35rem 2.5rem;
+}
+.detail-header {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: .9rem;
+  margin-bottom: 1.1rem;
+  align-items: flex-start;
+}
+.detail-header h2 { margin-bottom: 0; margin-top: .2rem; }
+.detail-sections section {
+  padding: .85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: .6rem;
+  background: var(--panel);
+  margin-bottom: .9rem;
+}
+.detail-sections h3 { margin-bottom: .55rem; }
+.turn-summary {
+  margin: 0;
+  padding: .7rem .8rem;
+  border-radius: .45rem;
+  background: var(--panel-alt);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: .9rem/1.45 inherit;
+}
+
+.git-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1.25rem;
+  margin: 0 0 .5rem;
+}
+.git-meta dd { font-size: 1rem; margin-top: .1rem; }
+.git-commits, .git-files, .timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: .45rem;
+}
+.git-commits li, .git-files li, .timeline li {
+  padding: .45rem .6rem;
+  border-radius: .4rem;
+  background: var(--panel-alt);
+  font-size: .9rem;
+}
+.git-status {
+  display: inline-block;
+  font-size: .78rem;
+  font-weight: 650;
+  padding: .05rem .4rem;
+  border-radius: .3rem;
+  border: 1px solid var(--border);
+}
+.git-status[data-status="added"], .git-status[data-status="untracked"] { color: var(--good); }
+.git-status[data-status="modified"], .git-status[data-status="renamed"], .git-status[data-status="copied"] { color: var(--warning); }
+.git-status[data-status="deleted"], .git-status[data-status="unmerged"] { color: var(--failure); }
+.git-stat { color: var(--muted); font-variant-numeric: tabular-nums; }
+.timeline-head { font-size: .84rem; color: var(--muted); margin-bottom: .2rem; }

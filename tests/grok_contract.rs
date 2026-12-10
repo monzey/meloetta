@@ -1,6 +1,6 @@
 use meloetta::{
     adapters::grok::Grok,
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
     tracker::Ticket,
     workflow::{AgentKind, GrokSettings, Workflow},
 };
@@ -90,7 +90,7 @@ async fn delivers_prompt_file_outside_copy_without_github_secrets_and_cleans_up(
     let mut activity = 0;
     while let Some(event) = receiver.recv().await {
         match event {
-            SessionEvent::Activity { key: 9 } => activity += 1,
+            SessionEvent::Activity { key: 9, .. } => activity += 1,
             SessionEvent::TurnCompleted { key: 9, reply } => reply.send(Ok(())).unwrap(),
             _ => panic!("unexpected session event"),
         }
@@ -162,7 +162,7 @@ async fn reports_intermediate_and_terminal_token_usage() {
                     rate_limits: None,
                 } => reported.push((input_tokens, output_tokens, total_tokens)),
                 SessionEvent::TurnCompleted { key: 9, reply } => reply.send(Ok(())).unwrap(),
-                SessionEvent::Started { key: 9, .. } | SessionEvent::Activity { key: 9 } => {}
+                SessionEvent::Started { key: 9, .. } | SessionEvent::Activity { key: 9, .. } => {}
                 _ => panic!("unexpected session event"),
             }
         }
@@ -323,4 +323,62 @@ async fn cancellation_and_timeout_stop_the_process_group_and_remove_prompt_file(
         let prompt_path = fs::read_to_string(dir.path().join("prompt_path.txt")).unwrap();
         assert!(!Path::new(prompt_path.trim()).exists());
     }
+}
+
+#[tokio::test]
+async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(
+        dir.path(),
+        "activity",
+        GrokSettings {
+            turn_timeout_ms: 5_000,
+            ..Default::default()
+        },
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+    let mut steps = Vec::new();
+    let mut summaries = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        match event {
+            SessionEvent::Activity {
+                step, turn_summary, ..
+            } => {
+                if let Some(step) = step {
+                    steps.push(step);
+                }
+                if let Some(summary) = turn_summary {
+                    summaries.push(summary);
+                }
+            }
+            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+    let serialized = serde_json::to_string(&steps).unwrap();
+    assert!(!serialized.contains("xai-secret123456"));
+    assert!(!serialized.contains("/tmp/mlt-secret/rpc"));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Thinking && s.summary == "Checking repo"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Command
+            && s.status == Some(ActivityStatus::Running)
+            && s.summary == "cargo test --locked XAI_API_KEY=[REDACTED]"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::File
+            && s.status == Some(ActivityStatus::Completed)
+            && s.summary == "src/dashboard.rs"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Tool && s.summary == "github_handoff"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Message && s.summary == "Modifications terminées"
+    }));
+    assert_eq!(summaries, vec!["Tour Grok réussi."]);
 }

@@ -32,3 +32,22 @@ export function connectDashboard({
     events?.close();
   };
 }
+
+export async function fetchIssueDetail(identifier, { fetchDetail = fetch, signal } = {}) {
+  try {
+    const response = await fetchDetail(`/api/v1/${encodeURIComponent(identifier)}`, { signal });
+    if (response.status === 404) {
+      return { ok: false, notFound: true };
+    }
+    if (!response.ok) {
+      return { ok: false, notFound: false };
+    }
+    const detail = await response.json();
+    return { ok: true, detail };
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      return { ok: false, aborted: true };
+    }
+    return { ok: false, notFound: false };
+  }
+}

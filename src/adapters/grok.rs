@@ -3,7 +3,10 @@ use crate::{
         github::publish::{PublicationSession, Publisher},
         publication, resolve_executable, terminate,
     },
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+    },
     workflow::{AgentKind, GrokSettings},
 };
 use serde_json::Value;
@@ -265,7 +268,7 @@ async fn exchange(
     let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let (stream, diagnostics) = tokio::join!(
-        read_stream(stdout, run.key, events),
+        read_stream(stdout, run.key, &run.cwd, events),
         read_diagnostics(stderr),
     );
     let status = child
@@ -470,6 +473,7 @@ async fn read_diagnostics(
 async fn read_stream(
     mut stdout: impl AsyncBufRead + Unpin,
     key: u64,
+    cwd: &Path,
     events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<(), Outcome> {
     let mut buffer = Vec::new();
@@ -498,18 +502,24 @@ async fn read_stream(
         match message["type"].as_str() {
             Some("system") => {
                 if message["subtype"].as_str() != Some("init") {
-                    let _ = events.send(SessionEvent::Activity { key });
+                    let _ = events.send(SessionEvent::activity(key));
                 }
             }
             Some("tool_call") => {
-                if message["subtype"].as_str() == Some("completed") {
+                let completed = message["subtype"].as_str() == Some("completed");
+                if completed {
                     for detail in tool_call_errors(&message["tool_call"]) {
                         blocked = blocked.max(blockage(detail).filter(|signal| {
                             matches!(signal, Blockage::Permission | Blockage::Authentication)
                         }));
                     }
                 }
-                let _ = events.send(SessionEvent::Activity { key });
+                let step = extract_tool_call_activity(&message["tool_call"], completed, cwd);
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step,
+                    turn_summary: None,
+                });
             }
             Some("result") if terminal.is_none() => {
                 for detail in result_errors(&message) {
@@ -517,11 +527,18 @@ async fn read_stream(
                 }
                 let is_error = message["is_error"].as_bool().unwrap_or(false);
                 let has_errors = result_errors(&message).next().is_some();
-                terminal = Some(match message["subtype"].as_str() {
-                    Some("success") if !is_error && !has_errors => Ok(()),
-                    _ => Err(Outcome::Transient("grok_result_failed")),
+                let ok = message["subtype"].as_str() == Some("success") && !is_error && !has_errors;
+                terminal = Some(if ok {
+                    Ok(())
+                } else {
+                    Err(Outcome::Transient("grok_result_failed"))
                 });
-                let _ = events.send(SessionEvent::Activity { key });
+                let (step, turn_summary) = extract_result_activity(&message, ok);
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step,
+                    turn_summary,
+                });
                 if let Some(usage) = token_usage(&message["usage"]) {
                     let _ = events.send(SessionEvent::Metrics {
                         key,
@@ -531,11 +548,16 @@ async fn read_stream(
                 }
             }
             Some("error") if terminal.is_none() => {
-                if let Some(text) = message["message"].as_str() {
+                let step = message["message"].as_str().and_then(|text| {
                     blocked = blocked.max(blockage(text));
-                }
+                    ActivityStep::new(ActivityKind::Lifecycle, text, Some(ActivityStatus::Failed))
+                });
                 terminal = Some(Err(Outcome::Transient("grok_result_failed")));
-                let _ = events.send(SessionEvent::Activity { key });
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step,
+                    turn_summary: None,
+                });
                 if let Some(usage) = token_usage(&message["usage"]) {
                     let _ = events.send(SessionEvent::Metrics {
                         key,
@@ -545,8 +567,13 @@ async fn read_stream(
                 }
             }
             Some("result") | None => return Err(Outcome::Permanent("grok_invalid_frame")),
-            Some(_) => {
-                let _ = events.send(SessionEvent::Activity { key });
+            Some(kind) => {
+                let step = extract_message_activity(kind, &message);
+                let _ = events.send(SessionEvent::Activity {
+                    key,
+                    step,
+                    turn_summary: None,
+                });
                 let usage = token_usage(&message["usage"])
                     .or_else(|| token_usage(&message["message"]["usage"]));
                 if let Some(step) = usage {
@@ -565,6 +592,101 @@ async fn read_stream(
     }
     terminal.ok_or(Outcome::Transient("grok_missing_result"))??;
     Ok(())
+}
+
+fn extract_tool_call_activity(
+    tool_call: &Value,
+    completed: bool,
+    cwd: &Path,
+) -> Option<ActivityStep> {
+    let failed = completed
+        && (tool_call_errors(tool_call).next().is_some()
+            || !tool_call["shellToolCall"]["result"]["failure"].is_null()
+            || !tool_call["editToolCall"]["result"]["error"].is_null()
+            || !tool_call["writeToolCall"]["result"]["error"].is_null());
+    let status = if !completed {
+        ActivityStatus::Running
+    } else if failed {
+        ActivityStatus::Failed
+    } else {
+        ActivityStatus::Completed
+    };
+
+    if let Some(cmd) = tool_call["shellToolCall"]["args"]["command"].as_str() {
+        if let Some(pub_tool) = extract_agent_tool_name(cmd) {
+            return ActivityStep::new(ActivityKind::Tool, pub_tool, Some(status));
+        }
+        return ActivityStep::new(ActivityKind::Command, cmd, Some(status));
+    }
+    for key in [
+        "readToolCall",
+        "editToolCall",
+        "writeToolCall",
+        "patchToolCall",
+        "deleteToolCall",
+    ] {
+        let args = &tool_call[key]["args"];
+        if let Some(raw_path) = args["path"]
+            .as_str()
+            .or_else(|| args["filePath"].as_str())
+            .or_else(|| args["file_path"].as_str())
+            && let Some(rel) = relative_path_summary(raw_path, Some(cwd))
+        {
+            return ActivityStep::new(ActivityKind::File, &rel, Some(status));
+        }
+    }
+    if let Some(name) = tool_call["function"]["name"]
+        .as_str()
+        .or_else(|| tool_call["name"].as_str())
+    {
+        return ActivityStep::new(ActivityKind::Tool, name, Some(status));
+    }
+    None
+}
+
+fn extract_message_activity(kind: &str, message: &Value) -> Option<ActivityStep> {
+    match kind {
+        "thinking" => {
+            let text = message["text"].as_str().unwrap_or("Réflexion");
+            ActivityStep::new(ActivityKind::Thinking, text, Some(ActivityStatus::Running))
+        }
+        "assistant" => {
+            let text = message["message"]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .or_else(|| message["text"].as_str().map(str::to_owned))?;
+            ActivityStep::new(ActivityKind::Message, &text, Some(ActivityStatus::Completed))
+        }
+        _ => None,
+    }
+}
+
+fn extract_result_activity(message: &Value, ok: bool) -> (Option<ActivityStep>, Option<String>) {
+    let status = if ok {
+        ActivityStatus::Completed
+    } else {
+        ActivityStatus::Failed
+    };
+    if let Some(text) = message["result"].as_str().filter(|s| !s.trim().is_empty()) {
+        let step = ActivityStep::new(ActivityKind::Message, text, Some(status));
+        let summary = sanitize_turn_summary(text);
+        return (step, summary);
+    }
+    if !ok
+        && let Some(err) = result_errors(message).next()
+    {
+        return (
+            ActivityStep::new(ActivityKind::Lifecycle, err, Some(ActivityStatus::Failed)),
+            None,
+        );
+    }
+    (None, None)
 }
 
 fn tool_call_errors(tool_call: &Value) -> impl Iterator<Item = &str> {

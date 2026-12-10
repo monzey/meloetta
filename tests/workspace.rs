@@ -1,6 +1,6 @@
 use meloetta::{
     tracker::Ticket,
-    workspace::{Workspaces, key},
+    workspace::{MAX_GIT_COMMITS, MAX_GIT_FILES, Workspaces, key},
 };
 use std::{
     ffi::OsStr,
@@ -15,6 +15,8 @@ use tokio::{process::Command as AsyncCommand, sync::watch, time};
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
         .output()
         .unwrap();
@@ -283,4 +285,177 @@ async fn refuses_symlinks_and_leaves_no_ready_copy_after_clone_failure() {
     std::fs::rename(&source, dir.path().join("moved")).unwrap();
     assert!(workspaces.prepare(&ticket, &mut stop).await.is_err());
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+fn git_commit(path: &Path, message: &str) {
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[tokio::test]
+async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cleaned_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    fs::write(source.join("tracked.txt"), "line1\nline2\n").unwrap();
+    fs::write(source.join("removed.txt"), "bye\n").unwrap();
+    git(&source, &["add", "tracked.txt", "removed.txt"]);
+    git_commit(&source, "seed files");
+
+    let root = dir.path().join("copies");
+    let workspaces = Workspaces::new(&root, &source).unwrap();
+    let ticket = Ticket {
+        id: "40".into(),
+        identifier: "GH-40".into(),
+        ..Ticket::default()
+    };
+
+    // Absent copy returns None without error
+    assert!(workspaces.git_overview(&ticket.id, &ticket.identifier).await.is_none());
+
+    let (_tx, mut stop) = watch::channel(false);
+    let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+
+    // Create a local branch and 2 commits ahead of origin/HEAD
+    git(&copy, &["checkout", "-qb", "meloetta/GH-40"]);
+    fs::write(copy.join("ahead1.txt"), "one\n").unwrap();
+    git(&copy, &["add", "ahead1.txt"]);
+    git_commit(&copy, "feat: first local commit");
+    fs::write(copy.join("ahead2.txt"), "two\n").unwrap();
+    git(&copy, &["add", "ahead2.txt"]);
+    git_commit(&copy, "fix: second local commit");
+
+    // Make working tree changes (modified, added, deleted, untracked)
+    fs::write(copy.join("tracked.txt"), "line1\nchanged\nextra\n").unwrap();
+    fs::write(copy.join("staged.txt"), "new staged\n").unwrap();
+    git(&copy, &["add", "staged.txt"]);
+    fs::remove_file(copy.join("removed.txt")).unwrap();
+    fs::write(copy.join("untracked.txt"), "untracked\n").unwrap();
+
+    // Plant an executable hook and repo-local fsmonitor/diff config AFTER setup
+    // to verify git_overview never executes repository hooks or external helpers.
+    let hook_marker = dir.path().join("hook-ran");
+    let hook = copy.join(".git/hooks/fsmonitor-watchman");
+    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &copy,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'", hook_marker.display()),
+        ],
+    );
+    git(
+        &copy,
+        &[
+            "config",
+            "diff.external",
+            &format!("touch '{}'", hook_marker.display()),
+        ],
+    );
+
+    let overview = workspaces
+        .git_overview(&ticket.id, &ticket.identifier)
+        .await
+        .expect("git overview for prepared copy");
+    assert_eq!(overview.branch.as_deref(), Some("meloetta/GH-40"));
+    assert_eq!(overview.head_sha.len(), 40);
+    assert!(!overview.head_short_sha.is_empty());
+    assert!(overview.base_ref.is_some());
+    assert_eq!(overview.commits_ahead_total, 2);
+    assert_eq!(overview.commits_ahead.len(), 2);
+    assert_eq!(overview.commits_ahead[0].subject, "fix: second local commit");
+    assert_eq!(overview.commits_ahead[1].subject, "feat: first local commit");
+    assert!(overview.dirty);
+    assert_eq!(overview.files_total, 4);
+    for file in &overview.files {
+        assert!(!file.path.starts_with('/'), "must be relative: {}", file.path);
+        assert!(!file.path.contains(".."), "must stay in copy: {}", file.path);
+    }
+    let find_file = |name: &str| overview.files.iter().find(|f| f.path == name).unwrap();
+    assert_eq!(find_file("tracked.txt").status, "modified");
+    assert_eq!(find_file("tracked.txt").additions, Some(2));
+    assert_eq!(find_file("tracked.txt").deletions, Some(1));
+    assert_eq!(find_file("staged.txt").status, "added");
+    assert_eq!(find_file("removed.txt").status, "deleted");
+    assert_eq!(find_file("untracked.txt").status, "untracked");
+    assert!(!hook_marker.exists());
+    assert!(!copy.join(".git/index.lock").exists());
+
+    // Wrong owner returns None
+    assert!(workspaces.git_overview("other-id", &ticket.identifier).await.is_none());
+
+    // Detached HEAD reports branch: None while keeping SHA
+    git(
+        &copy,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "checkout",
+            "--detach",
+            "-q",
+            "HEAD",
+        ],
+    );
+    let detached = workspaces
+        .git_overview(&ticket.id, &ticket.identifier)
+        .await
+        .unwrap();
+    assert_eq!(detached.branch, None);
+    assert_eq!(detached.head_sha, overview.head_sha);
+    assert!(!hook_marker.exists());
+
+    // Cleaned copy returns None
+    workspaces.cleanup(&ticket).unwrap();
+    assert!(workspaces.git_overview(&ticket.id, &ticket.identifier).await.is_none());
+}
+
+#[tokio::test]
+async fn git_overview_bounds_commits_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let workspaces = Workspaces::new(&root, &source).unwrap();
+    let ticket = Ticket {
+        id: "41".into(),
+        identifier: "GH-41".into(),
+        ..Ticket::default()
+    };
+    let (_tx, mut stop) = watch::channel(false);
+    let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+
+    for i in 0..(MAX_GIT_COMMITS + 5) {
+        let name = format!("commit_{i:02}.txt");
+        fs::write(copy.join(&name), format!("{i}\n")).unwrap();
+        git(&copy, &["add", &name]);
+        git_commit(&copy, &format!("commit #{i}"));
+    }
+    for i in 0..(MAX_GIT_FILES + 5) {
+        fs::write(copy.join(format!("dirty_{i:02}.txt")), "x\n").unwrap();
+    }
+
+    let overview = workspaces
+        .git_overview(&ticket.id, &ticket.identifier)
+        .await
+        .unwrap();
+    assert_eq!(overview.commits_ahead.len(), MAX_GIT_COMMITS);
+    assert_eq!(overview.commits_ahead_total, MAX_GIT_COMMITS + 5);
+    assert_eq!(overview.files.len(), MAX_GIT_FILES);
+    assert_eq!(overview.files_total, MAX_GIT_FILES + 5);
 }

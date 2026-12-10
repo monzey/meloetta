@@ -1,6 +1,6 @@
 use meloetta::{
     adapters::antigravity::Antigravity,
-    agent::{Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
     tracker::Ticket,
     workflow::{AntigravitySettings, Workflow},
 };
@@ -79,7 +79,7 @@ async fn sends_rendered_prompt_and_runs_without_secrets_or_usage() {
     let mut activity = 0;
     while let Some(event) = receiver.recv().await {
         match event {
-            SessionEvent::Activity { key: 7 } => activity += 1,
+            SessionEvent::Activity { key: 7, .. } => activity += 1,
             SessionEvent::TurnCompleted { key: 7, reply } => reply.send(Ok(())).unwrap(),
             _ => panic!("unexpected session event"),
         }
@@ -134,7 +134,7 @@ async fn reports_partial_step_usage_and_terminal_totals() {
                     rate_limits: None,
                 } => reported.push((input_tokens, output_tokens, total_tokens)),
                 SessionEvent::TurnCompleted { key: 7, reply } => reply.send(Ok(())).unwrap(),
-                SessionEvent::Started { key: 7, .. } | SessionEvent::Activity { key: 7 } => {}
+                SessionEvent::Started { key: 7, .. } | SessionEvent::Activity { key: 7, .. } => {}
                 _ => panic!("unexpected session event"),
             }
         }
@@ -268,4 +268,79 @@ async fn cancellation_and_timeout_stop_the_process_group() {
         assert!(dir.path().join("stopped.txt").exists());
         assert_ne!(unsafe { libc::kill(worker, 0) }, 0);
     }
+}
+
+#[tokio::test]
+async fn extracts_normalized_activity_and_final_summary_from_stream_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "activity", 5_000);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+    let mut steps = Vec::new();
+    let mut summaries = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        match event {
+            SessionEvent::Activity {
+                step, turn_summary, ..
+            } => {
+                if let Some(step) = step {
+                    steps.push(step);
+                }
+                if let Some(summary) = turn_summary {
+                    summaries.push(summary);
+                }
+            }
+            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+    let serialized = serde_json::to_string(&steps).unwrap();
+    assert!(!serialized.contains("ghp_1234567890abcdef"));
+    assert!(!serialized.contains("RAW_STDOUT_LEAK"));
+    assert!(!serialized.contains("/tmp/mlt-secret/rpc"));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Command
+            && s.status == Some(ActivityStatus::Running)
+            && s.summary == "cargo test --locked TOKEN=[REDACTED]"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::File
+            && s.status == Some(ActivityStatus::Completed)
+            && s.summary == "src/orchestrator.rs"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Tool
+            && s.status == Some(ActivityStatus::Running)
+            && s.summary == "github_publish"
+    }));
+    assert!(steps.iter().any(|s| {
+        s.kind == ActivityKind::Thinking && s.summary == "Vérification du diff"
+    }));
+    assert_eq!(summaries, vec!["Correctif appliqué et vérifié."]);
+
+    let err_dir = tempfile::tempdir().unwrap();
+    let err_agent = fake(err_dir.path(), "tool_denied", 5_000);
+    let (_stop2, cancel2) = watch::channel(false);
+    let (events2, mut receiver2) = mpsc::unbounded_channel();
+    let err_session = tokio::spawn(err_agent.run(run(err_dir.path()), cancel2, events2));
+    let mut err_steps = Vec::new();
+    while let Some(event) = receiver2.recv().await {
+        if let SessionEvent::Activity {
+            step: Some(step), ..
+        } = event
+        {
+            err_steps.push(step);
+        }
+    }
+    assert_eq!(
+        err_session.await.unwrap(),
+        Outcome::Permanent("antigravity_permission_denied")
+    );
+    assert!(err_steps.iter().any(|s| {
+        s.kind == ActivityKind::Tool
+            && s.status == Some(ActivityStatus::Failed)
+            && s.summary == "PERMISSION_DENIED"
+    }));
 }

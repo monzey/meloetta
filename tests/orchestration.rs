@@ -11,7 +11,7 @@ use meloetta::{
     },
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker},
-    workflow::{AgentKind, CodexSettings, GitHubPublishSettings, GitHubReviewSettings, Workflow},
+    workflow::{AgentKind, CodexSettings, Workflow},
     workspace::Workspaces,
 };
 use serde_json::{Value, json};
@@ -1330,7 +1330,7 @@ async fn stall_is_postponed_only_by_activity_from_the_current_attempt() {
     step(150).await;
     first
         .events
-        .send(SessionEvent::Activity { key: first.run.key })
+        .send(SessionEvent::activity(first.run.key))
         .unwrap();
     step(0).await;
     step(150).await;
@@ -1339,9 +1339,7 @@ async fn stall_is_postponed_only_by_activity_from_the_current_attempt() {
     step(50).await;
     first
         .events
-        .send(SessionEvent::Activity {
-            key: first.run.key + 1,
-        })
+        .send(SessionEvent::activity(first.run.key + 1))
         .unwrap();
     step(0).await;
     step(50).await;
@@ -1969,7 +1967,7 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
     std::fs::write(copy.join("sample.txt"), "preserved").unwrap();
     first
         .events
-        .send(SessionEvent::Activity { key: first.run.key })
+        .send(SessionEvent::activity(first.run.key))
         .unwrap();
     step(60).await;
     let snapshot = dashboard_json(&router, "/api/v1/state").await;
@@ -2104,9 +2102,7 @@ async fn grok_quota_failover_records_metrics_logs_and_local_handoff() {
     assert_eq!(second.run.cwd, first.run.cwd);
     second
         .events
-        .send(SessionEvent::Activity {
-            key: second.run.key,
-        })
+        .send(SessionEvent::activity(second.run.key))
         .unwrap();
     second
         .events
@@ -2282,5 +2278,140 @@ async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
     let second = fixture.launch().await;
     assert_eq!(second.run.agent_kind, AgentKind::Grok);
     second.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_exposes_title_live_activity_lifecycle_turn_summary_and_git_overview() {
+    use meloetta::agent::{ActivityKind, ActivityStatus, ActivityStep};
+
+    let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+    let tracker = FakeTracker::default();
+    let mut issue = ticket("GH-40", 1);
+    issue.title = "Afficher le fil d'activité en direct".into();
+    tracker.0.lock().unwrap().tickets = vec![issue.clone()];
+    let (launches, pending) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches,
+            announce_session: true,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, pending, runner);
+
+    let launch = fixture.launch().await;
+    let copy = launch.run.cwd.clone();
+    // Create a local commit and dirty file in the workspace
+    std::fs::write(copy.join("work.txt"), "hello\n").unwrap();
+    let status = std::process::Command::new("git")
+        .current_dir(&copy)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "add",
+            "work.txt",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = std::process::Command::new("git")
+        .current_dir(&copy)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "feat: live activity",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(copy.join("notes.txt"), "dirty\n").unwrap();
+
+    launch
+        .events
+        .send(SessionEvent::activity_step(
+            launch.run.key,
+            ActivityStep::new(
+                ActivityKind::Command,
+                "cargo test --locked",
+                Some(ActivityStatus::Running),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    launch
+        .events
+        .send(SessionEvent::activity_summary(
+            launch.run.key,
+            ActivityStep::new(
+                ActivityKind::Message,
+                "Tests passés",
+                Some(ActivityStatus::Completed),
+            ),
+            "Compte rendu complet du tour.".into(),
+        ))
+        .unwrap();
+    step(0).await;
+
+    let state = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(
+        state["running"][0]["issue_title"],
+        "Afficher le fil d'activité en direct"
+    );
+    assert_eq!(state["running"][0]["current_activity"]["kind"], "message");
+    assert_eq!(
+        state["running"][0]["current_activity"]["summary"],
+        "Tests passés"
+    );
+
+    let detail = dashboard_json(&router, "/api/v1/GH-40").await;
+    assert_eq!(detail["issue_title"], "Afficher le fil d'activité en direct");
+    assert_eq!(detail["last_turn_summary"], "Compte rendu complet du tour.");
+    let timeline = detail["activity"].as_array().unwrap();
+    assert!(timeline.iter().any(|step| {
+        step["kind"] == "lifecycle"
+            && step["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("Tentative lancée (Codex)"))
+    }));
+    assert!(timeline.iter().any(|step| {
+        step["kind"] == "command" && step["summary"] == "cargo test --locked"
+    }));
+    assert_eq!(detail["git"]["commits_ahead_total"], 1);
+    assert_eq!(
+        detail["git"]["commits_ahead"][0]["subject"],
+        "feat: live activity"
+    );
+    assert_eq!(detail["git"]["files_total"], 1);
+    assert_eq!(detail["git"]["files"][0]["path"], "notes.txt");
+    assert_eq!(detail["git"]["files"][0]["status"], "untracked");
+
+    // Clean up workspace (terminal withdrawal) and verify GET /api/v1/GH-40 returns git: null with 200 OK
+    fixture.tracker.0.lock().unwrap().tickets = vec![Ticket {
+        state: "closed".into(),
+        dispatchable: false,
+        ..issue
+    }];
+    step(100).await;
+    launch.finish.send(Outcome::Cancelled).unwrap();
+    step(0).await;
+
+    let after_cleanup = dashboard_json(&router, "/api/v1/GH-40").await;
+    assert_eq!(after_cleanup["git"], Value::Null);
+    assert_eq!(after_cleanup["last_event"]["event"], "withdrawn");
     fixture.stop().await;
 }

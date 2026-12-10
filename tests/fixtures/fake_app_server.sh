@@ -46,6 +46,15 @@ if [ "${1:-}" = metrics ]; then
         '{"method":"codex/event/token_count","params":{"msg":{"info":{"last_token_usage":{"input_tokens":99}},"rate_limits":null}}}' \
         '{"method":"item/completed","params":{"usage":{"input_tokens":99}}}'
 fi
+if [ "${1:-}" = activity ]; then
+    printf '%s\n' \
+        '{"method":"item/started","params":{"item":{"type":"commandExecution","command":["cargo","test","--locked","MELOETTA_TOKEN=ghp_1234567890abcdef"]}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"cargo test --locked","exitCode":0,"aggregatedOutput":"RAW_COMMAND_OUTPUT_DO_NOT_EXPOSE"}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"fileChange","status":"completed","changes":[{"path":"'"$PWD"'/src/orchestrator.rs","diff":"RAW_DIFF_DO_NOT_EXPOSE"}]}}}' \
+        '{"method":"item/started","params":{"item":{"type":"mcpToolCall","server":"github","tool":"search","arguments":{"secret":"RAW_TOOL_ARG"}}}}' \
+        '{"method":"item/started","params":{"item":{"type":"reasoning","summary":["Analyse des tests"]}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"Implémentation terminée avec succès.\nTests verts."}}}'
+fi
 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
 turn_number=1
 while IFS= read -r message; do
