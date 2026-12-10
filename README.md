@@ -71,6 +71,19 @@ authentifie l’agent.
    résolue depuis le répertoire courant. Les deux chemins acceptent `~` en tête
    et les références d’environnement `$VAR`.
 
+`agent.max_concurrent_agents` fixe le plafond global des tentatives simultanées.
+Il accepte un entier strictement positif et vaut 10 par défaut. Le workflow du
+dépôt fixe ce plafond à 1. `agent.max_concurrent_agents_by_state` permet de
+fixer un plafond par état, par exemple `{open: 2}` pour les tickets GitHub
+ouverts. Les clés ignorent la casse et les espaces aux extrémités. Les entrées
+invalides sont ignorées et la plus petite valeur valide départage les clés
+équivalentes. Un état sans plafond propre utilise le plafond global.
+
+Les premiers lancements et les relances doivent disposer d’un créneau aux deux
+plafonds. Meloetta compte les tentatives selon leur dernier état réconcilié,
+jusqu’à leur fin effective. Une baisse de plafond peut retarder les admissions
+pendant que les tentatives en cours se poursuivent.
+
 `agent.max_turns` fixe le nombre maximal de tours Codex par tentative. Il accepte
 un entier strictement positif et vaut 20 par défaut. Le workflow du dépôt fixe
 explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le ticket.
