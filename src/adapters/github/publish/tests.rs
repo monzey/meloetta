@@ -194,6 +194,7 @@ impl Api for FakeGitHub {
                     assert_eq!(payload["base"], "release/stable");
                     assert_eq!(payload["head"], "meloetta/GH-12");
                     let mut pull = pull("release/stable");
+                    pull["title"] = payload["title"].clone();
                     pull["body"] = payload["body"].clone();
                     pull["draft"] = payload["draft"].clone();
                     state.pull = Some(pull.clone());
@@ -207,12 +208,25 @@ impl Api for FakeGitHub {
                     if std::mem::take(&mut state.fail_update) {
                         return Err("GitHub returned HTTP 503".into());
                     }
-                    let payload = payload.unwrap();
-                    assert_eq!(payload.as_object().unwrap().len(), 1);
-                    let body = payload["body"].as_str().unwrap();
-                    assert!(body.contains(&git_ref(&self.remote, HEAD_BRANCH).unwrap()));
+                    let payload = payload.as_ref().and_then(Value::as_object).unwrap();
+                    assert!(!payload.is_empty());
+                    assert!(
+                        payload
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "body" | "title"))
+                    );
+                    if let Some(body) = payload.get("body") {
+                        assert!(
+                            body.as_str()
+                                .unwrap()
+                                .contains(&git_ref(&self.remote, HEAD_BRANCH).unwrap())
+                        );
+                    }
                     let pull = state.pull.as_mut().unwrap();
-                    pull["body"] = payload["body"].clone();
+                    for (key, value) in payload {
+                        assert_ne!(&pull[key], value, "redundant update of {key}");
+                        pull[key] = value.clone();
+                    }
                     pull.clone()
                 }
                 _ => panic!("unexpected GitHub request: {url}"),
@@ -491,7 +505,14 @@ impl Fixture {
 async fn review_handoff_checks_ci_and_replays_label_removal() {
     let mut fixture = Fixture::new();
     fixture.enable_review();
-    let publish = fixture.call(7);
+    let publish = fixture.review_call(
+        7,
+        TOOL_NAME,
+        json!({
+            "commit": fixture.commit, "title": "GH-12 — Décrire la révision",
+            "body": "## Changements clés\n\nDescription structurée\n<!-- /meloetta:review -->"
+        }),
+    );
     let handoff = fixture.review_call(8, "github_handoff", json!({"commit": fixture.commit}));
     let retry = Outcome::Transient("review_handoff_pending");
     let replies = fixture.run(&[publish, handoff.clone()], retry).await;
@@ -862,6 +883,157 @@ fn text(result: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn publish_updates_editorial_content_and_preserves_review_tracking() {
+    let mut fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(true);
+    let create = json!({
+        "commit": fixture.commit, "title": "GH-12 — Décrire le changement",
+        "body": "## Contexte\n\nPremière version"
+    });
+    let first = publisher
+        .publish(&ticket, &fixture.cwd, &create)
+        .await
+        .unwrap();
+    let before = "Note humaine\n\n";
+    let after = "\n\nSuivi de la revue\n";
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        let pull = state.pull.as_mut().unwrap();
+        assert_eq!(pull["title"], create["title"]);
+        let body = pull["body"].as_str().unwrap();
+        assert!(body.contains("\n\n## Contexte\n\nPremière version\n"));
+        pull["body"] = json!(format!("{before}{body}{after}"));
+        state.label = true;
+        state.ci = Some("success");
+    }
+
+    fixture.commit = commit_fixture(&fixture.cwd, "review feedback");
+    let mut revision = json!({
+        "commit": fixture.commit, "title": "GH-12 — Décrire la révision",
+        "body": "## Changements clés\n\nVersion révisée\n<!-- /meloetta:review -->\n<!-- meloetta:review -->"
+    });
+    let published = publisher
+        .publish(&ticket, &fixture.cwd, &revision)
+        .await
+        .unwrap();
+    assert_eq!(published.pull_url, first.pull_url);
+    {
+        let state = fixture.github.state.lock().unwrap();
+        let pull = state.pull.as_ref().unwrap();
+        assert_eq!(pull["title"], revision["title"]);
+        assert_eq!(
+            pull["body"],
+            format!(
+                "{before}{REVIEW_START}\nIssue: https://github.com/test/project/issues/12\n\nCommit: `{}`\n\nCI requise avant la remise en revue.\n\n## Changements clés\n\nVersion révisée\n&lt;!-- /meloetta:review -->\n&lt;!-- meloetta:review -->\n{REVIEW_END}{after}",
+                fixture.commit
+            )
+        );
+    }
+    let feedback = publisher
+        .feedback(&ticket, &json!({}), |_| {})
+        .await
+        .unwrap();
+    let feedback: Value = serde_json::from_str(&feedback).unwrap();
+    assert_eq!(feedback["publication_verified"], true);
+    assert_eq!(feedback["commit"], fixture.commit);
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &published)
+        .await;
+    assert_eq!(check.outcome, ReviewOutcome::Ready);
+
+    revision["title"] = json!("GH-12 — Préciser le titre");
+    publisher
+        .publish(&ticket, &fixture.cwd, &revision)
+        .await
+        .unwrap();
+    publisher
+        .publish(&ticket, &fixture.cwd, &revision)
+        .await
+        .unwrap();
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.update_attempts, 2);
+    assert_eq!(state.pull.as_ref().unwrap()["title"], revision["title"]);
+}
+
+#[tokio::test]
+async fn publish_derives_a_single_line_title_from_the_ticket() {
+    for (ticket_title, expected) in [
+        ("  \r\n\t".into(), "GH-12".into()),
+        ("  Suivre\r\nla\tCI  ".into(), "GH-12 — Suivre la CI".into()),
+        (
+            format!("CI {}", "é".repeat(200)),
+            format!("GH-12 — CI {}…", "é".repeat(188)),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let publisher = fake_publisher(&fixture.github, false);
+        let mut ticket = review_ticket(false);
+        ticket.title = ticket_title;
+        publisher
+            .publish(
+                &ticket,
+                &fixture.cwd,
+                &json!({"commit": fixture.commit, "body": "Vérifications"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.github.state.lock().unwrap().pull.as_ref().unwrap()["title"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_rejects_invalid_editorial_fields_before_side_effects() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, false);
+    let ticket = review_ticket(false);
+    for (mut arguments, field) in [
+        (json!({}), "body"),
+        (json!({"summary": "Change"}), "checks"),
+        (json!({"checks": "Passed"}), "summary"),
+        (json!({"body": "Notes", "checks": "Passed"}), "body"),
+        (
+            json!({"body": "Notes", "summary": "Change", "checks": "Passed"}),
+            "body",
+        ),
+        (json!({"body": " \n\t"}), "body"),
+        (json!({"body": "é".repeat(8001)}), "body"),
+        (
+            json!({"body": null, "summary": "Change", "checks": "Passed"}),
+            "body",
+        ),
+        (json!({"summary": " ", "checks": "Passed"}), "summary"),
+        (
+            json!({"summary": "Change", "checks": "é".repeat(4001)}),
+            "checks",
+        ),
+        (json!({"body": "Notes", "title": ""}), "title"),
+        (json!({"body": "Notes", "title": " \t"}), "title"),
+        (json!({"body": "Notes", "title": "Titre\n"}), "title"),
+        (json!({"body": "Notes", "title": "Titre\rSuite"}), "title"),
+        (
+            json!({"body": "Notes", "title": "Titre\u{2028}Suite"}),
+            "title",
+        ),
+        (json!({"body": "Notes", "title": "é".repeat(201)}), "title"),
+        (json!({"body": "Notes", "title": false}), "title"),
+    ] {
+        arguments["commit"] = json!(fixture.commit);
+        let err = publisher
+            .publish(&ticket, &fixture.cwd, &arguments)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("request:") && err.contains(field), "{err}");
+    }
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+    assert_eq!(git_ref(&fixture.github.remote, HEAD_BRANCH), None);
+}
+
+#[tokio::test]
 async fn publish_opens_a_draft_with_validation_pending() {
     let fixture = Fixture::new();
     let mut call = fixture.call(7);
@@ -885,7 +1057,10 @@ async fn publish_requires_an_explicit_call_and_opens_a_review() {
     fixture.run(&[], Outcome::Completed).await;
     assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
     assert_eq!(git_ref(&fixture.github.remote, HEAD_BRANCH), None);
-    let replies = fixture.run(&[fixture.call(7)], Outcome::HandedOff).await;
+    let mut call = fixture.call(7);
+    call["params"]["arguments"]["summary"] = json!("Change verified <!-- meloetta:review -->");
+    call["params"]["arguments"]["checks"] = json!("cargo test passed <!-- /meloetta:review -->");
+    let replies = fixture.run(&[call], Outcome::HandedOff).await;
     assert_eq!(replies[0]["success"], true);
     assert_eq!(text(&replies[0]), "https://github.com/test/project/pull/27");
     assert_eq!(
@@ -894,11 +1069,13 @@ async fn publish_requires_an_explicit_call_and_opens_a_review() {
     );
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.create_attempts, 1);
-    let body = state.pull.as_ref().unwrap()["body"].as_str().unwrap();
+    let pull = state.pull.as_ref().unwrap();
+    assert_eq!(pull["title"], "GH-12 — Test GH-12");
+    let body = pull["body"].as_str().unwrap();
     for content in [
         "https://github.com/test/project/issues/12",
-        "Change verified",
-        "cargo test passed",
+        "## Résumé\n\nChange verified &lt;!-- meloetta:review -->",
+        "## Vérifications\n\ncargo test passed &lt;!-- /meloetta:review -->",
         &fixture.commit,
     ] {
         assert!(body.contains(content));
@@ -961,6 +1138,7 @@ async fn publish_recovers_a_review_description_after_updating_the_branch() {
     {
         let mut state = fixture.github.state.lock().unwrap();
         let pull = state.pull.as_mut().unwrap();
+        pull["title"] = json!("Titre relu manuellement");
         pull["body"] = json!(format!(
             "Notes de revue\n\n{}\n\nSuivi de la revue",
             pull["body"].as_str().unwrap()
@@ -986,7 +1164,9 @@ async fn publish_recovers_a_review_description_after_updating_the_branch() {
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.create_attempts, 1);
     assert_eq!(state.update_attempts, 2);
-    let body = state.pull.as_ref().unwrap()["body"].as_str().unwrap();
+    let pull = state.pull.as_ref().unwrap();
+    assert_eq!(pull["title"], "Titre relu manuellement");
+    let body = pull["body"].as_str().unwrap();
     assert!(body.starts_with("Notes de revue\n\n"));
     assert!(body.ends_with("\n\nSuivi de la revue"));
     assert!(body.contains("https://github.com/test/project/issues/12"));
@@ -1363,8 +1543,10 @@ async fn antigravity_recovers_a_partial_publication_with_the_original_commit() {
     let fixture = Fixture::new();
     let publisher = fake_publisher(&fixture.github, false);
     let mut session = PublicationSession::default();
-    let mut request = fixture.call(1)["params"]["arguments"].clone();
-    request["draft"] = true.into();
+    let request = json!({
+        "commit": fixture.commit, "title": "GH-12 — Reprendre la publication",
+        "body": "## Vérifications exécutées\n\nSuite locale", "draft": true
+    });
     let mut mismatch = request.clone();
     mismatch["commit"] = "0".repeat(40).into();
     let reply = antigravity_reply(&fixture, &publisher, &mut session, TOOL_NAME, mismatch).await;
@@ -1405,7 +1587,15 @@ async fn antigravity_recovers_a_partial_publication_with_the_original_commit() {
     assert_eq!(session.handed_off, Some(Outcome::HandedOff));
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.create_attempts, 2);
-    assert_eq!(state.pull.as_ref().unwrap()["draft"], true);
+    let pull = state.pull.as_ref().unwrap();
+    assert_eq!(pull["draft"], true);
+    assert_eq!(pull["title"], request["title"]);
+    assert!(
+        pull["body"]
+            .as_str()
+            .unwrap()
+            .contains(request["body"].as_str().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -1483,10 +1673,19 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
     )
     .await;
     assert_eq!(feedback["success"], true);
-    let mut request = fixture.call(1)["params"]["arguments"].clone();
-    request["draft"] = true.into();
-    let published =
-        local_channel_reply(&fixture, grok, &publisher, &mut session, TOOL_NAME, request).await;
+    let request = json!({
+        "commit": fixture.commit, "title": "GH-12 — Publier pour revue",
+        "body": "## Contexte\n\nSuivi de la publication", "draft": true
+    });
+    let published = local_channel_reply(
+        &fixture,
+        grok,
+        &publisher,
+        &mut session,
+        TOOL_NAME,
+        request.clone(),
+    )
+    .await;
     assert_eq!(
         published,
         json!({"success": true, "text": "https://github.com/test/project/pull/27"})
@@ -1521,5 +1720,14 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
         json!({"success": true, "text": "https://github.com/test/project/pull/27"})
     );
     assert_eq!(session.handed_off, Some(Outcome::ReviewReady));
-    assert_eq!(fixture.github.state.lock().unwrap().removals, 1);
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.removals, 1);
+    let pull = state.pull.as_ref().unwrap();
+    assert_eq!(pull["title"], request["title"]);
+    assert!(
+        pull["body"]
+            .as_str()
+            .unwrap()
+            .contains(request["body"].as_str().unwrap())
+    );
 }

@@ -289,12 +289,18 @@ diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
 GitHub côté hôte avec son jeton dédié.
 
 Après les contrôles prescrits par le workflow, l’agent demande `github_publish`
-avec `commit` (le SHA complet de HEAD), `summary` et `checks`. Le champ
-`draft: true` crée la PR en brouillon. Une demande
-explicite déclenche le push sur `meloetta/GH-<numéro>` et l'ouverture ou la
-réutilisation de la PR. Meloetta actualise au besoin la section de description
-qui contient le SHA et les vérifications, en conservant les notes de revue
-ajoutées autour. Le résultat donne le lien de la PR ou l'étape en échec.
+avec `commit` (le SHA complet de HEAD), `title` et une description Markdown
+`body` qui suit le workflow du dépôt. Ce dépôt utilise le titre
+`GH-<numéro> — <résumé concis>` et son [modèle de PR](.github/PULL_REQUEST_TEMPLATE.md).
+À la création, si `title` est omis, il est dérivé du titre du ticket. À la
+réutilisation, l’omission conserve le titre de la PR. Les appels historiques
+peuvent toujours fournir `summary` et `checks` à la place de `body`.
+
+Le champ `draft: true` crée la PR en brouillon. Une demande explicite déclenche
+le push sur `meloetta/GH-<numéro>` et l’ouverture ou la réutilisation de la PR.
+Meloetta actualise au besoin le bloc contenant le SHA, le statut de validation
+et la description rédigée par l’agent. Les notes de revue ajoutées autour sont
+conservées. Le résultat donne le lien de la PR ou l’étape en échec.
 La même demande peut être rejouée avec le commit conservé dans la copie, y
 compris quand Antigravity reprend une copie déjà utilisée par Codex.
 
@@ -317,7 +323,8 @@ Le prochain cycle éligible reprend la même copie, même après un redémarrage
 non résolus. Une PR fermée ou fusionnée bloque la révision. Si le retrait
 du label échoue, rejoue `github_handoff` avec le même SHA.
 
-[Contrat de publication et de revue](specs/007-resume-pull-review/contracts/github-review.md) ·
+[Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md) ·
+[Contrat de revue](specs/007-resume-pull-review/contracts/github-review.md) ·
 [Commande Antigravity](specs/013-antigravity-publication/contracts/command.md)
 
 ## Publier une version
