@@ -1,12 +1,29 @@
-use meloetta::{adapters::github::GitHub, tracker::Tracker};
+use meloetta::{
+    adapters::github::GitHub,
+    tracker::{Routing, Tracker},
+};
+use std::sync::LazyLock;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 
 const ISSUE: &str = r#"{"id":11,"number":2,"title":"fixture","state":"open","body":"change","labels":[{"name":" MELOETTA "}]}"#;
+const OPEN_BLOCKER: &str = r#"{"id":22,"number":4,"state":"open","repository_url":"https://api.github.com/repos/test/repo"}"#;
+const OTHER_BLOCKER: &str = r#"{"id":33,"number":4,"state":"CLOSED","repository_url":"https://api.github.com/repos/other/project"}"#;
 const CLOSED_ISSUE: &str =
     r#"{"id":12,"number":3,"title":"closed fixture","state":"closed","labels":[]}"#;
+
+fn routing() -> Routing<'static> {
+    static ACTIVE: LazyLock<[String; 1]> = LazyLock::new(|| ["open".into()]);
+    static TERMINAL: LazyLock<[String; 1]> = LazyLock::new(|| ["closed".into()]);
+    static LABELS: LazyLock<[String; 1]> = LazyLock::new(|| ["meloetta".into()]);
+    Routing {
+        active_states: &*ACTIVE,
+        terminal_states: &*TERMINAL,
+        required_labels: &*LABELS,
+    }
+}
 
 async fn fixture(responses: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -43,20 +60,30 @@ async fn paginates_normalizes_excludes_pull_requests_and_keeps_404_ambiguous() {
             "Link: </repos/test/repo/issues?page=2>; rel=\"next\"\r\n",
             &format!("[{ISSUE}]"),
         ),
+        response("200 OK", "", "[]"),
         response("200 OK", "", &format!("[{pr}]")),
         response("404 Not Found", "", "{}"),
     ])
     .await;
     let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
-    let issues = tracker.issues_by_states(&["open".into()]).await.unwrap();
+    let issues = tracker
+        .issues_by_states(routing().active_states, routing())
+        .await
+        .unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].identifier, "GH-2");
     assert_eq!(issues[0].labels, ["meloetta"]);
-    assert!(tracker.refresh(&issues[0]).await.is_err());
+    assert!(issues[0].blocked_by.is_empty());
+    assert!(issues[0].dispatchable);
+    assert!(tracker.refresh(&issues[0], routing()).await.is_err());
     let requests = requests.await.unwrap();
     assert!(requests[0].starts_with("GET /repos/test/repo/issues?state=open&per_page=100 "));
-    assert!(requests[1].starts_with("GET /repos/test/repo/issues?page=2 "));
-    assert!(requests[2].starts_with("GET /repos/test/repo/issues/2 "));
+    assert!(
+        requests[1]
+            .starts_with("GET /repos/test/repo/issues/2/dependencies/blocked_by?per_page=100 ")
+    );
+    assert!(requests[2].starts_with("GET /repos/test/repo/issues?page=2 "));
+    assert!(requests[3].starts_with("GET /repos/test/repo/issues/2 "));
 }
 
 #[tokio::test]
@@ -77,7 +104,10 @@ async fn lists_closed_issues_across_pages_without_routing_labels_or_pull_request
     .await;
     let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
 
-    let issues = tracker.issues_by_states(&["closed".into()]).await.unwrap();
+    let issues = tracker
+        .issues_by_states(routing().terminal_states, routing())
+        .await
+        .unwrap();
     assert_eq!(
         issues
             .iter()
@@ -95,7 +125,13 @@ async fn lists_closed_issues_across_pages_without_routing_labels_or_pull_request
 async fn empty_state_list_skips_the_request() {
     let (url, requests) = fixture(vec![]).await;
     let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
-    assert!(tracker.issues_by_states(&[]).await.unwrap().is_empty());
+    assert!(
+        tracker
+            .issues_by_states(&[], routing())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(requests.await.unwrap().is_empty());
 }
 
@@ -108,10 +144,15 @@ async fn rate_limit_prevents_immediate_next_request() {
     )])
     .await;
     let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
-    assert!(tracker.issues_by_states(&["open".into()]).await.is_err());
+    assert!(
+        tracker
+            .issues_by_states(routing().active_states, routing())
+            .await
+            .is_err()
+    );
     assert_eq!(
         tracker
-            .issues_by_states(&["open".into()])
+            .issues_by_states(routing().active_states, routing())
             .await
             .unwrap_err(),
         "GitHub rate limit still active"
@@ -122,19 +163,208 @@ async fn rate_limit_prevents_immediate_next_request() {
 #[tokio::test]
 async fn incomplete_page_is_a_batch_error() {
     for (state, issue) in [("open", ISSUE), ("closed", CLOSED_ISSUE)] {
+        let mut pages = vec![response(
+            "200 OK",
+            "Link: </repos/test/repo/issues?page=2>; rel=\"next\"\r\n",
+            &format!("[{issue}]"),
+        )];
+        if state == "open" {
+            pages.push(response("200 OK", "", "[]"));
+        }
+        pages.push(response("503 Service Unavailable", "", "{}"));
+        let count = pages.len();
+        let (url, requests) = fixture(pages).await;
+        let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
+        assert!(
+            tracker
+                .issues_by_states(&[state.into()], routing())
+                .await
+                .is_err()
+        );
+        assert_eq!(requests.await.unwrap().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn blocked_issues_are_rechecked_and_only_routed_issues_read_dependencies() {
+    let unlabelled = ISSUE.replace("\"id\":11,\"number\":2", "\"id\":12,\"number\":3");
+    let routed = ISSUE.replace(
+        "{\"name\":\" MELOETTA \"}",
+        "{\"name\":\" MELOETTA \"},{\"name\":\"ready\"}",
+    );
+    let closed = OPEN_BLOCKER.replace("\"open\"", "\"closed\"");
+    let (url, requests) = fixture(vec![
+        response("200 OK", "", &format!("[{unlabelled},{routed}]")),
+        response(
+            "200 OK",
+            "Link: <?page=2>; rel=\"next\"\r\n",
+            &format!("[{OTHER_BLOCKER}]"),
+        ),
+        response("200 OK", "", &format!("[{OPEN_BLOCKER}]")),
+        response("200 OK", "", &format!("[{unlabelled},{routed}]")),
+        response("200 OK", "", &format!("[{OTHER_BLOCKER},{closed}]")),
+        response("200 OK", "", &routed),
+        response("200 OK", "", &format!("[{OPEN_BLOCKER}]")),
+        response("200 OK", "", &routed),
+    ])
+    .await;
+    let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
+    let labels = ["meloetta".into(), "ready".into()];
+    let policy = Routing {
+        required_labels: &labels,
+        ..routing()
+    };
+    let mixed = tracker
+        .issues_by_states(policy.active_states, policy)
+        .await
+        .unwrap();
+    assert_eq!(mixed.len(), 2);
+    assert!(mixed[0].blocked_by.is_empty());
+    assert!(!mixed[1].dispatchable);
+    let blockers = &mixed[1].blocked_by;
+    assert_eq!(blockers.len(), 2);
+    assert_eq!(blockers[0].id.as_deref(), Some("33"));
+    assert_eq!(blockers[0].identifier.as_deref(), Some("other/project#4"));
+    assert_eq!(blockers[0].state.as_deref(), Some("CLOSED"));
+    assert_eq!(blockers[1].id.as_deref(), Some("22"));
+    assert_eq!(blockers[1].identifier.as_deref(), Some("GH-4"));
+    assert_eq!(blockers[1].state.as_deref(), Some("open"));
+
+    let all_closed = tracker
+        .issues_by_states(policy.active_states, policy)
+        .await
+        .unwrap();
+    assert!(all_closed[1].dispatchable);
+    assert_eq!(all_closed[1].blocked_by.len(), 2);
+    let refreshed = tracker
+        .refresh(&all_closed[1], policy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!refreshed.dispatchable);
+    assert_eq!(refreshed.blocked_by[0].state.as_deref(), Some("open"));
+    let new_labels = ["different".into()];
+    let changed = Routing {
+        required_labels: &new_labels,
+        ..policy
+    };
+    assert!(
+        tracker
+            .refresh(&refreshed, changed)
+            .await
+            .unwrap()
+            .unwrap()
+            .blocked_by
+            .is_empty()
+    );
+
+    let requests = requests.await.unwrap();
+    assert!(
+        requests[1]
+            .starts_with("GET /repos/test/repo/issues/2/dependencies/blocked_by?per_page=100 ")
+    );
+    assert!(
+        requests[2].starts_with("GET /repos/test/repo/issues/2/dependencies/blocked_by?page=2 ")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("/issues/3/dependencies"))
+    );
+}
+
+#[tokio::test]
+async fn a_dependency_error_invalidates_the_batch_and_the_next_poll_can_recover() {
+    let second = ISSUE.replace("\"id\":11,\"number\":2", "\"id\":12,\"number\":3");
+    let (url, requests) = fixture(vec![
+        response("200 OK", "", &format!("[{ISSUE},{second}]")),
+        response("200 OK", "", "[]"),
+        response(
+            "200 OK",
+            "Link: <?page=2>; rel=\"next\"\r\n",
+            &format!("[{OTHER_BLOCKER}]"),
+        ),
+        response("501 Not Implemented", "", "{}"),
+        response("200 OK", "", &format!("[{ISSUE}]")),
+        response("200 OK", "", "[]"),
+    ])
+    .await;
+    let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
+    let policy = routing();
+    assert!(
+        tracker
+            .issues_by_states(policy.active_states, policy)
+            .await
+            .unwrap_err()
+            .contains("501")
+    );
+    assert!(
+        tracker
+            .issues_by_states(policy.active_states, policy)
+            .await
+            .unwrap()[0]
+            .dispatchable
+    );
+    assert_eq!(requests.await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn only_an_explicit_unsupported_first_page_allows_legacy_dispatch() {
+    for (status, headers, supported_for_dispatch) in [
+        ("501 Not Implemented", "", true),
+        ("501 Not Implemented", "Retry-After: 30\r\n", false),
+        ("404 Not Found", "", false),
+        ("503 Service Unavailable", "", false),
+        ("200 OK", "", false), // The body is not a dependency list.
+    ] {
         let (url, requests) = fixture(vec![
-            response(
-                "200 OK",
-                "Link: </repos/test/repo/issues?page=2>; rel=\"next\"\r\n",
-                &format!("[{issue}]"),
-            ),
-            response("503 Service Unavailable", "", "{}"),
+            response("200 OK", "", &format!("[{ISSUE}]")),
+            response(status, headers, "{}"),
         ])
         .await;
         let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
-        assert!(tracker.issues_by_states(&[state.into()]).await.is_err());
+        let policy = routing();
+        let result = tracker.issues_by_states(policy.active_states, policy).await;
+        if supported_for_dispatch {
+            let issues = result.unwrap();
+            assert!(issues[0].dispatchable);
+            assert!(issues[0].blocked_by.is_empty());
+        } else {
+            assert!(result.is_err(), "{status}");
+        }
         assert_eq!(requests.await.unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn dependency_rate_limit_blocks_the_next_poll_even_if_labels_change() {
+    let (url, requests) = fixture(vec![
+        response("200 OK", "", &format!("[{ISSUE}]")),
+        response("429 Too Many Requests", "Retry-After: 30\r\n", "{}"),
+    ])
+    .await;
+    let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into()).unwrap();
+    let policy = routing();
+    assert!(
+        tracker
+            .issues_by_states(policy.active_states, policy)
+            .await
+            .unwrap_err()
+            .contains("429")
+    );
+    let labels = ["other-label".into()];
+    let changed = Routing {
+        required_labels: &labels,
+        ..policy
+    };
+    assert_eq!(
+        tracker
+            .issues_by_states(changed.active_states, changed)
+            .await
+            .unwrap_err(),
+        "GitHub rate limit still active"
+    );
+    assert_eq!(requests.await.unwrap().len(), 2);
 }
 
 #[tokio::test]

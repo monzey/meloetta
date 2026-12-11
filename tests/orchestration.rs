@@ -10,7 +10,7 @@ use meloetta::{
         ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
     },
     orchestrator::Orchestrator,
-    tracker::{Ticket, Tracker, normalized},
+    tracker::{Blocker, Routing, Ticket, Tracker, normalized},
     workflow::{AgentKind, CodexSettings, HooksSettings, Workflow},
     workspace::{WorkspaceBaseSync, Workspaces},
 };
@@ -56,7 +56,11 @@ enum Withdrawal {
 struct FakeTracker(Arc<Mutex<State>>);
 
 impl Tracker for FakeTracker {
-    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        _: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
         let state = self.0.lock().unwrap();
         if state.fail_reads {
             return Err("unavailable".into());
@@ -73,7 +77,7 @@ impl Tracker for FakeTracker {
             .cloned()
             .collect())
     }
-    async fn refresh(&self, ticket: &Ticket) -> Result<Option<Ticket>, String> {
+    async fn refresh(&self, ticket: &Ticket, _: Routing<'_>) -> Result<Option<Ticket>, String> {
         let mut state = self.0.lock().unwrap();
         state.refreshes += 1;
         match state.on_refresh.take() {
@@ -2146,6 +2150,60 @@ async fn stops_on_terminal_refresh_and_keeps_slot_until_confirmed() {
         .finish
         .send(Outcome::Cancelled)
         .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_for_blockers_then_dispatches_with_dependencies_in_the_prompt() {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let body = "{% for blocker in issue.blocked_by %}{{ blocker.id }} {{ blocker.identifier }} {{ blocker.state }}{% endfor %}";
+    let content = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("{{ issue.description }}", body);
+    std::fs::write(&path, content).unwrap();
+    let workflow = Workflow::load(&path).unwrap();
+    let mut dependent = ticket("GH-502", 1);
+    dependent.dispatchable = false;
+    dependent.blocked_by.push(Blocker {
+        id: Some("901".into()),
+        identifier: Some("other/repo#5".into()),
+        state: Some("open".into()),
+    });
+
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![dependent.clone()];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(!fixture.workspaces.path(&dependent).exists());
+
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        state.tickets[0].blocked_by[0].state = Some("closed".into());
+        state.tickets[0].dispatchable = true;
+    }
+    step(100).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.ticket.id, dependent.id);
+    assert_eq!(launch.run.prompt, "901 other/repo#5 closed");
+
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        state.tickets[0].blocked_by.push(Blocker {
+            id: Some("902".into()),
+            identifier: Some("GH-6".into()),
+            state: Some("open".into()),
+        });
+        state.tickets[0].dispatchable = false;
+    }
+    step(100).await;
+    assert!(*launch.stop.borrow());
+    let copy = launch.run.cwd;
+    launch.finish.send(Outcome::Cancelled).unwrap();
+    step(100).await;
+    assert!(copy.exists());
+    assert!(fixture.launches.try_recv().is_err());
     fixture.stop().await;
 }
 
