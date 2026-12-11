@@ -101,9 +101,10 @@ sans publier.
 Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
 avec `commit` au SHA complet de HEAD et un `title` descriptif au format
 `{{ issue.identifier }} — <résumé concis>`. Renseigne `body` en suivant
-`.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket, résume les changements clés,
-indique les contrôles exécutés et leurs résultats, puis mentionne les risques
-et les vérifications reportées lorsqu’il y en a.
+`.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket avec `Closes #<numéro>` (numéro
+GitHub du ticket) pour que GitHub le ferme automatiquement au merge, résume les
+changements clés, indique les contrôles exécutés et leurs résultats, puis mentionne
+les risques et les vérifications reportées lorsqu’il y en a.
 Passe `draft: true` à la création pour que GitHub Actions exécute la suite complète
 sur la PR brouillon, y compris les tests HTTP locaux. La PR cible
 `{{ publication_base }}`. Utilise le lien renvoyé dans ton compte rendu et laisse
