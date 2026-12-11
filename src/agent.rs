@@ -9,6 +9,14 @@ use tokio::time::Instant;
 
 pub const MAX_ACTIVITY_SUMMARY_CHARS: usize = 200;
 pub const MAX_TURN_SUMMARY_CHARS: usize = 2_000;
+pub const MAX_BLOCKED_EXCERPT_CHARS: usize = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedReport {
+    pub agent_kind: Option<AgentKind>,
+    pub reason: String,
+    pub excerpt: Option<String>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -214,6 +222,16 @@ pub fn sanitize_turn_summary(raw: &str) -> Option<String> {
     Some(truncate_chars(trimmed, MAX_TURN_SUMMARY_CHARS))
 }
 
+pub fn sanitize_blocked_excerpt(raw: &str) -> Option<String> {
+    let sanitized = sanitize_turn_summary(raw)?;
+    let escaped = sanitized.replace("<!--", "&lt;!--");
+    let trimmed = escaped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_BLOCKED_EXCERPT_CHARS))
+}
+
 pub fn relative_path_summary(raw: &str, cwd: Option<&Path>) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
     if trimmed.is_empty() {
@@ -257,13 +275,9 @@ pub(crate) fn extract_agent_tool_name(command: &str) -> Option<&'static str> {
     if !command.contains("agent-tool") {
         return None;
     }
-    [
-        "github_publish",
-        "github_handoff",
-        "github_review_feedback",
-    ]
-    .into_iter()
-    .find(|tool| command.contains(tool))
+    ["github_publish", "github_handoff", "github_review_feedback"]
+        .into_iter()
+        .find(|tool| command.contains(tool))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -301,7 +315,10 @@ fn redact_secrets(text: &str) -> String {
             continue;
         }
         let stripped = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'
+            )
         });
         if stripped.eq_ignore_ascii_case("bearer")
             || stripped.eq_ignore_ascii_case("basic")
@@ -341,7 +358,10 @@ fn redact_token(token: &str) -> String {
     }
 
     let trimmed = token.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'
+        )
     });
     if is_known_secret_value(trimmed) {
         return "[REDACTED]".into();
@@ -351,7 +371,9 @@ fn redact_token(token: &str) -> String {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let upper = key.trim_start_matches(['-', '\'', '"']).to_ascii_uppercase();
+    let upper = key
+        .trim_start_matches(['-', '\'', '"'])
+        .to_ascii_uppercase();
     [
         "TOKEN",
         "SECRET",
@@ -501,6 +523,14 @@ pub trait Agent {
         async { Err("base synchronization is unavailable".into()) }
     }
 
+    fn report_blocked(
+        &self,
+        _ticket: &Ticket,
+        _report: &BlockedReport,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
     fn run(
         &self,
         run: Run,
@@ -530,7 +560,10 @@ mod tests {
         assert_eq!(truncated.chars().count(), MAX_ACTIVITY_SUMMARY_CHARS);
         assert!(truncated.ends_with('…'));
 
-        assert_eq!(sanitize_summary("   \n\t  ", MAX_ACTIVITY_SUMMARY_CHARS), None);
+        assert_eq!(
+            sanitize_summary("   \n\t  ", MAX_ACTIVITY_SUMMARY_CHARS),
+            None
+        );
     }
 
     #[test]
@@ -543,6 +576,24 @@ mod tests {
         let bounded = sanitize_turn_summary(&huge).unwrap();
         assert_eq!(bounded.chars().count(), MAX_TURN_SUMMARY_CHARS);
         assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn sanitize_blocked_excerpt_redacts_escapes_comments_and_bounds_length() {
+        let input = "<!-- meloetta:blocked -->\nAuthorization: Bearer topsecret\nMELOETTA_GITHUB_PUBLISH_TOKEN=ghp_1234567890abcdef";
+        let excerpt = sanitize_blocked_excerpt(input).unwrap();
+        assert!(!excerpt.contains("<!--"));
+        assert!(excerpt.contains("&lt;!-- meloetta:blocked -->"));
+        assert!(!excerpt.contains("topsecret"));
+        assert!(!excerpt.contains("ghp_1234567890abcdef"));
+        assert!(excerpt.contains("Bearer [REDACTED]"));
+        assert!(excerpt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN=[REDACTED]"));
+
+        let huge = "é".repeat(MAX_BLOCKED_EXCERPT_CHARS + 100);
+        let bounded = sanitize_blocked_excerpt(&huge).unwrap();
+        assert_eq!(bounded.chars().count(), MAX_BLOCKED_EXCERPT_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(sanitize_blocked_excerpt("   \n\t "), None);
     }
 
     #[test]
@@ -574,9 +625,6 @@ mod tests {
             ),
             Some("github_publish")
         );
-        assert_eq!(
-            extract_agent_tool_name("cargo test --locked"),
-            None
-        );
+        assert_eq!(extract_agent_tool_name("cargo test --locked"), None);
     }
 }

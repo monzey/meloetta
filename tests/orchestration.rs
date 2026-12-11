@@ -2155,6 +2155,7 @@ async fn local_changes_wait_for_an_agent_that_can_publish() {
             label: "meloetta".into(),
             workflow: "nix.yml".into(),
         }),
+        blocked: None,
     });
     let tracker = FakeTracker::default();
     tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
@@ -2244,6 +2245,7 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
             label: "meloetta".into(),
             workflow: "nix.yml".into(),
         }),
+        blocked: None,
     });
     let tracker = FakeTracker::default();
     tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
@@ -3902,6 +3904,7 @@ async fn queue_review_before_restart() -> (Fixture, meloetta::workflow::GitHubPu
             label: "meloetta".into(),
             workflow: "nix.yml".into(),
         }),
+        blocked: None,
     };
     workflow.settings.github_publish = Some(publication.clone());
     let tracker = FakeTracker::default();
@@ -4295,5 +4298,360 @@ async fn operator_retry_respects_eligibility_blocked_by_concurrency_and_quotas()
     assert_eq!(recovered.run.ticket.identifier, "GH-50");
     recovered.finish.send(Outcome::Permanent("done")).unwrap();
     shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct BlockedSink {
+    reports: Arc<Mutex<Vec<(String, meloetta::agent::BlockedReport)>>>,
+    fail: Arc<Mutex<Option<String>>>,
+}
+
+struct BlockedRecordingAgent {
+    inner: FakeAgent,
+    sink: BlockedSink,
+}
+
+impl Agent for BlockedRecordingAgent {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        self.inner.supports_publication(kind)
+    }
+
+    async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
+        self.inner.ready_reviews().await
+    }
+
+    async fn check_ready_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        reactivating: bool,
+    ) -> ReviewOutcome {
+        self.inner
+            .check_ready_review(ticket, cwd, target, reactivating)
+            .await
+    }
+
+    async fn reactivate_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        conflict: Option<&MergeConflict>,
+    ) -> Result<bool, ReviewOutcome> {
+        self.inner
+            .reactivate_review(ticket, cwd, target, conflict)
+            .await
+    }
+
+    async fn follow_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        self.inner.follow_review(ticket, cwd, target).await
+    }
+
+    async fn sync_review_base(
+        &self,
+        cwd: &Path,
+        conflict: &MergeConflict,
+    ) -> Result<String, String> {
+        self.inner.sync_review_base(cwd, conflict).await
+    }
+
+    async fn report_blocked(
+        &self,
+        ticket: &Ticket,
+        report: &meloetta::agent::BlockedReport,
+    ) -> Result<(), String> {
+        self.sink
+            .reports
+            .lock()
+            .unwrap()
+            .push((ticket.identifier.clone(), report.clone()));
+        if let Some(error) = self.sink.fail.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        self.inner.run(run, stop, events)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled() {
+    use meloetta::workflow::{GitHubBlockedSettings, GitHubPublishSettings};
+
+    // 1. Without github_publish.blocked, permanent failure does not invoke report_blocked.
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.github_publish = Some(GitHubPublishSettings {
+        base: "main".into(),
+        review: None,
+        blocked: None,
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let sink = BlockedSink::default();
+    let orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: None,
+            },
+            sink: sink.clone(),
+        },
+    );
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+    let launch = wait_for_launch(&mut launches).await;
+    launch
+        .finish
+        .send(Outcome::Permanent("antigravity_permission_denied"))
+        .unwrap();
+    step(150).await;
+    assert!(sink.reports.lock().unwrap().is_empty());
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+
+    // 2. With github_publish.blocked configured, Outcome::Permanent reports agent, reason and sanitized excerpt,
+    //    whereas Outcome::HandedOff does not report and blocked-labeled tickets are never dispatched.
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.max_concurrent_agents = 2;
+    workflow.settings.github_publish = Some(GitHubPublishSettings {
+        base: "main".into(),
+        review: None,
+        blocked: Some(GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+    });
+    let mut already_blocked = ticket("GH-3", 3);
+    already_blocked.labels.push("meloetta-blocked".into());
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1), ticket("GH-2", 2), already_blocked],
+        ..State::default()
+    })));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let sink = BlockedSink::default();
+    let orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: None,
+            },
+            sink: sink.clone(),
+        },
+    );
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+    let a = wait_for_launch(&mut launches).await;
+    let b = wait_for_launch(&mut launches).await;
+    let (first, second) = if a.run.ticket.identifier == "GH-1" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(first.run.ticket.identifier, "GH-1");
+    assert_eq!(second.run.ticket.identifier, "GH-2");
+    assert!(launches.try_recv().is_err());
+
+    let _ = first.events.send(SessionEvent::activity_summary(
+        first.run.key,
+        None,
+        "Refused command with MELOETTA_GITHUB_TOKEN=ghp_secret123456".into(),
+    ));
+    step(10).await;
+    first
+        .finish
+        .send(Outcome::Permanent("antigravity_permission_denied"))
+        .unwrap();
+    second.finish.send(Outcome::HandedOff).unwrap();
+    step(150).await;
+
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, "GH-1");
+    assert_eq!(reports[0].1.agent_kind, Some(AgentKind::Antigravity));
+    assert_eq!(reports[0].1.reason, "antigravity_permission_denied");
+    let excerpt = reports[0].1.excerpt.as_deref().unwrap();
+    assert!(excerpt.contains("MELOETTA_GITHUB_TOKEN=[REDACTED]"));
+    assert!(!excerpt.contains("ghp_secret123456"));
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
+    use meloetta::workflow::{GitHubBlockedSettings, GitHubPublishSettings};
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .finish(),
+    );
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.github_publish = Some(GitHubPublishSettings {
+        base: "main".into(),
+        review: None,
+        blocked: Some(GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1), ticket("GH-2", 2)],
+        ..State::default()
+    })));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let sink = BlockedSink::default();
+    *sink.fail.lock().unwrap() = Some("GitHub returned HTTP 503".into());
+    let orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: None,
+            },
+            sink: sink.clone(),
+        },
+    );
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+    let first = wait_for_launch(&mut launches).await;
+    assert_eq!(first.run.ticket.identifier, "GH-1");
+    first
+        .finish
+        .send(Outcome::Permanent("agent_turn_failed"))
+        .unwrap();
+
+    // Despite the blocked report error, GH-1 stays blocked and GH-2 is dispatched next.
+    step(100).await;
+    let second = wait_for_launch(&mut launches).await;
+    assert_eq!(second.run.ticket.identifier, "GH-2");
+    second.finish.send(Outcome::HandedOff).unwrap();
+    step(150).await;
+
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("blocked_report_failed"), "{logs}");
+    assert!(logs.contains("GitHub returned HTTP 503"), "{logs}");
+    assert_eq!(sink.reports.lock().unwrap().len(), 1);
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_blocked_reports_and_hot_reload_of_blocked_preserves_ci_waiting() {
+    let (temp, _, _) = workspace_fixture(100, 1);
+    let root = temp.path().join("workspaces");
+    let source = temp.path().join("source");
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    let base_workflow = format!(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [meloetta]\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\npolling:\n  interval_ms: 100\nworkspace:\n  root: {}\n  source: {}\nagent:\n  max_concurrent_agents: 1\n---\n",
+        root.display(),
+        source.display(),
+    );
+    std::fs::write(&workflow_path, &base_workflow).unwrap();
+
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
+        outcome: ReviewOutcome::Blocked,
+        ci: None,
+    }])));
+    let sink = BlockedSink::default();
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let tracker_for_config = tracker.clone();
+    let checks_for_config = checks.clone();
+    let sink_for_config = sink.clone();
+    let orchestrator = Orchestrator::from_workflow(workflow_path.clone(), move |workflow| {
+        let workspaces = Workspaces::new(
+            &workflow.settings.workspace.root,
+            &workflow.settings.workspace.source,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((
+            workspaces,
+            tracker_for_config.clone(),
+            BlockedRecordingAgent {
+                inner: FakeAgent {
+                    launches: tx.clone(),
+                    announce_session: false,
+                    review: Some(FakeReview {
+                        tracker: tracker_for_config.clone(),
+                        checks: checks_for_config.clone(),
+                        base_syncs: Arc::new(Mutex::new(0)),
+                        ready: Arc::default(),
+                    }),
+                },
+                sink: sink_for_config.clone(),
+            },
+        ))
+    })
+    .unwrap();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+    let launch = wait_for_launch(&mut launches).await;
+    let target = ReviewTarget {
+        number: 42,
+        pull_url: "https://github.com/test/project/pull/42".into(),
+        commit: "a".repeat(40),
+    };
+    let _ = launch.events.send(SessionEvent::TrackReview {
+        key: launch.run.key,
+        target,
+    });
+    launch.finish.send(Outcome::Completed).unwrap();
+    step(100).await;
+
+    // Hot-reload workflow to enable github_publish.blocked while ci_waiting is pending.
+    let updated = base_workflow.replace(
+        "  review:\n    label: meloetta\n    workflow: nix.yml\n",
+        "  review:\n    label: meloetta\n    workflow: nix.yml\n  blocked:\n    label: meloetta-blocked\n    comment: true\n",
+    );
+    std::fs::write(&workflow_path, updated).unwrap();
+    step(100).await;
+
+    // Advance past CI poll interval: ci_waiting must remain intact (not reset) and observe ReviewOutcome::Blocked.
+    step(31_000).await;
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, "GH-1");
+    assert_eq!(reports[0].1.agent_kind, None);
+    assert_eq!(reports[0].1.reason, "review_pull_blocked");
+    assert_eq!(
+        reports[0].1.excerpt.as_deref(),
+        Some("https://github.com/test/project/pull/42")
+    );
+    assert!(launches.try_recv().is_err());
+    let _ = shutdown.send(true);
     task.await.unwrap();
 }

@@ -2,12 +2,12 @@ mod recovery;
 
 use crate::{
     agent::{
-        Agent, MergeConflict, Outcome, ReadyReview, ReviewOutcome, ReviewTarget, Run, SessionEvent,
-        TokenUsage,
+        ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, ReadyReview, ReviewOutcome,
+        ReviewTarget, Run, SessionEvent, TokenUsage, sanitize_blocked_excerpt,
     },
     dashboard::{self, Dashboard, DashboardState, OperatorCommand, RetryCommandResult, Totals},
     tracker::{Routing, Ticket, Tracker, normalized},
-    workflow::{AgentKind, GitHubPublishSettings, Workflow},
+    workflow::{AgentKind, GitHubBlockedSettings, GitHubPublishSettings, Workflow},
     workspace::{BASE_SYNC_FAILED, Workspaces, is_base_sync_error, is_hook_error},
 };
 use ::time::OffsetDateTime;
@@ -47,6 +47,7 @@ struct Running<T> {
     started_at_utc: OffsetDateTime,
     turn_count: u64,
     last_activity: Instant,
+    last_excerpt: Option<String>,
     reported_tokens: TokenUsage,
     stop: watch::Sender<bool>,
     stop_reason: Option<StopReason>,
@@ -386,8 +387,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         });
                     }
                 } else {
-                    let publication_changed =
-                        workflow.settings.github_publish != self.workflow.settings.github_publish;
+                    let publication_changed = !same_review_publication(
+                        workflow.settings.github_publish.as_ref(),
+                        self.workflow.settings.github_publish.as_ref(),
+                    );
                     if publication_changed || workspaces.root() != self.workspaces.root() {
                         self.pending.retain(|_, retry| {
                             let Some(review) =
@@ -712,6 +715,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             if ticket.identifier != identifier
                 || !ticket.valid()
                 || !ticket.dispatchable
+                || self.workflow.has_blocked_label(&ticket)
                 || !routing.matches(&ticket)
                 || ticket.labels.contains(&label)
                 || self.running.values().any(|run| run.ticket.id == ticket.id)
@@ -862,7 +866,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     publication_only,
                 });
             }
-            self.start(ticket, (attempt > 0).then_some(attempt), kind, context);
+            self.start(ticket, (attempt > 0).then_some(attempt), kind, context)
+                .await;
             return;
         }
         if let Some((kind, quota)) = next {
@@ -884,6 +889,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 dashboard.record(&ticket, "failed", Some(reason), true);
             }
             let id = ticket.id.clone();
+            self.report_blocked(&ticket, None, reason, None).await;
             self.blocked.insert(
                 id,
                 ParkedTicket {
@@ -895,7 +901,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn start(
+    async fn start(
         &mut self,
         ticket: Ticket,
         attempt: Option<u32>,
@@ -910,6 +916,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     dashboard.record(&ticket, "failed", Some("prompt_render_failed"), true);
                 }
                 let id = ticket.id.clone();
+                self.report_blocked(&ticket, Some(agent_kind), "prompt_render_failed", None)
+                    .await;
                 self.blocked.insert(
                     id,
                     ParkedTicket {
@@ -1000,6 +1008,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 started_at_utc: OffsetDateTime::now_utc(),
                 turn_count: 0,
                 last_activity: started_at,
+                last_excerpt: None,
                 reported_tokens: TokenUsage::default(),
                 stop,
                 stop_reason: None,
@@ -1068,6 +1077,19 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 step, turn_summary, ..
             } => {
                 run.last_activity = Instant::now();
+                if run.stop_reason.is_none() {
+                    if let Some(summary) =
+                        turn_summary.as_deref().and_then(sanitize_blocked_excerpt)
+                    {
+                        run.last_excerpt = Some(summary);
+                    } else if let Some(failed) = step
+                        .as_ref()
+                        .filter(|step| step.status == Some(ActivityStatus::Failed))
+                        && let Some(summary) = sanitize_blocked_excerpt(&failed.summary)
+                    {
+                        run.last_excerpt = Some(summary);
+                    }
+                }
                 if run.stop_reason.is_none()
                     && let Some(dashboard) = &mut self.dashboard
                 {
@@ -1163,7 +1185,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     same_scope && self.workflow.settings.github_publish.is_some();
                 let review_target = run.review_target.as_ref().filter(|_| {
                     needs_publication
-                        && run.publication_settings == self.workflow.settings.github_publish
+                        && same_review_publication(
+                            run.publication_settings.as_ref(),
+                            self.workflow.settings.github_publish.as_ref(),
+                        )
                         && run
                             .publication_settings
                             .as_ref()
@@ -1266,12 +1291,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     resume: run.resume,
                     review_recovery: run.review_recovery,
                 };
-                if run.publication_settings != self.workflow.settings.github_publish
-                    && matches!(
-                        context.review_recovery,
-                        Some(ReviewRecovery::MergeConflict { .. })
-                    )
-                {
+                if !same_review_publication(
+                    run.publication_settings.as_ref(),
+                    self.workflow.settings.github_publish.as_ref(),
+                ) && matches!(
+                    context.review_recovery,
+                    Some(ReviewRecovery::MergeConflict { .. })
+                ) {
                     context.review_recovery = None;
                 }
                 if run.publication_started {
@@ -1348,7 +1374,16 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Outcome::HandedOff => {
                         self.handed_off.insert(run.ticket.id);
                     }
-                    Outcome::Permanent(_) => {
+                    Outcome::Permanent(reason) => {
+                        if !shutting_down {
+                            self.report_blocked(
+                                &run.ticket,
+                                Some(run.agent_kind),
+                                reason,
+                                run.last_excerpt.as_deref(),
+                            )
+                            .await;
+                        }
                         let id = run.ticket.id.clone();
                         self.blocked.insert(
                             id,
@@ -1572,6 +1607,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         attempt: 1,
                     },
                 );
+                self.report_blocked(ticket, None, "workspace_handoff_failed", None)
+                    .await;
                 false
             }
         }
@@ -2015,6 +2052,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(dashboard) = &mut self.dashboard {
                     dashboard.record(&retry.ticket, "failed", Some("review_pull_blocked"), true);
                 }
+                self.report_blocked(
+                    &retry.ticket,
+                    None,
+                    "review_pull_blocked",
+                    Some(&target.pull_url),
+                )
+                .await;
                 let id = retry.ticket.id.clone();
                 self.blocked.insert(
                     id,
@@ -2181,7 +2225,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .is_some_and(|ticket| self.workflow.terminal(ticket));
         if !terminal
             && current.as_ref().is_some_and(|ticket| {
-                ticket.valid() && ticket.dispatchable && routing.matches(ticket)
+                ticket.valid()
+                    && ticket.dispatchable
+                    && !self.workflow.has_blocked_label(ticket)
+                    && routing.matches(ticket)
             })
         {
             return Ok(current);
@@ -2245,6 +2292,58 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 );
             }
         }
+    }
+
+    async fn report_blocked(
+        &mut self,
+        ticket: &Ticket,
+        agent_kind: Option<AgentKind>,
+        reason: &str,
+        excerpt: Option<&str>,
+    ) {
+        let enabled = self
+            .workflow
+            .settings
+            .github_publish
+            .as_ref()
+            .and_then(|publication| publication.blocked.as_ref())
+            .is_some_and(GitHubBlockedSettings::is_active);
+        if !enabled {
+            return;
+        }
+        let report = BlockedReport {
+            agent_kind,
+            reason: reason.into(),
+            excerpt: excerpt.and_then(sanitize_blocked_excerpt),
+        };
+        match self.agent.report_blocked(ticket, &report).await {
+            Ok(()) => tracing::info!(
+                event = "blocked_reported",
+                issue_id = %ticket.id,
+                issue_identifier = %ticket.identifier,
+                agent_kind = agent_kind.map(AgentKind::as_str),
+                reason = %report.reason,
+            ),
+            Err(error) => tracing::warn!(
+                event = "blocked_report_failed",
+                issue_id = %ticket.id,
+                issue_identifier = %ticket.identifier,
+                agent_kind = agent_kind.map(AgentKind::as_str),
+                reason = %report.reason,
+                %error,
+            ),
+        }
+    }
+}
+
+fn same_review_publication(
+    left: Option<&GitHubPublishSettings>,
+    right: Option<&GitHubPublishSettings>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_review_target(right),
+        (None, None) => true,
+        _ => false,
     }
 }
 

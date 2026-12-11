@@ -457,8 +457,48 @@ Le prochain cycle éligible reprend la même copie, même après un redémarrage
 non résolus. Une PR fermée ou fusionnée bloque la révision. Si le retrait
 du label échoue, rejoue `github_handoff` avec le même SHA.
 
+### Signaler les blocages définitifs sur l’issue GitHub
+
+Pour rendre visibles dans GitHub et `gh-dash` les tickets passés en échec
+définitif (permissions headless refusées, échec irrécupérable, PR fermée ou
+bloquée, erreur de préparation ou de prompt), ajoute la section optionnelle
+`blocked` sous `github_publish` :
+
+```yaml
+github_publish:
+  base: main
+  blocked:
+    label: meloetta-blocked   # optionnel : label posé sur l’issue ouverte
+    comment: true             # optionnel (défaut false) : commentaire synthétique dédupliqué
+```
+
+Cette option utilise `MELOETTA_GITHUB_PUBLISH_TOKEN` et requiert la permission
+`Issues: Read and write` sur ce jeton. Sans section `blocked` (ou sans `label`
+ni `comment: true`), Meloetta n’effectue aucun appel d’écriture supplémentaire.
+Les modifications valides de `github_publish.blocked` dans `WORKFLOW.md` sont
+appliquées à chaud sans interrompre le suivi CI en cours.
+
+Lors d’un blocage définitif sur une issue encore ouverte :
+
+- si `blocked.label` est configuré, Meloetta pose ce label (s’il est absent) et
+  **conserve le label de routage** afin que l’issue reste visible dans les vues
+  filtrées sur le routage ; `blocked.label` doit être non vide, sur une seule
+  ligne et distinct des labels de `tracker.required_labels` ; tout ticket
+  portant `blocked.label` est exclu de l’éligibilité afin d’éviter toute boucle
+  de relance, y compris après un redémarrage (retire le label de blocage après
+  correction et redémarre le service si nécessaire pour autoriser une reprise) ;
+- si `blocked.comment` vaut `true`, Meloetta publie un commentaire concis et
+  sanitisé indiquant l’agent concerné, le motif lisible et, s’il existe, un
+  extrait borné sans secret ni sortie brute d’agent ; un marqueur HTML
+  déterministe (`<!-- meloetta:blocked reason=... -->`) empêche de republier un
+  doublon si le même motif survient de nouveau ;
+- toute erreur d’API GitHub pendant ce signalement est journalisée en
+  avertissement structuré (`event = "blocked_report_failed"`) sans interrompre
+  l’orchestrateur ni relancer le ticket bloqué.
+
 [Contrat de publication](specs/004-publish-pull-request/contracts/github-publish.md) ·
 [Contrat de revue](specs/007-resume-pull-review/contracts/github-review.md) ·
+[Signalement des blocages](specs/GH-70-blocked-issue-reporting/contracts/blocked-reporting.md) ·
 [Commande Antigravity](specs/013-antigravity-publication/contracts/command.md)
 
 ## Publier une version
