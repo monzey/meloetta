@@ -430,6 +430,10 @@ fn lifecycle_step(event: &'static str, reason: Option<&'static str>) -> Option<A
         "review_ready" => ("PR prête pour revue", ActivityStatus::Completed),
         "local_handoff" => ("Copie remise à l’opérateur", ActivityStatus::Completed),
         "ci_waiting" => ("Suivi de la CI", ActivityStatus::Running),
+        "pr_merge_conflict" => (
+            "Conflit de fusion avec la branche de base",
+            ActivityStatus::Failed,
+        ),
         "completed" => ("Tentative terminée", ActivityStatus::Completed),
         "retryable_failure" => ("Échec avec relance", ActivityStatus::Failed),
         "failed" => ("Échec définitif", ActivityStatus::Failed),

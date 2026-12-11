@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     adapters::codex::Codex,
-    agent::{Agent, CiStatus, Outcome, ReviewObservation, ReviewOutcome, Run, SessionEvent},
+    agent::{
+        Agent, CiStatus, MergeConflict, Outcome, ReviewObservation, ReviewOutcome, Run,
+        SessionEvent,
+    },
     orchestrator::Orchestrator,
     tracker::Tracker,
     workflow::{CodexSettings, Workflow},
@@ -32,6 +35,7 @@ struct State {
     pull_after_lookup: Option<Value>,
     refresh_response: Option<Value>,
     ci: Option<&'static str>,
+    ci_requests: usize,
     change_head_after_ci: bool,
     ready_mutations: usize,
     label: bool,
@@ -145,6 +149,7 @@ impl Api for FakeGitHub {
                     }
                 }
                 ("GET", "/repos/test/project/actions/workflows/nix.yml/runs") => {
+                    state.ci_requests += 1;
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
                     assert_eq!(query["event"], "pull_request");
                     assert_eq!(query["branch"], "meloetta/GH-12");
@@ -281,6 +286,7 @@ fn pull(base: &str) -> Value {
     json!({
         "number": 27, "state": "open",
         "node_id": "PR_27",
+        "mergeable": true, "mergeable_state": "clean",
         "base": {"ref": base, "repo": {"full_name": "test/project"}},
         "head": {"ref": "meloetta/GH-12", "repo": {"full_name": "test/project"}}
     })
@@ -637,6 +643,215 @@ async fn autonomous_handoff_rechecks_the_head_and_replays_without_duplicate_muta
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.ready_mutations, 1);
     assert_eq!(state.removals, 1);
+}
+
+#[tokio::test]
+async fn both_review_paths_check_mergeability_before_ci_for_the_verified_head() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(true);
+    let args =
+        json!({"commit": fixture.commit, "summary": "Change verified", "checks": "Tests passed"});
+    let target = publisher
+        .publish(&ticket, &fixture.cwd, &args)
+        .await
+        .unwrap();
+    let conflict = ReviewOutcome::Conflicting(MergeConflict {
+        base: "release/stable".into(),
+        base_sha: "b".repeat(40),
+    });
+    for (mergeable, state, expected, diagnostic) in [
+        (
+            Value::Null,
+            "unknown",
+            ReviewOutcome::Waiting,
+            "still computing",
+        ),
+        (
+            Value::Null,
+            "dirty",
+            ReviewOutcome::Waiting,
+            "still computing",
+        ),
+        (
+            json!(false),
+            "unknown",
+            ReviewOutcome::Waiting,
+            "still computing",
+        ),
+        (json!(false), "blocked", conflict.clone(), "merge conflict"),
+        (json!(false), "dirty", conflict.clone(), "merge conflict"),
+        (json!(true), "dirty", conflict, "merge conflict"),
+    ] {
+        {
+            let mut github = fixture.github.state.lock().unwrap();
+            let pull = github.pull.as_mut().unwrap();
+            pull["mergeable"] = mergeable;
+            pull["mergeable_state"] = json!(state);
+            pull["base"]["sha"] = json!("b".repeat(40));
+        }
+        let check = publisher
+            .follow_review(&ticket, &fixture.cwd, &target)
+            .await;
+        assert_eq!(check.outcome, expected);
+        assert!(check.ci.is_none());
+        let error = publisher
+            .handoff(
+                &ticket,
+                &fixture.cwd,
+                &json!({"commit": target.commit}),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(diagnostic), "{error}");
+    }
+
+    fixture.github.state.lock().unwrap().wrong_head_on = Some(Method::GET);
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &target)
+        .await;
+    assert_eq!(check.outcome, ReviewOutcome::Changed);
+    let error = publisher
+        .handoff(
+            &ticket,
+            &fixture.cwd,
+            &json!({"commit": target.commit}),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("publication is not verified"), "{error}");
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.ci_requests, 0);
+    assert_eq!(state.ready_mutations, 0);
+    assert_eq!(state.removals, 0);
+}
+
+#[tokio::test]
+async fn imports_the_remote_base_in_isolation_and_pushes_the_resolution_fast_forward() {
+    let fixture = Fixture::new();
+    let cwd = &fixture.cwd;
+    let source = fixture.temp.path().join("operator");
+    let base_work = fixture.temp.path().join("base");
+    let remote = fixture.github.remote.to_str().unwrap();
+    let base = "refs/heads/release/stable";
+    let imported = "refs/remotes/meloetta/release/stable";
+    let file = "changes";
+    std::fs::write(cwd.join(file), "original\n").unwrap();
+    git_fixture(cwd, &["add", file]);
+    let common = commit_fixture(cwd, "common");
+    git_fixture(
+        cwd,
+        &["clone", "-q", "--no-local", ".", source.to_str().unwrap()],
+    );
+    git_fixture(cwd, &["remote", "add", "origin", source.to_str().unwrap()]);
+    git_fixture(cwd, &["fetch", "-q", "origin"]);
+    git_fixture(
+        cwd,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            ".",
+            base_work.to_str().unwrap(),
+        ],
+    );
+    let source_config = std::fs::read(source.join(".git/config")).unwrap();
+    let ticket_config = std::fs::read(cwd.join(".git/config")).unwrap();
+    let fetch_head = std::fs::read(cwd.join(".git/FETCH_HEAD")).unwrap();
+
+    std::fs::write(cwd.join(file), "ticket change\n").unwrap();
+    git_fixture(cwd, &["add", file]);
+    let published = commit_fixture(cwd, "ticket");
+    let index = std::fs::read(cwd.join(".git/index")).unwrap();
+    let mut publisher = fake_publisher(&fixture.github, true);
+    publisher
+        .push(cwd, &published, "meloetta/GH-12")
+        .await
+        .unwrap();
+
+    std::fs::write(base_work.join(file), "base change\n").unwrap();
+    git_fixture(&base_work, &["add", file]);
+    let observed = commit_fixture(&base_work, "observed base");
+    let latest = commit_fixture(&base_work, "newer base");
+    git_fixture(&base_work, &["push", "-q", remote, &format!("HEAD:{base}")]);
+    let conflict = MergeConflict {
+        base: "release/stable".into(),
+        base_sha: observed,
+    };
+
+    git_fixture(cwd, &["update-ref", imported, &common]);
+    publisher.remote = fixture
+        .temp
+        .path()
+        .join("unavailable")
+        .to_str()
+        .unwrap()
+        .into();
+    assert!(publisher.sync_review_base(cwd, &conflict).await.is_err());
+    assert_eq!(git_ref(cwd, imported), Some(common.clone()));
+    publisher.remote = remote.into();
+    let rewritten = MergeConflict {
+        base_sha: "b".repeat(40),
+        ..conflict.clone()
+    };
+    assert!(publisher.sync_review_base(cwd, &rewritten).await.is_err());
+    assert_eq!(git_ref(cwd, imported), Some(common.clone()));
+
+    assert_eq!(
+        publisher.sync_review_base(cwd, &conflict).await.unwrap(),
+        imported
+    );
+    assert_eq!(git_ref(cwd, imported), Some(latest.clone()));
+    assert_eq!(git_ref(cwd, "HEAD"), Some(published.clone()));
+    assert_eq!(
+        std::fs::read_to_string(cwd.join(file)).unwrap(),
+        "ticket change\n"
+    );
+    assert_eq!(
+        std::fs::read(cwd.join(".git/config")).unwrap(),
+        ticket_config
+    );
+    assert_eq!(
+        std::fs::read(cwd.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head
+    );
+    assert_eq!(std::fs::read(cwd.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read(source.join(".git/config")).unwrap(),
+        source_config
+    );
+    assert_eq!(git_ref(&source, "HEAD"), Some(common));
+    assert!(git_ref(&source, imported).is_none());
+
+    let merge = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "merge",
+            "--no-edit",
+            imported,
+        ])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    assert_eq!(git_ref(cwd, "MERGE_HEAD"), Some(latest.clone()));
+    std::fs::write(cwd.join(file), "base change\nticket change\n").unwrap();
+    git_fixture(cwd, &["add", file]);
+    let resolved = commit_fixture(cwd, "resolve conflict");
+    assert_eq!(git_ref(cwd, "HEAD^1"), Some(published));
+    assert_eq!(git_ref(cwd, "HEAD^2"), Some(latest));
+    publisher
+        .push(cwd, &resolved, "meloetta/GH-12")
+        .await
+        .unwrap();
+    assert_eq!(git_ref(&fixture.github.remote, HEAD_BRANCH), Some(resolved));
 }
 
 #[tokio::test(start_paused = true)]

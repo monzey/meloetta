@@ -337,6 +337,17 @@ remise automatiquement après réussite. Un échec définitif déclenche une rep
 avec le SHA et le lien du run, après le délai de relance habituel. La copie de
 travail est conservée.
 
+Si GitHub calcule encore la possibilité de fusionner la PR, Meloetta poursuit
+le suivi. Lorsqu’un conflit est confirmé pour le SHA publié, le tableau de bord
+affiche « Conflit de fusion avec la branche de base ». Meloetta récupère la
+branche de base depuis GitHub avec son jeton de publication dans un dépôt
+temporaire isolé, puis importe `refs/remotes/meloetta/<base>` dans la copie du
+ticket sans modifier le clone source. Une panne de récupération réessaie la
+synchronisation après un délai croissant. Après import et délai de relance,
+l’agent peut fusionner la base hors ligne, sans rebase, exécuter les vérifications
+du workflow et republier sur la même PR avec `github_publish` puis
+`github_handoff`.
+
 Pour demander une révision, écris dans la PR et remets le label sur l'issue.
 Le prochain cycle éligible reprend la même copie, même après un redémarrage.
 `github_review_feedback` y fournit les revues, les commentaires et les fils

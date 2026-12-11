@@ -106,9 +106,16 @@ impl ReviewTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeConflict {
+    pub base: String,
+    pub base_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewOutcome {
     Waiting,
+    Conflicting(MergeConflict),
     Ready,
     Failed,
     Changed,
@@ -454,6 +461,14 @@ pub trait Agent {
         _target: &ReviewTarget,
     ) -> impl Future<Output = Option<ReviewCheck>> + Send {
         async { None }
+    }
+
+    fn sync_review_base(
+        &self,
+        _cwd: &Path,
+        _conflict: &MergeConflict,
+    ) -> impl Future<Output = Result<String, String>> + Send {
+        async { Err("base synchronization is unavailable".into()) }
     }
 
     fn run(

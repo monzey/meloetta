@@ -6,8 +6,8 @@ use axum::{
 use meloetta::{
     adapters::codex::Codex,
     agent::{
-        Agent, CiObservation, CiStatus, Outcome, ReviewCheck, ReviewObservation, ReviewOutcome,
-        ReviewTarget, Run, SessionEvent, TokenUsage,
+        Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReviewCheck, ReviewObservation,
+        ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
     },
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker, normalized},
@@ -109,6 +109,7 @@ struct FakeAgent {
 struct FakeReview {
     tracker: FakeTracker,
     checks: Arc<Mutex<VecDeque<ReviewCheck>>>,
+    base_syncs: Arc<Mutex<usize>>,
 }
 
 impl Agent for FakeAgent {
@@ -143,6 +144,22 @@ impl Agent for FakeAgent {
             issue.labels.clear();
         }
         Some(check)
+    }
+
+    async fn sync_review_base(
+        &self,
+        cwd: &Path,
+        conflict: &MergeConflict,
+    ) -> Result<String, String> {
+        assert!(cwd.join(".git").is_dir());
+        assert_eq!(conflict.base, "main");
+        assert_eq!(conflict.base_sha, "b".repeat(40));
+        let mut syncs = self.review.as_ref().unwrap().base_syncs.lock().unwrap();
+        *syncs += 1;
+        if *syncs == 1 {
+            return Err("temporary fetch failure".into());
+        }
+        Ok("refs/remotes/meloetta/main".into())
     }
 
     fn run(
@@ -589,6 +606,7 @@ fn review_fixture(
     let review = FakeReview {
         tracker: tracker.clone(),
         checks: checks.clone(),
+        base_syncs: Arc::default(),
     };
     let mut runner = Orchestrator::from_workflow(path, move |workflow| {
         let settings = &workflow.settings.workspace;
@@ -729,6 +747,89 @@ async fn temporary_ci_error_keeps_the_observation_and_failure_resumes_with_run()
     second.finish.send(Outcome::Permanent("test")).unwrap();
     step(90_000).await;
     assert!(fixture.launches.try_recv().is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_conflict_resumes_codex_after_base_sync_and_backoff() {
+    assert_merge_recovery(AgentKind::Codex).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_conflict_resumes_antigravity_after_base_sync_and_backoff() {
+    assert_merge_recovery(AgentKind::Antigravity).await;
+}
+
+async fn assert_merge_recovery(kind: AgentKind) {
+    let conflict = ReviewOutcome::Conflicting(MergeConflict {
+        base: "main".into(),
+        base_sha: "b".repeat(40),
+    });
+    let (mut fixture, dashboard, checks) = review_fixture(
+        vec![ticket("first", 1)],
+        [
+            review_check(ReviewOutcome::Waiting, None),
+            review_check(conflict.clone(), None),
+            review_check(conflict, None),
+        ],
+    );
+    let first = fixture.launch().await;
+    let copy = first.run.cwd.clone();
+    track_published(first).await;
+    let workflow_path = fixture._temp.path().join("WORKFLOW.md");
+    let workflow = std::fs::read_to_string(&workflow_path).unwrap();
+    let configured_kind = serde_json::to_string(&kind).unwrap();
+    std::fs::write(
+        &workflow_path,
+        workflow.replace("agent:\n", &format!("agent:\n  kind: {configured_kind}\n")),
+    )
+    .unwrap();
+
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["retry"]["reason"], "ci_waiting");
+    assert!(fixture.launches.try_recv().is_err());
+    step(30_000).await;
+    let row = dashboard_json(&dashboard, "/api/v1/first").await;
+    assert_eq!(row["retry"]["reason"], "pr_merge_conflict");
+    assert_eq!(row["last_result"]["event"], "pr_merge_conflict");
+    assert_eq!(row["review"]["awaiting_review"], true);
+    assert!(
+        row["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| { step["summary"] == "Conflit de fusion avec la branche de base" })
+    );
+    step(29_999).await;
+    assert_eq!(checks.lock().unwrap().len(), 1);
+    assert!(fixture.launches.try_recv().is_err());
+
+    step(1).await;
+    assert!(checks.lock().unwrap().is_empty());
+    step(9_999).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.cwd, copy);
+    assert_eq!(resumed.run.agent_kind, kind);
+    let prompt = &resumed.run.prompt;
+    for instruction in [
+        "refs/remotes/meloetta/main",
+        "git merge",
+        "sans rebase",
+        "des deux côtés",
+        "vérifications du workflow",
+        "github_publish",
+        "github_handoff",
+    ] {
+        assert!(prompt.contains(instruction), "{prompt}");
+    }
+    assert!(
+        !prompt.contains("Reprends à l’étape de publication"),
+        "{prompt}"
+    );
+    resumed.finish.send(Outcome::Permanent("test")).unwrap();
     fixture.stop().await;
 }
 

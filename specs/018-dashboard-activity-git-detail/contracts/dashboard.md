@@ -58,6 +58,12 @@ En plus des champs du ticket (`issue_id`, `issue_identifier`, `issue_title`, `is
 
 Un ticket inconnu renvoie toujours `404 Not Found` avec `{"error":{"code":"issue_not_found","message":"Issue not found"}}`.
 
+Quand GitHub confirme un conflit pour la publication suivie, `last_result.event`
+et le motif de relance valent `pr_merge_conflict`. Le fil d’activité et
+l’interface affichent « Conflit de fusion avec la branche de base ». Ce motif
+couvre l’attente d’un nouvel essai de synchronisation ou le délai précédant la
+reprise de l’agent. Un calcul de fusion encore indéterminé conserve `ci_waiting`.
+
 ## Garanties de sécurité et confidentialité
 
 - Aucun payload brut d’intégration, variable d’environnement, jeton, identifiant secret, chemin de socket interne ou sortie brute de commande n’est exposé sur `/api/v1/state`, `/api/v1/events` ou `/api/v1/{issue_identifier}`.

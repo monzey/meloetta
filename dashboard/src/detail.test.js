@@ -207,7 +207,7 @@ function plainHtml(html) {
           attempt: 2,
           due_at: '2026-12-10T12:02:00Z',
           delay_ms: 120000,
-          reason: 'ci_waiting',
+          reason: 'pr_merge_conflict',
           agent_kind: 'codex',
         },
         last_turn_summary: null,
@@ -223,6 +223,6 @@ function plainHtml(html) {
     assert.match(emptyHtml, /Copie de travail indisponible/);
     assert.match(emptyHtml, /Aucun compte rendu de fin de tour enregistré/);
     assert.match(emptyHtml, /Aucune activité enregistrée/);
-    assert.match(emptyHtml, /Relance \(tentative 2\)/);
+    assert.match(emptyHtml, /Relance \(tentative 2\) · Conflit de fusion avec la branche de base/);
   });
 });
