@@ -402,6 +402,13 @@ l’agent peut fusionner la base hors ligne, sans rebase, exécuter les vérific
 du workflow et republier sur la même PR avec `github_publish` puis
 `github_handoff`.
 
+Après la remise, Meloetta continue à vérifier les PR ouvertes et prêtes pour
+revue qui correspondent à une publication et à une copie du workflow. Si une
+évolution de la branche de base introduit un conflit confirmé, il synchronise
+la base, repasse la même PR en brouillon et rétablit le label de routage.
+La résolution reprend dans la copie existante. Le commit de correction doit
+passer la CI avant que la PR soit remise en revue.
+
 Pour demander une révision, écris dans la PR et remets le label sur l'issue.
 Le prochain cycle éligible reprend la même copie, même après un redémarrage.
 `github_review_feedback` y fournit les revues, les commentaires et les fils

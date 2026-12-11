@@ -10,7 +10,10 @@ use meloetta::{
         grok::Grok,
         publication::request_publication,
     },
-    agent::{Agent, MergeConflict, ReviewCheck, ReviewTarget, Run, SessionEvent},
+    agent::{
+        Agent, MergeConflict, ReadyReview, ReviewCheck, ReviewOutcome, ReviewTarget, Run,
+        SessionEvent,
+    },
     dashboard,
     orchestrator::Orchestrator,
     tracker::Ticket,
@@ -105,6 +108,47 @@ impl Agent for WorkflowAgents {
                 .as_ref()
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Unknown => false,
+        }
+    }
+
+    async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
+        match &self.publisher {
+            Some(publisher) => publisher.ready_reviews().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn check_ready_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        reactivating: bool,
+    ) -> ReviewOutcome {
+        match &self.publisher {
+            Some(publisher) => {
+                publisher
+                    .check_ready_review(ticket, cwd, target, reactivating)
+                    .await
+            }
+            None => ReviewOutcome::Blocked,
+        }
+    }
+
+    async fn reactivate_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        conflict: Option<&MergeConflict>,
+    ) -> Result<bool, ReviewOutcome> {
+        match &self.publisher {
+            Some(publisher) => {
+                publisher
+                    .reactivate_review(ticket, cwd, target, conflict)
+                    .await
+            }
+            None => Err(ReviewOutcome::Blocked),
         }
     }
 

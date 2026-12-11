@@ -129,6 +129,11 @@ pub struct ReviewCheck {
     pub outcome: ReviewOutcome,
 }
 
+pub struct ReadyReview {
+    pub identifier: String,
+    pub target: ReviewTarget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityKind {
@@ -452,6 +457,31 @@ impl SessionEvent {
 pub trait Agent {
     fn supports_publication(&self, _kind: AgentKind) -> bool {
         false
+    }
+
+    fn ready_reviews(&self) -> impl Future<Output = Result<Vec<ReadyReview>, String>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    fn check_ready_review(
+        &self,
+        _ticket: &Ticket,
+        _cwd: &Path,
+        _target: &ReviewTarget,
+        _reactivating: bool,
+    ) -> impl Future<Output = ReviewOutcome> + Send {
+        async { ReviewOutcome::Blocked }
+    }
+
+    /// Return whether the reactivated draft still needs conflict resolution.
+    fn reactivate_review(
+        &self,
+        _ticket: &Ticket,
+        _cwd: &Path,
+        _target: &ReviewTarget,
+        _conflict: Option<&MergeConflict>,
+    ) -> impl Future<Output = Result<bool, ReviewOutcome>> + Send {
+        async { Err(ReviewOutcome::Blocked) }
     }
 
     fn follow_review(

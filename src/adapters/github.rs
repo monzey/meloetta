@@ -183,6 +183,19 @@ impl GitHub {
         url
     }
 
+    async fn read_issue(&self, number: u64) -> Result<Issue, String> {
+        let issue: Issue = self
+            .get(self.issue_url(number), false)
+            .await?
+            .json()
+            .await
+            .map_err(|_| "invalid GitHub issue")?;
+        if issue.number != number {
+            return Err("GitHub returned a different ticket".into());
+        }
+        Ok(issue)
+    }
+
     async fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, String> {
         let mut first = self.issue_url(number);
         first
@@ -274,6 +287,22 @@ impl Tracker for GitHub {
         publish::ticket_number(ticket).is_ok()
     }
 
+    async fn issue_by_identifier(
+        &self,
+        identifier: &str,
+        routing: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
+        let number = identifier
+            .strip_prefix("GH-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|number| *number > 0 && identifier == format!("GH-{number}"))
+            .ok_or("invalid GitHub ticket identifier")?;
+        let Some(ticket) = Self::normalize(self.read_issue(number).await?)? else {
+            return Ok(None);
+        };
+        self.enrich(ticket, number, routing).await.map(Some)
+    }
+
     async fn issues_by_states(
         &self,
         states: &[String],
@@ -323,19 +352,14 @@ impl Tracker for GitHub {
             .as_ref()
             .and_then(|value| value["number"].as_u64())
             .ok_or("GitHub ticket number missing")?;
-        let issue: Issue = self
-            .get(self.issue_url(number), false)
-            .await?
-            .json()
-            .await
-            .map_err(|_| "invalid GitHub issue")?;
-        if issue.id.to_string() != ticket.id || issue.number != number {
+        let issue = self.read_issue(number).await?;
+        if issue.id.to_string() != ticket.id {
             return Err("GitHub returned a different ticket".into());
         }
-        let Some(ticket) = Self::normalize(issue)? else {
+        let Some(current) = Self::normalize(issue)? else {
             return Ok(None);
         };
-        self.enrich(ticket, number, routing).await.map(Some)
+        self.enrich(current, number, routing).await.map(Some)
     }
 }
 
