@@ -1,10 +1,7 @@
-export const number = new Intl.NumberFormat('fr');
-export const date = new Intl.DateTimeFormat('fr', { dateStyle: 'medium', timeStyle: 'medium' });
-
 export const connectionLabels = {
   loading: 'Connexion…',
   live: 'En direct',
-  reconnecting: 'Connexion interrompue · reconnexion…',
+  reconnecting: 'Connexion interrompue, reconnexion…',
 };
 
 export const labels = {
@@ -124,10 +121,6 @@ export const gitFileStatuses = {
   untracked: 'Non suivi',
   unmerged: 'Conflit',
 };
-
-export function seconds(value) {
-  return `${number.format(Math.max(0, Math.floor(value)))} s`;
-}
 
 export function reason(code) {
   return reasons[code] ?? code.replaceAll('_', ' ');
