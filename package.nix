@@ -29,6 +29,8 @@ rustPlatform.buildRustPackage {
       ./dashboard/vite.config.js
       ./src
       ./tests
+      ./.specify/scripts/bash
+      ./.specify/templates
     ];
   };
 
