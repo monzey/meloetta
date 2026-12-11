@@ -970,8 +970,9 @@ async fn review_cycle_reuses_the_copy_and_pull_with_or_without_restart() {
             .unwrap();
         std::fs::write(fixture.cwd.join("keep-me"), "same workspace").unwrap();
         let start = || {
+            // Candidate reads resume after the worker finishes when there is only one slot.
             let workflow = Workflow::parse(
-                "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [route]\nworkspace:\n  root: /unused\n  source: /unused\npolling:\n  interval_ms: 20\nagent:\n  max_turns: 1\n---\nfixture",
+                "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [route]\nworkspace:\n  root: /unused\n  source: /unused\npolling:\n  interval_ms: 20\nagent:\n  max_concurrent_agents: 1\n  max_turns: 1\n---\nfixture",
             ).unwrap();
             let (shutdown, receiver) = watch::channel(false);
             let runner = Orchestrator::new(

@@ -10,7 +10,7 @@ use meloetta::{
         ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
     },
     orchestrator::Orchestrator,
-    tracker::{Ticket, Tracker},
+    tracker::{Ticket, Tracker, normalized},
     workflow::{AgentKind, CodexSettings, HooksSettings, Workflow},
     workspace::Workspaces,
 };
@@ -34,6 +34,7 @@ struct State {
     tickets: Vec<Ticket>,
     refreshes: usize,
     fail_reads: bool,
+    fail_refresh_for: Option<String>,
     terminal_read_error: Option<&'static str>,
     on_refresh: Option<Withdrawal>,
 }
@@ -64,7 +65,7 @@ impl Tracker for FakeTracker {
         Ok(state
             .tickets
             .iter()
-            .filter(|ticket| states.contains(&ticket.state))
+            .filter(|ticket| states.contains(&normalized(&ticket.state)))
             .cloned()
             .collect())
     }
@@ -80,7 +81,7 @@ impl Tracker for FakeTracker {
             Some(Withdrawal::Unavailable) => state.fail_reads = true,
             None => {}
         }
-        if state.fail_reads {
+        if state.fail_reads || state.fail_refresh_for.as_ref() == Some(&ticket.id) {
             return Err("unavailable".into());
         }
         Ok(state
@@ -253,7 +254,7 @@ fn workspace_fixture(poll_ms: u64, max_turns: u64) -> (tempfile::TempDir, Worksp
     let workspaces = Workspaces::new(&root, &source).unwrap();
     let workflow_path = temp.path().join("WORKFLOW.md");
     std::fs::write(&workflow_path, format!(
-            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: {poll_ms}\nagent:\n  max_retry_backoff_ms: 12000\n  max_turns: {max_turns}\n---\n{{{{ issue.description }}}}",
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: {poll_ms}\nagent:\n  max_concurrent_agents: 1\n  max_retry_backoff_ms: 12000\n  max_turns: {max_turns}\n---\n{{{{ issue.description }}}}",
             root.display(), source.display()
         )).unwrap();
     let workflow = Workflow::load(&workflow_path).unwrap();
@@ -278,6 +279,38 @@ impl Fixture {
             workflow,
             tracker,
             stall_timeout_ms.is_none(),
+        )
+    }
+
+    fn concurrent(tickets: Vec<Ticket>, limits: &str) -> (Self, Router) {
+        let (temp, workspaces, _) = workspace_fixture(100, 1);
+        let path = temp.path().join("WORKFLOW.md");
+        let config = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("  max_concurrent_agents: 1", limits);
+        let mut workflow = Workflow::parse(&config).unwrap();
+        workflow
+            .settings
+            .tracker
+            .active_states
+            .push("queued".into());
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = tickets;
+        let (launch, launches) = mpsc::unbounded_channel();
+        let mut runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: None,
+            },
+        );
+        let dashboard = runner.enable_dashboard().router();
+        (
+            Self::spawn(temp, workspaces, tracker, launches, runner),
+            dashboard,
         )
     }
 
@@ -1259,6 +1292,192 @@ async fn dashboard_and_logs_attribute_metrics_across_quota_fallback() {
     assert_eq!(metrics[3]["agent_kind"], "antigravity");
     assert_eq!(metrics[3]["seconds_running"], 6.0);
     assert_eq!(metrics[3]["total_tokens"], 32);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_launches_use_reconciled_states_and_keep_one_attempt_per_ticket() {
+    let logs = capture_logs();
+    let first_ticket = ticket("first", 1);
+    let waiting = ticket("waiting", 2);
+    let other_ticket = Ticket {
+        state: "queued".into(),
+        ..ticket("concurrent-metrics", 3)
+    };
+    let (mut fixture, dashboard) = Fixture::concurrent(
+        vec![first_ticket.clone(), first_ticket, waiting, other_ticket],
+        "  max_concurrent_agents: 2\n  max_concurrent_agents_by_state: {' OPEN ': 1}",
+    );
+    let mut launches = [fixture.launch().await, fixture.launch().await];
+    launches.sort_by_key(|launch| launch.run.key);
+    let [first, other] = launches;
+    assert_eq!(first.run.ticket.id, "first");
+    assert_eq!(other.run.ticket.id, "concurrent-metrics");
+
+    step(1000).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["counts"]["running"], 2);
+    assert_eq!(state["running"][0]["issue_id"], "first");
+    assert_eq!(state["running"][1]["issue_id"], "concurrent-metrics");
+    assert_eq!(state["agent_totals"]["seconds_running"], 2.0);
+    let detail = dashboard_json(&dashboard, "/api/v1/concurrent-metrics").await;
+    assert_eq!(detail["running"]["issue_id"], "concurrent-metrics");
+    assert!(fixture.launches.try_recv().is_err());
+
+    {
+        let mut tracker = fixture.tracker.0.lock().unwrap();
+        tracker.fail_refresh_for = Some("first".into());
+        tracker.tickets[0].state = " Queued ".into();
+    }
+    other.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(0).await;
+    let events = logs.events("concurrent-metrics");
+    let metrics = events
+        .iter()
+        .find(|entry| entry["fields"]["event"] == "session_metrics")
+        .unwrap();
+    assert_eq!(metrics["fields"]["seconds_running"], 2.0);
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(!*first.stop.borrow());
+    assert_eq!(
+        dashboard_json(&dashboard, "/api/v1/state").await["counts"]["running"],
+        1,
+    );
+
+    fixture.tracker.0.lock().unwrap().fail_refresh_for = None;
+    step(100).await;
+    let next = fixture.launch().await;
+    assert_eq!(next.run.ticket.id, "waiting");
+    assert!(!*first.stop.borrow());
+    first.finish.send(Outcome::Permanent("fixture")).unwrap();
+    next.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_wait_for_both_limits_while_other_tickets_stop_independently() {
+    for (limits, initial_neighbor) in [
+        ("  max_concurrent_agents: 2", "blocker"),
+        (
+            "  max_concurrent_agents: 3\n  max_concurrent_agents_by_state: {open: 1}",
+            "survivor",
+        ),
+    ] {
+        let survivor_ticket = Ticket {
+            state: "queued".into(),
+            ..ticket("survivor", 3)
+        };
+        let (mut fixture, dashboard) = Fixture::concurrent(
+            vec![ticket("retry", 1), ticket("blocker", 2), survivor_ticket],
+            limits,
+        );
+        let mut launches = [fixture.launch().await, fixture.launch().await];
+        launches.sort_by_key(|launch| launch.run.key);
+        let [first, neighbor] = launches;
+        assert_eq!(first.run.ticket.id, "retry");
+        assert_eq!(neighbor.run.ticket.id, initial_neighbor);
+        first.finish.send(Outcome::Transient("fixture")).unwrap();
+        step(0).await;
+        step(100).await;
+        let replacement = fixture.launch().await;
+        let (blocker, survivor) = if initial_neighbor == "blocker" {
+            (neighbor, replacement)
+        } else {
+            (replacement, neighbor)
+        };
+        assert_eq!(blocker.run.ticket.id, "blocker");
+        assert_eq!(survivor.run.ticket.id, "survivor");
+
+        step(9_900).await;
+        let state = dashboard_json(&dashboard, "/api/v1/state").await;
+        assert_eq!(state["counts"]["running"], 2);
+        assert_eq!(state["counts"]["retrying"], 1);
+        assert_eq!(state["retrying"][0]["issue_id"], "retry");
+        assert_eq!(state["retrying"][0]["reason"], "slot_unavailable");
+        assert!(fixture.launches.try_recv().is_err());
+
+        fixture.tracker.0.lock().unwrap().tickets[1].state = "closed".into();
+        let (reply, result) = oneshot::channel();
+        survivor
+            .events
+            .send(SessionEvent::TurnCompleted {
+                key: survivor.run.key,
+                reply,
+            })
+            .unwrap();
+        assert!(result.await.unwrap().is_ok());
+        step(100).await;
+        assert!(*blocker.stop.borrow());
+        assert!(!*survivor.stop.borrow());
+        assert!(blocker.run.cwd.exists());
+        blocker.finish.send(Outcome::Cancelled).unwrap();
+        step(100).await;
+        assert!(!blocker.run.cwd.exists());
+        assert!(survivor.run.cwd.exists());
+        assert!(fixture.launches.try_recv().is_err());
+
+        step(10_000).await;
+        let retry = fixture.launch().await;
+        assert_eq!(retry.run.ticket.id, "retry");
+        assert_eq!(retry.run.cwd, first.run.cwd);
+        assert_ne!(retry.run.key, first.run.key);
+        first
+            .events
+            .send(SessionEvent::Finished {
+                key: first.run.key,
+                outcome: Outcome::Permanent("obsolete"),
+                finished_at: Instant::now(),
+            })
+            .unwrap();
+        step(100).await;
+        let state = dashboard_json(&dashboard, "/api/v1/state").await;
+        assert_eq!(state["counts"]["running"], 2);
+        assert_eq!(state["counts"]["retrying"], 0);
+        assert!(fixture.launches.try_recv().is_err());
+
+        fixture.shutdown.send(true).unwrap();
+        step(0).await;
+        assert!(*retry.stop.borrow());
+        assert!(*survivor.stop.borrow());
+        retry.finish.send(Outcome::Cancelled).unwrap();
+        step(0).await;
+        assert!(!fixture.task.is_finished());
+        survivor.finish.send(Outcome::Cancelled).unwrap();
+        fixture.task.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reloading_lower_concurrency_waits_for_existing_sessions_to_finish() {
+    let (mut fixture, _) = Fixture::with_reload(vec![
+        ticket("first", 1),
+        ticket("second", 2),
+        ticket("third", 3),
+    ]);
+    let first = fixture.launch().await;
+    let content = std::fs::read_to_string(fixture.workflow_path()).unwrap();
+    fixture.replace_workflow(&content.replace(
+        "max_concurrent_agents: 1",
+        "max_concurrent_agents: 3\n  max_concurrent_agents_by_state: {open: 2}",
+    ));
+    step(100).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.id, "second");
+    assert!(fixture.launches.try_recv().is_err());
+
+    fixture.replace_workflow(&content);
+    step(100).await;
+    assert!(!*first.stop.borrow());
+    assert!(!*second.stop.borrow());
+    first.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    second.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(100).await;
+    let third = fixture.launch().await;
+    assert_eq!(third.run.ticket.id, "third");
+    third.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
 }
 
 #[tokio::test(start_paused = true)]

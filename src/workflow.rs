@@ -1,6 +1,7 @@
 use crate::tracker::{Ticket, normalized};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     env,
     ffi::OsString,
     fs,
@@ -162,7 +163,9 @@ impl Default for Polling {
 pub struct AgentSettings {
     pub kind: AgentKind,
     pub fallback: Vec<AgentKind>,
-    max_concurrent_agents: u64,
+    pub max_concurrent_agents: u64,
+    #[serde(deserialize_with = "state_limits")]
+    max_concurrent_agents_by_state: HashMap<String, u64>,
     pub max_turns: u64,
     pub max_retry_backoff_ms: u64,
 }
@@ -172,7 +175,8 @@ impl Default for AgentSettings {
         Self {
             kind: AgentKind::Codex,
             fallback: Vec::new(),
-            max_concurrent_agents: 1,
+            max_concurrent_agents: 10,
+            max_concurrent_agents_by_state: HashMap::new(),
             max_turns: 20,
             max_retry_backoff_ms: 300_000,
         }
@@ -180,9 +184,41 @@ impl Default for AgentSettings {
 }
 
 impl AgentSettings {
+    pub fn state_limit(&self, state: &str) -> u64 {
+        self.max_concurrent_agents_by_state
+            .get(&normalized(state))
+            .copied()
+            .unwrap_or(self.max_concurrent_agents)
+    }
+
     pub fn preference(&self) -> impl Iterator<Item = AgentKind> + '_ {
         std::iter::once(self.kind).chain(self.fallback.iter().copied())
     }
+}
+
+fn state_limits<'de, D>(deserializer: D) -> Result<HashMap<String, u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = yaml_serde::Mapping::deserialize(deserializer)?;
+    let mut limits = HashMap::<String, u64>::new();
+    for (state, limit) in entries {
+        let Some(state) = state
+            .as_str()
+            .map(normalized)
+            .filter(|state| !state.is_empty())
+        else {
+            continue;
+        };
+        let Some(limit) = limit.as_u64().filter(|limit| *limit > 0) else {
+            continue;
+        };
+        limits
+            .entry(state)
+            .and_modify(|previous| *previous = (*previous).min(limit))
+            .or_insert(limit);
+    }
+    Ok(limits)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash, Serialize)]
@@ -504,13 +540,13 @@ impl Workflow {
             return Err("hooks.timeout_ms must be positive".into());
         }
         settings.hooks.normalize();
-        if settings.agent.max_concurrent_agents != 1
+        if settings.agent.max_concurrent_agents == 0
             || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0
             || settings.polling.interval_ms == 0
         {
             return Err(
-                "expected a single slot and positive max_turns, polling interval and retry backoff"
+                "expected positive concurrency, max_turns, polling interval and retry backoff"
                     .into(),
             );
         }

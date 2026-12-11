@@ -99,6 +99,34 @@ fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
 }
 
 #[test]
+fn concurrency_limits_accept_positive_global_and_ignore_invalid_state_entries() {
+    let parse = |settings: &str| {
+        Workflow::parse(&CONFIG.replace("workspace:", &format!("agent:\n{settings}workspace:")))
+    };
+    for value in ["1", "3", "18446744073709551615"] {
+        assert!(parse(&format!("  max_concurrent_agents: {value}\n")).is_ok());
+    }
+    for value in ["0", "-1", "1.5", "invalid"] {
+        assert!(parse(&format!("  max_concurrent_agents: {value}\n")).is_err());
+    }
+    let default = Workflow::parse(CONFIG).unwrap().settings.agent;
+    assert_eq!(default.max_concurrent_agents, 10);
+    assert_eq!(default.state_limit("open"), 10);
+
+    let limits = parse(
+        "  max_concurrent_agents: 4\n  max_concurrent_agents_by_state: \
+         {' OPEN ': 2, open: 3, closed: 0, queued: -1, paused: nope, draft: 1.5, 42: 2}\n",
+    )
+    .unwrap()
+    .settings
+    .agent;
+    assert_eq!(limits.state_limit(" Open "), 2);
+    for state in ["closed", "queued", "paused", "draft", "42", "missing"] {
+        assert_eq!(limits.state_limit(state), 4, "{state}");
+    }
+}
+
+#[test]
 fn codex_stall_timeout_defaults_and_accepts_signed_integers() {
     let parse = |value: &str| {
         Workflow::parse(&CONFIG.replace(

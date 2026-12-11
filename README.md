@@ -71,6 +71,19 @@ authentifie l’agent.
    résolue depuis le répertoire courant. Les deux chemins acceptent `~` en tête
    et les références d’environnement `$VAR`.
 
+`agent.max_concurrent_agents` fixe le plafond global des tentatives simultanées.
+Il accepte un entier strictement positif et vaut 10 par défaut. Le workflow du
+dépôt fixe ce plafond à 1. `agent.max_concurrent_agents_by_state` permet de
+fixer un plafond par état, par exemple `{open: 2}` pour les tickets GitHub
+ouverts. Les clés ignorent la casse et les espaces aux extrémités. Les entrées
+invalides sont ignorées et la plus petite valeur valide départage les clés
+équivalentes. Un état sans plafond propre utilise le plafond global.
+
+Les premiers lancements et les relances doivent disposer d’un créneau aux deux
+plafonds. Meloetta compte les tentatives selon leur dernier état réconcilié,
+jusqu’à leur fin effective. Une baisse de plafond peut retarder les admissions
+pendant que les tentatives en cours se poursuivent.
+
 `agent.max_turns` fixe le nombre maximal de tours Codex par tentative. Il accepte
 un entier strictement positif et vaut 20 par défaut. Le workflow du dépôt fixe
 explicitement cette limite à 1. Après chaque tour réussi, Meloetta relit le ticket.
@@ -248,10 +261,17 @@ l’agent (`Codex`, `Antigravity` ou `Grok`). Pour chaque publication suivie, el
 indique le dernier état CI observé, son horodatage et le lien du run GitHub
 Actions dès qu’il est disponible.
 
+La granularité dépend du flux natif de l’agent. Codex peut fournir le texte des
+étapes de `Réflexion`. Pour cette catégorie, le
+[mode headless d’Antigravity](https://antigravity.google/docs/cli/headless/)
+(`agy --output-format stream-json`) fournit uniquement le compteur
+`usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
+Antigravity et ajoute le message assemblé à la clôture de l’étape.
+
 Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
 `GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
 l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou
-de la relance, le dernier compte rendu de fin de tour borné, la timeline
+de la relance, le dernier compte rendu de tour borné, la timeline
 d’activité bornée aux 50 dernières étapes ainsi qu’un aperçu Git en lecture seule
 de la copie de travail (branche courante, SHA de `HEAD`, commits locaux en avance
 et fichiers modifiés en chemins relatifs ; `null` sans erreur lorsque la copie
