@@ -22,7 +22,7 @@ workspace:
   root: /tmp/meloetta-workspaces-monzey
 agent:
   kind: codex
-  fallback: [antigravity]
+  fallback: [antigravity, grok]
   max_concurrent_agents: 2
   max_turns: 1
   max_retry_backoff_ms: 300000
@@ -53,6 +53,25 @@ demandées par les commentaires dans le périmètre du ticket. Suis le cycle Spe
 Si l’outil indique une PR fermée, fusionnée ou hors périmètre, rapporte le blocage
 et termine la tentative avant toute publication.
 {% endif %}
+
+## Vérifications
+
+La cible `github_contract` utilise des sockets locaux et s’exécute dans le job
+`test` de `.github/workflows/nix.yml`. Pour les tests Cargo locaux, utilise la
+commande suivante, dans devenv si disponible. Elle s’applique dès le premier
+contrôle et lors des reprises après un échec de CI, même si un artefact Spec Kit
+prescrit la suite complète. N’essaie pas d’ouvrir un socket pour vérifier cette
+restriction.
+
+```sh
+cargo test --locked --lib --bins \
+  --test antigravity_contract --test codex_contract --test grok_contract \
+  --test orchestration --test speckit --test workflow --test workspace
+```
+
+Ajoute les nouvelles cibles d’intégration du ticket qui fonctionnent sans socket.
+Évite toute commande qui inclut `github_contract`, notamment `cargo test --locked`
+sans sélection de cibles et `nix build` avec les tests du paquet activés.
 
 ## Cycle Spec Kit
 
@@ -103,11 +122,8 @@ ticket qui sortent de ce périmètre.
 ## Passage en revue
 
 Quand le cycle est complet, relis le diff et exécute les vérifications disponibles.
-Pour Meloetta, lance les tests Cargo, en excluant uniquement la cible `github_contract`
-si le bac à sable refuse l'ouverture d'un socket TCP local. Dans ce cas, exécute toutes
-les autres cibles et consigne précisément ce contrôle reporté. Corrige tout échec
-de test effectif avant publication. Si un autre contrôle requis est bloqué, indique-le
-sans publier.
+Corrige tout échec des tests locaux avant publication. Si un contrôle local requis
+est bloqué, indique la commande et la cause, sans publier.
 
 Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
 avec `commit` au SHA complet de HEAD et un `title` descriptif au format
@@ -115,7 +131,9 @@ avec `commit` au SHA complet de HEAD et un `title` descriptif au format
 `.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket avec `Closes #<numéro>` (numéro
 GitHub du ticket) pour que GitHub le ferme automatiquement au merge, résume les
 changements clés, indique les contrôles exécutés et leurs résultats, puis mentionne
-les risques et les vérifications reportées lorsqu’il y en a.
+les risques et les vérifications réellement bloquées lorsqu’il y en a. Pour les
+contrôles prévus dans GitHub Actions, indique simplement « Suite complète en CI
+(`nix.yml`) » dans la section « Vérifications exécutées ».
 Passe `draft: true` à la création pour que GitHub Actions exécute la suite complète
 sur la PR brouillon, y compris les tests HTTP locaux. La PR cible
 `{{ publication_base }}`. Utilise le lien renvoyé dans ton compte rendu et laisse
