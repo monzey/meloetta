@@ -72,6 +72,34 @@ get_repo_root() {
     (cd "$script_dir/../../.." && pwd)
 }
 
+is_github_issue() {
+    [[ "$1" =~ ^GH-[1-9][0-9]{0,19}$ ]]
+}
+
+# Read the issue from an actual Meloetta branch. Detached HEAD has no branch context.
+get_meloetta_issue() {
+    local ref
+    if ref=$(git -C "$1" symbolic-ref --quiet HEAD 2>/dev/null) &&
+        [[ "$ref" == refs/heads/meloetta/* ]] &&
+        is_github_issue "${ref#refs/heads/meloetta/}"; then
+        printf '%s\n' "${ref#refs/heads/meloetta/}"
+    fi
+}
+
+# An empty result means the ticket has no directory yet.
+find_issue_feature_dir() {
+    local repo_root="$1" issue="$2" candidate match=""
+    for candidate in "$repo_root/specs/$issue-"*; do
+        [[ -d "$candidate" ]] || continue
+        if [[ -n "$match" ]]; then
+            printf 'ERROR: Multiple feature directories for %s: %s and %s\n' "$issue" "$match" "$candidate" >&2
+            return 1
+        fi
+        match="$candidate"
+    done
+    printf '%s' "$match"
+}
+
 # Get current feature name from explicit state only.
 # Returns the feature identifier or empty string if none is set.
 # Feature state is set by SPECIFY_FEATURE (from create-new-feature or
@@ -186,9 +214,9 @@ get_feature_paths() {
 
     # Resolve feature directory.  Priority:
     #   1. SPECIFY_FEATURE_DIRECTORY env var (explicit override)
-    #   2. .specify/feature.json "feature_directory" key (persisted by specify command)
-    #   3. Error — no feature context available
-    local feature_dir
+    #   2. Ticket directory on a Meloetta branch (its identity overrides local state)
+    #   3. .specify/feature.json (including detached HEAD)
+    local feature_dir issue
     if [[ -n "${SPECIFY_FEATURE_DIRECTORY:-}" ]]; then
         feature_dir="$SPECIFY_FEATURE_DIRECTORY"
         # Normalize relative paths to absolute under repo root
@@ -197,6 +225,12 @@ get_feature_paths() {
         # work — unless the caller opted out for read-only resolution (#3025).
         if [[ "$no_persist" != true ]]; then
             _persist_feature_json "$repo_root" "$SPECIFY_FEATURE_DIRECTORY"
+        fi
+    elif issue=$(get_meloetta_issue "$repo_root") && [[ -n "$issue" ]]; then
+        feature_dir=$(find_issue_feature_dir "$repo_root" "$issue") || return 1
+        if [[ -z "$feature_dir" ]]; then
+            printf 'ERROR: No feature directory for %s. Run specify for this issue or set SPECIFY_FEATURE_DIRECTORY to its existing historical directory.\n' "$issue" >&2
+            return 1
         fi
     elif [[ -f "$repo_root/.specify/feature.json" ]]; then
         local _fd
