@@ -172,6 +172,7 @@ fn readable_reason(code: &str) -> String {
         "prompt_render_failed" => "Construction du prompt impossible".into(),
         "publication_agent_unavailable" => "Aucun agent configuré ne peut publier".into(),
         "review_pull_blocked" => "PR indisponible pour la revue".into(),
+        "max_failures_reached" => "Plafond d’échecs consécutifs atteint".into(),
         other => sanitize_reason_code(other).replace('_', " "),
     }
 }

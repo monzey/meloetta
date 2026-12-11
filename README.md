@@ -127,6 +127,43 @@ durée, ainsi que la dernière limite de débit reçue. Ils identifient l’agen
 [contrat des journaux](specs/009-codex-session-metrics/contracts/session-metrics.md)
 décrit les valeurs et leur unité.
 
+### Plafond d’échecs consécutifs
+
+Pour éviter qu’un ticket coincé dans une boucle d’échecs récurrents ne consomme
+indéfiniment des relances et des quotas, tu peux définir le champ optionnel
+`agent.max_consecutive_failures` dans `WORKFLOW.md` :
+
+```yaml
+agent:
+  max_consecutive_failures: 5   # optionnel : entier >= 1 (illimité si absent)
+```
+
+Lorsque ce champ est absent (ou `null`), Meloetta conserve son comportement
+historique sans plafond. Toute valeur entière strictement positive (`>= 1`) est
+validée au démarrage et appliquée à chaud lors d’un rechargement de
+`WORKFLOW.md` :
+
+- le compteur par ticket s’incrémente sur chaque échec transitoire d’exécution
+  (y compris tentative bloquée ou échec de hook/synchronisation) ainsi que sur
+  chaque échec de la CI suivie (`ci_failed`) ;
+- les événements qui ne sont pas des échecs du ticket **ne sont pas comptés** :
+  suspensions ou attentes de quota (`agent_quota_exhausted`,
+  `agent_quota_wait`), créneaux occupés (`slot_unavailable`), attente normale de
+  CI (`ci_waiting`), indisponibilité temporaire de lecture CI/tracker
+  (`ci_check_unavailable`, `issue_refresh_failed` avant lancement), continuations
+  propres (`continuation`), bascules de publication (`publication_agent_required`),
+  conflits de fusion (`pr_merge_conflict`) et interruptions liées à un arrêt du
+  service (`attempt_interrupted`) ;
+- le compteur repart à zéro dès qu’une tentative aboutit à une PR prête pour
+  revue (`review_ready`) ou à une remise locale réussie (`local_handoff`), lors
+  d’une nouvelle demande de révision humaine ou d’une relance manuelle ;
+- le compteur est persisté dans `.meloetta-recovery-*.json` afin d’être conservé
+  à travers un redémarrage pendant une attente de relance ;
+- lorsque le plafond est atteint, le ticket bascule en échec définitif avec le
+  motif `max_failures_reached` (« Plafond d’échecs consécutifs atteint » dans
+  le tableau de bord local et dans les commentaires de blocage GitHub si
+  `github_publish.blocked` est activé) et cesse d’être relancé.
+
 ## Configurer les hooks du cycle de vie des workspaces
 
 La section optionnelle `hooks` de `WORKFLOW.md` permet d’exécuter des scripts

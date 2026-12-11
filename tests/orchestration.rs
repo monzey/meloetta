@@ -4338,3 +4338,770 @@ async fn review_blocked_reports_and_hot_reload_of_blocked_preserves_ci_waiting()
     let _ = shutdown.send(true);
     task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn transient_failures_stop_at_max_consecutive_failures_and_report_blocked() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.max_consecutive_failures = Some(3);
+    workflow.settings.agent.max_retry_backoff_ms = 1_000;
+    workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: None,
+        blocked: Some(meloetta::workflow::GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let sink = BlockedSink::default();
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let mut orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: None,
+            },
+            sink: sink.clone(),
+        },
+    );
+    let dashboard = orchestrator.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+
+    for attempt in 1..=3 {
+        let launch = wait_for_launch(&mut launches).await;
+        if attempt == 3 {
+            let _ = launch.events.send(SessionEvent::Activity {
+                key: launch.run.key,
+                step: None,
+                turn_summary: Some("recurring test failure".into()),
+            });
+            step(10).await;
+        }
+        launch
+            .finish
+            .send(Outcome::Transient("agent_turn_timeout"))
+            .unwrap();
+        step(100).await;
+        if attempt < 3 {
+            let state = dashboard_json(&dashboard, "/api/v1/state").await;
+            assert_eq!(state["retrying"][0]["reason"], "agent_turn_timeout");
+            assert!(sink.reports.lock().unwrap().is_empty());
+            step(1_100).await;
+        }
+    }
+
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["counts"]["running"], 0);
+    assert_eq!(state["counts"]["retrying"], 0);
+    assert_eq!(state["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        state["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, "GH-1");
+    assert_eq!(reports[0].1.agent_kind, Some(AgentKind::Codex));
+    assert_eq!(reports[0].1.reason, "max_failures_reached");
+    assert_eq!(
+        reports[0].1.excerpt.as_deref(),
+        Some("recurring test failure")
+    );
+
+    step(10_000).await;
+    assert!(launches.try_recv().is_err());
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+    drop(temp);
+
+    // Limit of 1 stops immediately on the very first transient failure.
+    let (temp_one, workspaces_one, mut workflow_one) = workspace_fixture(100, 1);
+    workflow_one.settings.agent.max_consecutive_failures = Some(1);
+    let tracker_one = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-2", 1)],
+        ..State::default()
+    })));
+    let (tx_one, mut launches_one) = mpsc::unbounded_channel();
+    let mut orchestrator_one = Orchestrator::new(
+        workflow_one,
+        workspaces_one,
+        tracker_one,
+        FakeAgent {
+            launches: tx_one,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let dashboard_one = orchestrator_one.enable_dashboard().router();
+    let (shutdown_one, receiver_one) = watch::channel(false);
+    let task_one = tokio::spawn(orchestrator_one.run(receiver_one));
+    let first = wait_for_launch(&mut launches_one).await;
+    first
+        .finish
+        .send(Outcome::Transient("agent_stalled"))
+        .unwrap();
+    step(500).await;
+    let state_one = dashboard_json(&dashboard_one, "/api/v1/state").await;
+    assert_eq!(
+        state_one["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+    step(20_000).await;
+    assert!(launches_one.try_recv().is_err());
+    let _ = shutdown_one.send(true);
+    task_one.await.unwrap();
+    drop(temp_one);
+
+    // Absent limit retains unlimited retries beyond 3 consecutive transient failures.
+    let (temp_unlimited, workspaces_unlimited, mut workflow_unlimited) = workspace_fixture(100, 1);
+    workflow_unlimited.settings.agent.max_consecutive_failures = None;
+    workflow_unlimited.settings.agent.max_retry_backoff_ms = 500;
+    let tracker_unlimited = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-3", 1)],
+        ..State::default()
+    })));
+    let harness_unlimited = Fixture::with_tracker(
+        temp_unlimited,
+        workspaces_unlimited,
+        workflow_unlimited,
+        tracker_unlimited,
+        false,
+    );
+    let mut harness_unlimited = harness_unlimited;
+    for _ in 0..4 {
+        let launch = harness_unlimited.launch().await;
+        launch
+            .finish
+            .send(Outcome::Transient("agent_turn_timeout"))
+            .unwrap();
+        step(0).await;
+        step(700).await;
+    }
+    let fifth = harness_unlimited.launch().await;
+    fifth.finish.send(Outcome::Permanent("stop_test")).unwrap();
+    harness_unlimited.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ci_failures_and_mixed_failures_respect_max_consecutive_failures() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.max_consecutive_failures = Some(3);
+    workflow.settings.agent.max_retry_backoff_ms = 1_000;
+    workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: Some(meloetta::workflow::GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+        blocked: Some(meloetta::workflow::GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let run_url_1 = "https://github.com/test/project/actions/runs/101";
+    let run_url_2 = "https://github.com/test/project/actions/runs/102";
+    let checks = Arc::new(Mutex::new(VecDeque::from([
+        ReviewCheck {
+            outcome: ReviewOutcome::Waiting,
+            ci: Some(CiObservation {
+                status: CiStatus::Pending,
+                observed_at: time::OffsetDateTime::now_utc(),
+                run_url: Some(run_url_1.into()),
+            }),
+        },
+        ReviewCheck {
+            outcome: ReviewOutcome::Unavailable,
+            ci: None,
+        },
+        ReviewCheck {
+            outcome: ReviewOutcome::Failed,
+            ci: Some(CiObservation {
+                status: CiStatus::Failed,
+                observed_at: time::OffsetDateTime::now_utc(),
+                run_url: Some(run_url_1.into()),
+            }),
+        },
+        ReviewCheck {
+            outcome: ReviewOutcome::Failed,
+            ci: Some(CiObservation {
+                status: CiStatus::Failed,
+                observed_at: time::OffsetDateTime::now_utc(),
+                run_url: Some(run_url_2.into()),
+            }),
+        },
+    ])));
+    let sink = BlockedSink::default();
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let mut orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker.clone(),
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: Some(FakeReview {
+                    tracker,
+                    checks,
+                    base_syncs: Arc::new(Mutex::new(0)),
+                    ready: Arc::default(),
+                }),
+            },
+            sink: sink.clone(),
+        },
+    );
+    let dashboard = orchestrator.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+
+    // Failure #1: transient agent failure.
+    let first = wait_for_launch(&mut launches).await;
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+
+    // Attempt #2 publishes PR -> Waiting (ignored) -> Unavailable (ignored) -> Failed (#2).
+    let second = wait_for_launch(&mut launches).await;
+    track_published(second).await;
+    step(31_000).await;
+    step(31_000).await;
+    step(31_000).await;
+    step(1_200).await;
+
+    // Attempt #3 publishes PR -> Failed (#3 == limit) -> permanent max_failures_reached.
+    let third = wait_for_launch(&mut launches).await;
+    track_published(third).await;
+    step(31_000).await;
+
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["counts"]["running"], 0);
+    assert_eq!(state["counts"]["retrying"], 0);
+    assert_eq!(state["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        state["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+    assert_eq!(state["issues"][0]["review"]["awaiting_review"], false);
+    assert_eq!(state["issues"][0]["review"]["ci"]["run_url"], run_url_2);
+
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, "GH-1");
+    assert_eq!(reports[0].1.agent_kind, None);
+    assert_eq!(reports[0].1.reason, "max_failures_reached");
+    assert_eq!(reports[0].1.excerpt.as_deref(), Some(run_url_2));
+
+    step(40_000).await;
+    assert!(launches.try_recv().is_err());
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+    drop(temp);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_waits_and_slot_exhaustion_do_not_increment_failure_count() {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.max_concurrent_agents = 1;
+    workflow.settings.agent.kind = AgentKind::Codex;
+    workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
+    workflow.settings.agent.max_consecutive_failures = Some(2);
+    workflow.settings.agent.max_retry_backoff_ms = 1_000;
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let mut orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker.clone(),
+        FakeAgent {
+            launches: tx,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let dashboard = orchestrator.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+
+    // Failure #1 on GH-1 (count = 1 < 2).
+    let first = wait_for_launch(&mut launches).await;
+    assert_eq!(first.run.ticket.identifier, "GH-1");
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(100).await;
+
+    // Occupy the only slot with GH-2 so GH-1 hits slot_unavailable when its retry fires.
+    tracker.0.lock().unwrap().tickets.push(ticket("GH-2", 2));
+    step(150).await;
+    let blocker = wait_for_launch(&mut launches).await;
+    assert_eq!(blocker.run.ticket.identifier, "GH-2");
+    step(1_100).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "slot_unavailable");
+    blocker.finish.send(Outcome::Permanent("done")).unwrap();
+    step(1_200).await;
+
+    // GH-1 resumes on Codex -> QuotaExhausted -> switches to Antigravity (count still 1).
+    let codex_quota = wait_for_launch(&mut launches).await;
+    assert_eq!(codex_quota.run.ticket.identifier, "GH-1");
+    assert_eq!(codex_quota.run.agent_kind, AgentKind::Codex);
+    codex_quota
+        .finish
+        .send(Outcome::QuotaExhausted(None))
+        .unwrap();
+    step(100).await;
+
+    // Antigravity also hits QuotaExhausted -> agent_quota_wait (count still 1).
+    let agy_quota = wait_for_launch(&mut launches).await;
+    assert_eq!(agy_quota.run.ticket.identifier, "GH-1");
+    assert_eq!(agy_quota.run.agent_kind, AgentKind::Antigravity);
+    agy_quota
+        .finish
+        .send(Outcome::QuotaExhausted(None))
+        .unwrap();
+    step(100).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "agent_quota_wait");
+
+    // Advance past quota cooldown: GH-1 launches again (not blocked!) and only stops on failure #2.
+    step(1_200).await;
+    let resumed = wait_for_launch(&mut launches).await;
+    assert_eq!(resumed.run.ticket.identifier, "GH-1");
+    resumed
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(200).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["counts"]["retrying"], 0);
+    assert_eq!(state["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        state["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+
+    step(5_000).await;
+    assert!(launches.try_recv().is_err());
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+    drop(temp);
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_failures_reset_after_review_ready_and_local_handoff_relaunch() {
+    // Part A: review_ready + new human revision resets the counter.
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.max_consecutive_failures = Some(2);
+    workflow.settings.agent.max_retry_backoff_ms = 1_000;
+    workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: Some(meloetta::workflow::GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+        blocked: None,
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
+        outcome: ReviewOutcome::Ready,
+        ci: None,
+    }])));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker.clone(),
+        FakeAgent {
+            launches: tx,
+            announce_session: false,
+            review: Some(FakeReview {
+                tracker: tracker.clone(),
+                checks,
+                base_syncs: Arc::new(Mutex::new(0)),
+                ready: Arc::default(),
+            }),
+        },
+    );
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+
+    // Failure #1, then PR reaches review_ready (FakeReview clears routing label).
+    let first = wait_for_launch(&mut launches).await;
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    let second = wait_for_launch(&mut launches).await;
+    track_published(second).await;
+    step(31_000).await;
+
+    // Human requests a new revision by re-adding the routing label.
+    tracker.0.lock().unwrap().tickets[0]
+        .labels
+        .push("meloetta".into());
+    step(200).await;
+    // Counter was reset to 0: a transient failure must retry instead of hitting limit=2.
+    let rev_one = wait_for_launch(&mut launches).await;
+    rev_one
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    let rev_two = wait_for_launch(&mut launches).await;
+    tracker.0.lock().unwrap().tickets[0].labels.clear();
+    rev_two.finish.send(Outcome::ReviewReady).unwrap();
+    step(200).await;
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+    drop(temp);
+
+    // Part B: local_handoff + manual marker removal resets the counter.
+    let (temp_local, workspaces_local, mut workflow_local) = workspace_fixture(100, 1);
+    workflow_local.settings.agent.max_consecutive_failures = Some(2);
+    workflow_local.settings.agent.max_retry_backoff_ms = 1_000;
+    let tracker_local = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-2", 1)],
+        ..State::default()
+    })));
+    let mut harness = Fixture::with_tracker(
+        temp_local,
+        workspaces_local.clone(),
+        workflow_local,
+        tracker_local,
+        false,
+    );
+    let first = harness.launch().await;
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    let handed_off = harness.launch().await;
+    let marker = workspaces_local
+        .path(&handed_off.run.ticket)
+        .join(".git/meloetta-local-handoff");
+    handed_off.finish.send(Outcome::LocalHandoff).unwrap();
+    step(200).await;
+    assert!(marker.exists());
+
+    // Operator removes local handoff marker to trigger a manual relaunch.
+    std::fs::remove_file(&marker).unwrap();
+    step(200).await;
+    let relaunched_one = harness.launch().await;
+    relaunched_one
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    // Counter was reset: second attempt launches instead of blocking after 1 failure.
+    let relaunched_two = harness.launch().await;
+    relaunched_two.finish.send(Outcome::LocalHandoff).unwrap();
+    step(200).await;
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_consecutive_failures_hot_reload_and_recovery_persistence() {
+    // Part A: hot reload rejects invalid 0 and wakes/blocks pending retry when limit is lowered.
+    let (temp, _, _) = workspace_fixture(100, 1);
+    let root = temp.path().join("workspaces");
+    let source = temp.path().join("source");
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    let base_workflow = format!(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [meloetta]\ngithub_publish:\n  base: main\n  blocked:\n    label: meloetta-blocked\n    comment: true\npolling:\n  interval_ms: 100\nworkspace:\n  root: {}\n  source: {}\nagent:\n  max_concurrent_agents: 1\n  max_retry_backoff_ms: 60000\n  max_consecutive_failures: 5\n---\n",
+        root.display(),
+        source.display(),
+    );
+    std::fs::write(&workflow_path, &base_workflow).unwrap();
+
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let sink = BlockedSink::default();
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let tracker_cfg = tracker.clone();
+    let sink_cfg = sink.clone();
+    let mut orchestrator = Orchestrator::from_workflow(workflow_path.clone(), move |workflow| {
+        let workspaces = Workspaces::new(
+            &workflow.settings.workspace.root,
+            &workflow.settings.workspace.source,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((
+            workspaces,
+            tracker_cfg.clone(),
+            BlockedRecordingAgent {
+                inner: FakeAgent {
+                    launches: tx.clone(),
+                    announce_session: false,
+                    review: None,
+                },
+                sink: sink_cfg.clone(),
+            },
+        ))
+    })
+    .unwrap();
+    let dashboard = orchestrator.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+
+    // Accumulate 2 consecutive failures (now waiting 20s backoff).
+    let first = wait_for_launch(&mut launches).await;
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(10_200).await;
+    let second = wait_for_launch(&mut launches).await;
+    second
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(100).await;
+
+    // Invalid reload (0) is ignored and keeps the pending retry intact.
+    std::fs::write(
+        &workflow_path,
+        base_workflow.replace("max_consecutive_failures: 5", "max_consecutive_failures: 0"),
+    )
+    .unwrap();
+    step(200).await;
+    assert!(sink.reports.lock().unwrap().is_empty());
+
+    // Valid reload lowering limit to 2 wakes the pending retry and blocks without a 3rd launch.
+    std::fs::write(
+        &workflow_path,
+        base_workflow.replace("max_consecutive_failures: 5", "max_consecutive_failures: 2"),
+    )
+    .unwrap();
+    step(300).await;
+    assert!(launches.try_recv().is_err());
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["counts"]["retrying"], 0);
+    assert_eq!(state["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        state["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].1.reason, "max_failures_reached");
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+    drop(temp);
+
+    // Part B: hot reload lowering limit preserves an active ci_waiting check so CI can still pass.
+    let (temp_ci, _, _) = workspace_fixture(100, 1);
+    let root_ci = temp_ci.path().join("workspaces");
+    let source_ci = temp_ci.path().join("source");
+    let workflow_path_ci = temp_ci.path().join("WORKFLOW.md");
+    let ci_workflow = format!(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [meloetta]\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\npolling:\n  interval_ms: 100\nworkspace:\n  root: {}\n  source: {}\nagent:\n  max_concurrent_agents: 1\n  max_retry_backoff_ms: 1000\n  max_consecutive_failures: 2\n---\n",
+        root_ci.display(),
+        source_ci.display(),
+    );
+    std::fs::write(&workflow_path_ci, &ci_workflow).unwrap();
+    let tracker_ci = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let checks_ci = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
+        outcome: ReviewOutcome::Ready,
+        ci: None,
+    }])));
+    let (tx_ci, mut launches_ci) = mpsc::unbounded_channel();
+    let tracker_ci_cfg = tracker_ci.clone();
+    let checks_ci_cfg = checks_ci.clone();
+    let mut orchestrator_ci =
+        Orchestrator::from_workflow(workflow_path_ci.clone(), move |workflow| {
+            let workspaces = Workspaces::new(
+                &workflow.settings.workspace.root,
+                &workflow.settings.workspace.source,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok((
+                workspaces,
+                tracker_ci_cfg.clone(),
+                FakeAgent {
+                    launches: tx_ci.clone(),
+                    announce_session: false,
+                    review: Some(FakeReview {
+                        tracker: tracker_ci_cfg.clone(),
+                        checks: checks_ci_cfg.clone(),
+                        base_syncs: Arc::new(Mutex::new(0)),
+                        ready: Arc::default(),
+                    }),
+                },
+            ))
+        })
+        .unwrap();
+    let dashboard_ci = orchestrator_ci.enable_dashboard().router();
+    let (shutdown_ci, receiver_ci) = watch::channel(false);
+    let task_ci = tokio::spawn(orchestrator_ci.run(receiver_ci));
+
+    let first_ci = wait_for_launch(&mut launches_ci).await;
+    first_ci
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    let second_ci = wait_for_launch(&mut launches_ci).await;
+    track_published(second_ci).await;
+    step(100).await;
+    // Lower limit to 1 while ci_waiting is active: CI still runs and hands off cleanly.
+    std::fs::write(
+        &workflow_path_ci,
+        ci_workflow.replace("max_consecutive_failures: 2", "max_consecutive_failures: 1"),
+    )
+    .unwrap();
+    step(31_000).await;
+    let state_ci = dashboard_json(&dashboard_ci, "/api/v1/state").await;
+    assert_eq!(
+        state_ci["issues"][0]["last_result"]["event"],
+        "review_ready"
+    );
+    let _ = shutdown_ci.send(true);
+    task_ci.await.unwrap();
+    drop(temp_ci);
+
+    // Part C: recovery persists consecutive_failures across restarts and defaults missing field to 0.
+    let (temp_rec, workspaces_rec, mut workflow_rec) = workspace_fixture(100, 1);
+    workflow_rec.settings.agent.max_consecutive_failures = Some(3);
+    workflow_rec.settings.agent.max_retry_backoff_ms = 1_000;
+    let tracker_rec = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let mut harness =
+        Fixture::with_tracker(temp_rec, workspaces_rec, workflow_rec, tracker_rec, false);
+    for _ in 0..2 {
+        let launch = harness.launch().await;
+        launch
+            .finish
+            .send(Outcome::Transient("agent_turn_timeout"))
+            .unwrap();
+        step(0).await;
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(harness.recovery_file()).unwrap())
+                .unwrap();
+        if saved["retries"][0]["consecutive_failures"] == 2 {
+            break;
+        }
+        step(1_200).await;
+    }
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(harness.recovery_file()).unwrap()).unwrap();
+    assert_eq!(saved["retries"][0]["consecutive_failures"], 2);
+
+    // Reboot with max_consecutive_failures = 3: one more failure triggers max_failures_reached.
+    let (mut harness, dashboard_rec) = harness
+        .reboot(
+            |workflow| {
+                workflow.settings.agent.max_consecutive_failures = Some(3);
+                workflow.settings.agent.max_retry_backoff_ms = 1_000;
+            },
+            None,
+        )
+        .await;
+    step(0).await;
+    step(1_200).await;
+    let third = harness.launch().await;
+    third
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(200).await;
+    let state_rec = dashboard_json(&dashboard_rec, "/api/v1/state").await;
+    assert_eq!(
+        state_rec["issues"][0]["last_result"]["reason"],
+        "max_failures_reached"
+    );
+    step(5_000).await;
+    assert!(harness.launches.try_recv().is_err());
+    harness.stop().await;
+
+    // Legacy recovery snapshot without consecutive_failures restores cleanly as 0.
+    let (temp_legacy, workspaces_legacy, mut workflow_legacy) = workspace_fixture(100, 1);
+    workflow_legacy.settings.agent.max_consecutive_failures = Some(2);
+    workflow_legacy.settings.agent.max_retry_backoff_ms = 1_000;
+    let tracker_legacy = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1)],
+        ..State::default()
+    })));
+    let mut harness_legacy = Fixture::with_tracker(
+        temp_legacy,
+        workspaces_legacy,
+        workflow_legacy,
+        tracker_legacy,
+        false,
+    );
+    let first_legacy = harness_legacy.launch().await;
+    first_legacy
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    let path = harness_legacy.recovery_file();
+    let mut saved_legacy: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    saved_legacy["retries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("consecutive_failures");
+    std::fs::write(&path, serde_json::to_string(&saved_legacy).unwrap()).unwrap();
+    let (mut harness_legacy, _) = harness_legacy
+        .reboot(
+            |workflow| {
+                workflow.settings.agent.max_consecutive_failures = Some(2);
+                workflow.settings.agent.max_retry_backoff_ms = 1_000;
+            },
+            None,
+        )
+        .await;
+    step(0).await;
+    step(1_200).await;
+    // Restored with consecutive_failures = 0, so 1st failure after reboot still retries!
+    let after_reboot = harness_legacy.launch().await;
+    after_reboot
+        .finish
+        .send(Outcome::Transient("agent_turn_timeout"))
+        .unwrap();
+    step(0).await;
+    step(1_200).await;
+    let second_after_reboot = harness_legacy.launch().await;
+    second_after_reboot
+        .finish
+        .send(Outcome::Permanent("done"))
+        .unwrap();
+    harness_legacy.stop().await;
+}

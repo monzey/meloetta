@@ -2458,6 +2458,22 @@ async fn report_blocked_adds_label_and_deduplicates_sanitized_comments_across_pa
         assert!(body.contains("PR indisponible pour la revue (`review_pull_blocked`)"));
         assert!(!body.contains("Extrait :"));
     }
+
+    // max_failures_reached formats its dedicated French label and marker.
+    let limit = BlockedReport {
+        agent_kind: Some(AgentKind::Codex),
+        reason: "max_failures_reached".into(),
+        excerpt: Some("https://github.com/monzey/meloetta/actions/runs/99".into()),
+    };
+    publisher.report_blocked(&ticket, &limit).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.comment_posts.len(), 3);
+        let body = &state.comment_posts[2];
+        assert!(body.contains("<!-- meloetta:blocked reason=max_failures_reached -->"));
+        assert!(body.contains("Plafond d’échecs consécutifs atteint (`max_failures_reached`)"));
+        assert!(body.contains("https://github.com/monzey/meloetta/actions/runs/99"));
+    }
 }
 
 #[tokio::test]

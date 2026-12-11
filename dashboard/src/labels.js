@@ -86,6 +86,7 @@ export const reasons = {
   agent_quota_wait: 'En attente de la disponibilité d’un agent',
   publication_agent_required: 'La copie est prête pour la publication',
   publication_agent_unavailable: 'Aucun agent configuré ne peut publier',
+  max_failures_reached: 'Plafond d’échecs consécutifs atteint',
 };
 
 export const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok' };
