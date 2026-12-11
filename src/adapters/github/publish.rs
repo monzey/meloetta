@@ -1,5 +1,10 @@
 use super::{http_client, rate_limit_delay};
-use crate::{agent::MergeConflict, tracker::Ticket, workflow::GitHubReviewSettings};
+use crate::{
+    agent::MergeConflict,
+    tracker::Ticket,
+    workflow::GitHubReviewSettings,
+    workspace::{WORKSPACE_BASE_REF, WorkspaceBaseSync},
+};
 use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -608,6 +613,19 @@ impl Publisher {
         let staging = isolated_git(cwd).await?;
         let dir = staging.path();
         let base = format!("refs/heads/{}", self.base);
+        self.fetch_base(dir, &base).await?;
+        git_status(
+            git(dir).args(["merge-base", "--is-ancestor", &conflict.base_sha, &base]),
+            "fetch_base: remote base no longer contains the observed commit",
+        )
+        .await?;
+
+        let local = format!("refs/remotes/meloetta/{}", self.base);
+        import_base(cwd, dir, &base, &local).await?;
+        Ok(local)
+    }
+
+    async fn fetch_base(&self, dir: &Path, base: &str) -> Result<(), String> {
         git_status(
             self.authenticated_git(dir)
                 .args([
@@ -621,35 +639,7 @@ impl Publisher {
                 .arg(format!("{base}:{base}")),
             "fetch_base: Git could not retrieve the remote base branch",
         )
-        .await?;
-        git_status(
-            git(dir).args(["merge-base", "--is-ancestor", &conflict.base_sha, &base]),
-            "fetch_base: remote base no longer contains the observed commit",
-        )
-        .await?;
-
-        require_git_directory(cwd)?;
-        let local = format!("refs/remotes/meloetta/{}", self.base);
-        // The ticket repository only participates in the local, unauthenticated transfer.
-        git_status(
-            git(cwd)
-                .env("GIT_ALLOW_PROTOCOL", "file")
-                .args([
-                    "--git-dir=.git",
-                    "fetch",
-                    "--no-write-fetch-head",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-auto-gc",
-                    "--refmap=",
-                    "--",
-                ])
-                .arg(dir)
-                .arg(format!("+{base}:{local}")),
-            "fetch_base: cannot import the base branch into the ticket copy",
-        )
-        .await?;
-        Ok(local)
+        .await
     }
 
     fn authenticated_git(&self, dir: &Path) -> Command {
@@ -670,15 +660,71 @@ impl Publisher {
     }
 }
 
+impl WorkspaceBaseSync for Publisher {
+    fn sync<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let parent = path.parent().ok_or("workspace: missing workspace root")?;
+            let staging = isolated_git_in(parent).await?;
+            let dir = staging.path();
+            let base = format!("refs/heads/{}", self.base);
+            self.fetch_base(dir, &base).await?;
+            import_base(path, dir, &base, WORKSPACE_BASE_REF).await?;
+            git_status(
+                git(path).args([
+                    "--git-dir=.git",
+                    "reset",
+                    "--hard",
+                    "--no-recurse-submodules",
+                    WORKSPACE_BASE_REF,
+                ]),
+                "fetch_base: cannot check out the base branch in the ticket copy",
+            )
+            .await
+        })
+    }
+}
+
+async fn import_base(cwd: &Path, dir: &Path, base: &str, local: &str) -> Result<(), String> {
+    require_git_directory(cwd)?;
+    // The ticket repository only participates in the local, unauthenticated transfer.
+    git_status(
+        git(cwd)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args([
+                "--git-dir=.git",
+                "fetch",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-gc",
+                "--refmap=",
+                "--",
+            ])
+            .arg(dir)
+            .arg(format!("+{base}:{local}")),
+        "fetch_base: cannot import the base branch into the ticket copy",
+    )
+    .await
+}
+
 async fn isolated_git(cwd: &Path) -> Result<tempfile::TempDir, String> {
     let parent = std::env::temp_dir()
         .canonicalize()
         .map_err(|_| "workspace: cannot resolve isolated Git directory")?;
-    let staging = tempfile::tempdir_in(parent)
-        .map_err(|_| "workspace: cannot create isolated Git directory")?;
-    if staging.path().starts_with(cwd) {
+    if parent.starts_with(cwd) {
         return Err("workspace: isolated Git directory is inside the ticket copy".into());
     }
+    isolated_git_in(&parent).await
+}
+
+async fn isolated_git_in(parent: &Path) -> Result<tempfile::TempDir, String> {
+    let staging = tempfile::Builder::new()
+        .prefix(".meloetta-git-")
+        .tempdir_in(parent)
+        .map_err(|_| "workspace: cannot create isolated Git directory")?;
     git_status(
         git(staging.path()).args(["init", "--bare", "--template="]),
         "workspace: cannot initialize isolated Git directory",

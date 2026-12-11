@@ -15,7 +15,9 @@ github_publish:
 polling:
   interval_ms: 30000
 workspace:
-  # Lance Meloetta depuis la racine du dépôt. Chaque copie part du HEAD commité.
+  # Lance Meloetta depuis la racine du dépôt.
+  # Nouvelle copie : dernier commit distant de github_publish.base si la publication
+  # est active, sinon HEAD commité de cette source. Les reprises gardent leur copie.
   source: .
   root: /tmp/meloetta-workspaces-monzey
 agent:

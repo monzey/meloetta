@@ -7,8 +7,8 @@ use crate::{
     },
     orchestrator::Orchestrator,
     tracker::Tracker,
-    workflow::{CodexSettings, Workflow},
-    workspace::Workspaces,
+    workflow::{CodexSettings, HooksSettings, Workflow},
+    workspace::{Workspaces, is_base_sync_error},
 };
 use std::{fs::File, sync::Mutex};
 use tokio::{
@@ -728,6 +728,144 @@ async fn both_review_paths_check_mergeability_before_ci_for_the_verified_head() 
     assert_eq!(state.ci_requests, 0);
     assert_eq!(state.ready_mutations, 0);
     assert_eq!(state.removals, 0);
+}
+
+#[tokio::test]
+async fn workspace_base_starts_at_the_remote_tip_and_preserves_existing_copies() {
+    const CHILD: &str = "MELOETTA_TEST_WORKSPACE_BASE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adapters::github::publish::tests::workspace_base_starts_at_the_remote_tip_and_preserves_existing_copies",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(TOKEN_ENV, WRITE_TOKEN)
+            .env(GIT_CREDENTIAL_ENV, WRITE_TOKEN)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout.contains(WRITE_TOKEN));
+        assert!(!stderr.contains(WRITE_TOKEN));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        return;
+    }
+
+    let mut fixture = Fixture::new();
+    let source = fixture.temp.path().join("operator");
+    git_fixture(
+        &fixture.cwd,
+        &["clone", "-q", "--no-local", ".", source.to_str().unwrap()],
+    );
+    std::fs::write(source.join("operator.txt"), "local work").unwrap();
+    let source_config = std::fs::read(source.join(".git/config")).unwrap();
+    let remote_file = "new-on-base.txt";
+    std::fs::write(fixture.cwd.join(remote_file), "remote base").unwrap();
+    git_fixture(&fixture.cwd, &["add", remote_file]);
+    let latest = commit_fixture(&fixture.cwd, "remote advance");
+    git_fixture(
+        &fixture.cwd,
+        &[
+            "push",
+            "-q",
+            fixture.github.remote.to_str().unwrap(),
+            "HEAD:refs/heads/release/stable",
+        ],
+    );
+
+    let root = fixture.temp.path().join("copies");
+    let ticket = review_ticket(true);
+    let (_tx, mut stop) = watch::channel(false);
+    let workspaces = Workspaces::new(&root, &source).unwrap();
+    let local = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+    assert_eq!(
+        git_ref(&local, "HEAD").as_deref(),
+        Some(fixture.commit.as_str())
+    );
+    assert!(!local.join(remote_file).exists());
+    workspaces.cleanup(&ticket).await.unwrap();
+
+    let mut unavailable = fake_publisher(&fixture.github, false);
+    unavailable.remote = fixture
+        .temp
+        .path()
+        .join("unavailable")
+        .to_str()
+        .unwrap()
+        .into();
+    let hook = format!(
+        "set -eu\ntest -z \"$(printenv {TOKEN_ENV} || true)\"\ntest \"$(git rev-parse HEAD)\" = '{latest}'\ntest -z \"$(git status --porcelain)\"\ntest -f '{remote_file}'"
+    );
+    let workspaces = workspaces.with_hooks(HooksSettings {
+        after_create: Some(format!("{hook}\ntouch .git/after-create")),
+        before_run: Some(format!("{hook}\ntouch .git/before-run")),
+        ..HooksSettings::default()
+    });
+    let offline = workspaces.clone().with_base_sync(Arc::new(unavailable));
+    let error = offline.prepare(&ticket, &mut stop).await.unwrap_err();
+    assert!(is_base_sync_error(&error));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+    let publisher = Arc::new(fake_publisher(&fixture.github, false));
+    let online = workspaces.with_base_sync(publisher.clone());
+    let copy = online.prepare(&ticket, &mut stop).await.unwrap();
+    assert!(copy.join(".git/after-create").is_file());
+    online
+        .run_before_run(&ticket, &copy, &mut stop)
+        .await
+        .unwrap();
+    assert!(copy.join(".git/before-run").is_file());
+    let overview = online
+        .git_overview(&ticket.id, &ticket.identifier)
+        .await
+        .unwrap();
+    assert_eq!(overview.head_sha, latest);
+    assert_eq!(overview.commits_ahead_total, 0);
+    assert!(!overview.dirty);
+    let config = std::fs::read_to_string(copy.join(".git/config")).unwrap();
+    assert!(!config.contains(WRITE_TOKEN));
+    assert!(!config.contains("credential"));
+    let fetch_args = publisher.authenticated_git(&copy);
+    assert!(
+        !fetch_args
+            .as_std()
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains(WRITE_TOKEN))
+    );
+
+    let local_commit = commit_fixture(&copy, "ticket change");
+    std::fs::write(copy.join(remote_file), "uncommitted edit").unwrap();
+    std::fs::write(copy.join("notes.txt"), "untracked").unwrap();
+    assert_eq!(offline.prepare(&ticket, &mut stop).await.unwrap(), copy);
+    assert_eq!(git_ref(&copy, "HEAD"), Some(local_commit));
+    assert_eq!(
+        std::fs::read_to_string(copy.join(remote_file)).unwrap(),
+        "uncommitted edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(copy.join("notes.txt")).unwrap(),
+        "untracked"
+    );
+    assert_eq!(
+        std::fs::read(source.join(".git/config")).unwrap(),
+        source_config
+    );
+    assert_eq!(git_ref(&source, "HEAD"), Some(fixture.commit.clone()));
+    assert!(git_ref(&source, &format!("{latest}^{{commit}}")).is_none());
+    assert!(!source.join(remote_file).exists());
+    assert_eq!(
+        std::fs::read_to_string(source.join("operator.txt")).unwrap(),
+        "local work"
+    );
+
+    fixture.cwd = copy;
+    fixture.run(&[], Outcome::Completed).await;
 }
 
 #[tokio::test]

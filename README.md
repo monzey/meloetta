@@ -300,6 +300,14 @@ publication est `tracker.provider.repository`. Le service utilise un jeton GitHu
 `Contents: Read and write` et `Pull requests: Read and write`. Garde le jeton
 de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
 
+Avec `github_publish` actif, Meloetta clone `workspace.source` puis initialise
+chaque nouvelle copie au dernier commit distant de `github_publish.base`,
+avant les hooks de création et de préparation. La récupération utilise le
+jeton de publication côté hôte et préserve le dépôt source. En cas d’échec,
+Meloetta supprime la copie provisoire et planifie une relance. Les reprises
+conservent leurs commits et fichiers locaux. Sans publication, les nouvelles
+copies démarrent au `HEAD` commité de `workspace.source`.
+
 La publication nécessite une identité Git locale pour créer les commits.
 Codex utilise les outils dynamiques expérimentaux de son app-server.
 Pour une tentative Antigravity ou Grok, Meloetta ajoute au prompt la commande

@@ -1,5 +1,5 @@
 use crate::{
-    adapters::{github::publish::TOKEN_ENV, terminate},
+    adapters::{HOST_ONLY_ENV, terminate},
     agent::{MAX_ACTIVITY_SUMMARY_CHARS, sanitize_summary},
     tracker::Ticket,
     workflow::HooksSettings,
@@ -16,7 +16,9 @@ use std::{
         process::ExitStatusExt,
     },
     path::{Component, Path, PathBuf},
+    pin::Pin,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant as WallInstant},
 };
 use tokio::{
@@ -74,12 +76,52 @@ pub fn is_hook_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<HookError>())
 }
 
+pub(crate) const BASE_SYNC_FAILED: &str = "workspace_base_sync_failed";
+pub(crate) const WORKSPACE_BASE_REF: &str = "refs/meloetta/workspace-base";
+
+#[derive(Debug)]
+struct BaseSyncError;
+
+impl fmt::Display for BaseSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(BASE_SYNC_FAILED)
+    }
+}
+
+impl std::error::Error for BaseSyncError {}
+
+pub fn is_base_sync_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<BaseSyncError>())
+}
+
+/// Populate the worktree and select its initial HEAD in a new, provisional clone.
+pub trait WorkspaceBaseSync: Send + Sync {
+    fn sync<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+#[derive(Clone)]
+struct BaseSync(Arc<dyn WorkspaceBaseSync>);
+
+impl PartialEq for BaseSync {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BaseSync {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Workspaces {
     root: PathBuf,
     source: PathBuf,
     hooks: HooksSettings,
     removed_env: Vec<String>,
+    base_sync: Option<BaseSync>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -193,7 +235,18 @@ impl Workspaces {
             source,
             hooks: HooksSettings::default(),
             removed_env: Vec::new(),
+            base_sync: None,
         })
+    }
+
+    pub fn with_base_sync(mut self, sync: Arc<dyn WorkspaceBaseSync>) -> Self {
+        self.base_sync = Some(BaseSync(sync));
+        self
+    }
+
+    pub(crate) fn with_base_sync_from(mut self, current: &Self) -> Self {
+        self.base_sync.clone_from(&current.base_sync);
+        self
     }
 
     pub fn with_hooks(mut self, hooks: HooksSettings) -> Self {
@@ -261,12 +314,14 @@ impl Workspaces {
         command
             .args(["--noprofile", "--norc", "-lc", script])
             .current_dir(cwd)
-            .env_remove(TOKEN_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        for name in HOST_ONLY_ENV {
+            command.env_remove(name);
+        }
         for name in &self.removed_env {
             command.env_remove(name);
         }
@@ -548,8 +603,15 @@ impl Workspaces {
             .prefix(".meloetta-")
             .tempdir_in(&self.root)?;
         let mut clone = Command::new("git");
+        clone.args(["clone", "--no-local"]);
+        if self.base_sync.is_some() {
+            clone
+                .args(["--no-checkout", "--template="])
+                .env_clear()
+                .envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+        }
         clone
-            .args(["clone", "--no-local", "--"])
+            .arg("--")
             .arg(&self.source)
             .arg(staging.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -572,6 +634,23 @@ impl Workspaces {
             } else {
                 failure("git clone failed")
             });
+        }
+        if let Some(sync) = &self.base_sync {
+            let result = tokio::select! {
+                biased;
+                _ = async { let _ = stop.wait_for(|requested| *requested).await; } => {
+                    return Err(failure("workspace preparation cancelled"));
+                }
+                result = sync.0.sync(staging.path()) => result,
+            };
+            if result.is_err() {
+                tracing::warn!(
+                    event = BASE_SYNC_FAILED,
+                    issue_id = %ticket.id,
+                    issue_identifier = %ticket.identifier,
+                );
+                return Err(io::Error::other(BaseSyncError));
+            }
         }
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -921,6 +1000,19 @@ fn read_git_overview_blocking(cwd: &Path) -> Option<GitOverview> {
 }
 
 fn resolve_base_ref(cwd: &Path, deadline: WallInstant) -> Option<String> {
+    if git_text_blocking(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{WORKSPACE_BASE_REF}^{{commit}}"),
+        ],
+        deadline,
+    )
+    .is_some()
+    {
+        return Some(WORKSPACE_BASE_REF.into());
+    }
     if let Some(origin_head) = git_text_blocking(
         cwd,
         &[

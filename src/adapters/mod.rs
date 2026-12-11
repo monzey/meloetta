@@ -17,6 +17,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+pub(crate) const HOST_ONLY_ENV: [&str; 1] = [github::publish::TOKEN_ENV];
+
 pub(crate) fn resolve_executable(path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
         is_executable(path).then(|| path.to_path_buf())
