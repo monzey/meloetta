@@ -11,6 +11,7 @@ export const labels = {
   turn_completed: 'Tour terminé',
   agent_activity: 'Activité de l’agent',
   metrics_updated: 'Métriques mises à jour',
+  operator_retry_requested: 'Relance demandée par l’opérateur',
   retry_scheduled: 'Relance planifiée',
   retry_withdrawn: 'Relance annulée',
   ticket_updated: 'Ticket mis à jour',
@@ -87,6 +88,7 @@ export const reasons = {
   publication_agent_required: 'La copie est prête pour la publication',
   publication_agent_unavailable: 'Aucun agent configuré ne peut publier',
   max_failures_reached: 'Plafond d’échecs consécutifs atteint',
+  operator_retry_requested: 'Relance demandée par l’opérateur',
 };
 
 export const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok' };

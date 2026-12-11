@@ -219,13 +219,17 @@ du service restent dans Meloetta.
 Sans configuration de publication, l’événement `local_handoff` indique le chemin
 de la copie remise. La copie
 reste disponible après redémarrage du service tant que le ticket reste ouvert.
-Pour réarmer cette copie, retire uniquement le fichier
+Pour réarmer cette copie, tu peux utiliser le bouton **Relancer** dans le
+panneau **Détails** du tableau de bord local (qui retire automatiquement le
+marqueur sans redémarrer Meloetta) ou retirer manuellement le fichier
 `.git/meloetta-local-handoff` à l’intérieur de celle-ci. Le ticket doit encore
 remplir les conditions de routage. La tentative suivante ouvre une nouvelle
 conversation et retrouve les fichiers de la copie. Si tu veux réarmer tout en
-changeant le prompt, arrête Meloetta, modifie le workflow, retire le marqueur,
-puis redémarre avec la même racine. Après un échec définitif, corrige sa cause et
-redémarre le service pour autoriser une nouvelle tentative.
+changeant le prompt, modifie le workflow puis déclenche la relance depuis le
+tableau de bord (ou arrête Meloetta, modifie le workflow, retire le marqueur,
+puis redémarre avec la même racine). Après un échec définitif, corrige sa cause
+puis relance le ticket depuis le tableau de bord local ou via son endpoint HTTP
+sans redémarrer le service.
 
 La [recette sur un ticket de test](specs/012-antigravity-cli/quickstart.md)
 décrit la validation avec une installation authentifiée.
@@ -368,6 +372,39 @@ variable d’environnement, jeton ou sortie brute de commande n’est exposée. 
 suivi continue entre les tentatives et les données restent en mémoire jusqu’au
 redémarrage. [Contrat du tableau de bord](specs/018-dashboard-activity-git-detail/contracts/dashboard.md) ·
 [Suivi de la CI](specs/015-follow-pull-request-ci/contracts/ci-follow-up.md)
+
+### Relancer un ticket bloqué sans redémarrer Meloetta
+
+Lorsqu’un ticket est dans un état relançable (**échec définitif**, **relance
+planifiée** ou **remise locale**), le panneau **Détails** affiche un bouton
+**Relancer** qui permet de le réarmer sans redémarrer Meloetta, sans
+interrompre les autres tentatives actives et sans perdre les métriques ni
+l’historique en mémoire.
+
+La même opération est disponible localement via l’endpoint same-origin
+`POST /api/v1/{issue_identifier}/retry` (lié exclusivement à `127.0.0.1`) :
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/v1/GH-69/retry
+```
+
+- **Échec définitif, relance planifiée ou remise locale (`202 Accepted`)** :
+  lève le blocage en mémoire (ou avance l’échéance de relance à maintenant),
+  retire de façon sûre un éventuel marqueur `.git/meloetta-local-handoff` (sauf
+  si le corps JSON précise `{"clear_local_handoff": false}`), journalise
+  `event = "operator_retry_requested"` et déclenche une vérification immédiate
+  au cycle suivant.
+- **Tentative déjà active ou ticket non relançable (`409 Conflict`)** : refuse
+  l’opération sans interrompre la tentative en cours.
+- **Ticket inconnu (`404 Not Found`)** : renvoie une erreur JSON cohérente.
+- **Origine croisée ou hôte non local (`403 Forbidden`)** : bloque toute requête
+  cross-origin.
+
+La relance passe par la réconciliation normale de l’orchestrateur et respecte
+intégralement les labels requis, l’état actif/terminal GitHub, les dépendances
+`blocked_by`, les suspensions de quota d’agents, `max_concurrent_agents` (ainsi
+que `max_concurrent_agents_by_state`) et le rechargement à chaud de
+`WORKFLOW.md`. [Contrat de relance opérateur](specs/GH-69-dashboard-ticket-retry/contracts/retry-api.md)
 
 Vite compile l’interface Solid avant son intégration aux paquets Nix et aux
 binaires publiés. Depuis les sources, construis-la dans devenv avant de lancer Cargo.
