@@ -1,8 +1,8 @@
 import { For, Show, batch, createSignal, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
-import { connectDashboard, fetchIssueDetail } from './live.js';
+import { connectDashboard, fetchIssueDetail, retryIssue } from './live.js';
 import Metrics from './Metrics.jsx';
-import TicketDetail from './TicketDetail.jsx';
+import TicketDetail, { createRetryController } from './TicketDetail.jsx';
 import { number } from './format.js';
 import { connectionLabels, labels, reason } from './labels.js';
 import {
@@ -149,9 +149,11 @@ export default function App() {
   const [state, setState] = createStore({ snapshot: null });
   const [connection, setConnection] = createSignal('loading');
   const [now, setNow] = createSignal(Date.now());
+  const IDLE_RETRY = { identifier: null, status: 'idle', message: null };
   const [selected, setSelected] = createSignal(null);
   const [detail, setDetail] = createSignal(null);
   const [detailStatus, setDetailStatus] = createSignal('idle');
+  const [retryState, setRetryState] = createSignal(IDLE_RETRY);
 
   let detailOverlay;
   let detailAbort = null;
@@ -187,12 +189,25 @@ export default function App() {
     }
   }
 
+  const handleRetry = createRetryController({
+    getSelected: selected,
+    getRetryState: retryState,
+    setRetryState,
+    requestRetry: retryIssue,
+    refreshDetail: (identifier) => {
+      void refreshDetail(identifier);
+    },
+  });
+
   function selectTicket(identifier) {
     if (selected() === identifier) {
       closeDetail();
       return;
     }
-    setSelected(identifier);
+    batch(() => {
+      setSelected(identifier);
+      setRetryState(IDLE_RETRY);
+    });
     detailOverlay.showModal();
     void refreshDetail(identifier, { reset: true });
   }
@@ -204,6 +219,7 @@ export default function App() {
       setSelected(null);
       setDetail(null);
       setDetailStatus('idle');
+      setRetryState(IDLE_RETRY);
     });
     detailOverlay.close();
   }
@@ -276,6 +292,8 @@ export default function App() {
               snapshot={state.snapshot}
               now={now()}
               live={connection() === 'live'}
+              retryState={retryState()}
+              onRetry={handleRetry}
               onClose={closeDetail}
             />
           )}

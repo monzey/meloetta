@@ -582,6 +582,27 @@ impl Workspaces {
         Ok(())
     }
 
+    pub fn clear_local_handoff(&self, ticket: &Ticket) -> io::Result<bool> {
+        let path = self.path(ticket);
+        no_symlinks(&path)?;
+        let marker = path.join(LOCAL_HANDOFF);
+        match fs::symlink_metadata(&marker) {
+            Ok(entry) if entry.is_file() => {
+                self.validate_workspace_dir(&path)?;
+                self.ownership(&path, ticket)?;
+                no_symlinks(&marker)?;
+                match fs::remove_file(&marker) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(_) => Err(failure("invalid local handoff marker")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn prepare(
         &self,
         ticket: &Ticket,

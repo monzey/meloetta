@@ -51,3 +51,30 @@ export async function fetchIssueDetail(identifier, { fetchDetail = fetch, signal
     return { ok: false, notFound: false };
   }
 }
+
+export async function retryIssue(identifier, { postRetry = fetch } = {}) {
+  try {
+    const response = await postRetry(`/api/v1/${encodeURIComponent(identifier)}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (response.ok) {
+      return { ok: true, status: response.status, payload };
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: payload?.error?.code ?? null,
+      message: payload?.error?.message ?? null,
+    };
+  } catch {
+    return { ok: false, status: 0, code: 'network_error', message: null };
+  }
+}

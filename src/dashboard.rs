@@ -1,4 +1,4 @@
-//! Read-only projection of the orchestrator and its same-origin HTTP interface.
+//! Projection of the orchestrator and its same-origin local HTTP interface.
 
 use crate::{
     agent::{
@@ -11,18 +11,19 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::{Body, to_bytes},
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderName, StatusCode, header},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::get,
+    routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     io,
     net::Ipv4Addr,
@@ -30,9 +31,36 @@ use std::{
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{net::TcpListener, sync::watch, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
 
 pub const MAX_ACTIVITY_STEPS: usize = 50;
+const MAX_RETRY_BODY_BYTES: usize = 1024;
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+pub(crate) enum OperatorCommand {
+    Retry {
+        identifier: String,
+        clear_local_handoff: bool,
+        reply: oneshot::Sender<RetryCommandResult>,
+    },
+}
+
+pub(crate) enum RetryCommandResult {
+    Accepted {
+        issue_id: String,
+        issue_identifier: String,
+        previous_state: &'static str,
+        cleared_local_handoff: bool,
+    },
+    NotFound,
+    AlreadyRunning,
+    NotRetryable,
+    Failed(String),
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Totals {
@@ -177,6 +205,7 @@ struct Projection {
     issues: BTreeMap<String, Issue>,
     pub running: Vec<Active>,
     pub retrying: Vec<Retry>,
+    pub retryable: HashSet<String>,
     pub metrics_by_agent: HashMap<AgentKind, Totals>,
 }
 
@@ -206,6 +235,7 @@ struct IssueDetail<'a> {
     issue: &'a Issue,
     running: Option<ActiveRow<'a>>,
     retry: Option<RetryRow<'a>>,
+    retryable: bool,
     activity: Vec<&'a ActivityStep>,
     last_turn_summary: Option<&'a str>,
     git: Option<GitOverview>,
@@ -217,15 +247,31 @@ pub(crate) struct Dashboard {
 }
 
 impl Dashboard {
+    #[cfg(test)]
     pub fn new() -> (Self, DashboardState) {
+        Self::with_commands(None)
+    }
+
+    pub fn with_commands(
+        commands: Option<mpsc::Sender<OperatorCommand>>,
+    ) -> (Self, DashboardState) {
         let (sender, receiver) = watch::channel(Arc::new(Projection::default()));
         (
             Self {
                 sender,
                 issues: BTreeMap::new(),
             },
-            DashboardState(receiver),
+            DashboardState {
+                projection: receiver,
+                commands,
+            },
         )
+    }
+
+    pub fn has_identifier(&self, identifier: &str) -> bool {
+        self.issues
+            .values()
+            .any(|issue| issue.issue_identifier == identifier)
     }
 
     fn ensure_issue(&mut self, ticket: &Ticket, stamp: Stamp) -> &mut Issue {
@@ -387,12 +433,14 @@ impl Dashboard {
         &self,
         running: Vec<Active>,
         retrying: Vec<Retry>,
+        retryable: HashSet<String>,
         metrics_by_agent: HashMap<AgentKind, Totals>,
     ) {
         let projection = Projection {
             issues: self.issues.clone(),
             running,
             retrying,
+            retryable,
             metrics_by_agent,
         };
         self.sender.send_if_modified(|current| {
@@ -423,6 +471,7 @@ fn lifecycle_step(event: &'static str, reason: Option<&str>) -> Option<ActivityS
         "ci_observed" => ("CI observée", ActivityStatus::Running),
         "handoff_started" => ("Remise en revue en cours", ActivityStatus::Running),
         "handoff_pending" => ("Remise en revue en attente", ActivityStatus::Running),
+        "operator_retry_requested" => ("Relance demandée par l’opérateur", ActivityStatus::Running),
         "retry_scheduled" => ("Relance planifiée", ActivityStatus::Running),
         "retry_withdrawn" => ("Relance annulée", ActivityStatus::Completed),
         "attempt_stalled" => ("Tentative bloquée", ActivityStatus::Failed),
@@ -551,7 +600,10 @@ impl Projection {
 
 /// A reader can clone the current state without waiting for an orchestration tick.
 #[derive(Clone)]
-pub struct DashboardState(watch::Receiver<Arc<Projection>>);
+pub struct DashboardState {
+    projection: watch::Receiver<Arc<Projection>>,
+    commands: Option<mpsc::Sender<OperatorCommand>>,
+}
 
 impl DashboardState {
     pub fn router(self) -> Router {
@@ -561,6 +613,7 @@ impl DashboardState {
             .route("/api/v1/state", get(state))
             .route("/api/v1/events", get(events))
             .route("/api/v1/{identifier}", get(issue))
+            .route("/api/v1/{identifier}/retry", post(retry_issue))
             .with_state(self)
     }
 }
@@ -575,7 +628,7 @@ pub async fn bind(port: Option<u16>) -> io::Result<Option<TcpListener>> {
 }
 
 async fn state(State(state): State<DashboardState>) -> impl IntoResponse {
-    let projection = state.0.borrow().clone();
+    let projection = state.projection.borrow().clone();
     no_store(Json(projection.snapshot()))
 }
 
@@ -583,17 +636,13 @@ async fn issue(
     State(state): State<DashboardState>,
     Path(identifier): Path<String>,
 ) -> impl IntoResponse {
-    let projection = state.0.borrow().clone();
+    let projection = state.projection.borrow().clone();
     let Some(issue) = projection
         .issues
         .values()
         .find(|issue| issue.issue_identifier == identifier)
     else {
-        return no_store((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "issue_not_found", "message": "Issue not found" } })),
-        ))
-        .into_response();
+        return error_response(StatusCode::NOT_FOUND, "issue_not_found", "Issue not found");
     };
     let git = match &issue.workspace {
         Some(workspaces) => {
@@ -614,10 +663,12 @@ async fn issue(
         .iter()
         .find(|row| row.issue_id == issue.issue_id)
         .map(|row| projection.retry(issue, row, now));
+    let retryable = running.is_none() && projection.retryable.contains(&issue.issue_id);
     no_store(Json(IssueDetail {
         issue,
         running,
         retry,
+        retryable,
         activity: issue.activity.iter().collect(),
         last_turn_summary: issue.last_turn_summary.as_deref(),
         git,
@@ -625,9 +676,256 @@ async fn issue(
     .into_response()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryRequest {
+    #[serde(default = "default_true")]
+    clear_local_handoff: bool,
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn parse_local_authority(host: &str) -> Option<(String, Option<u16>)> {
+    let host = host.trim();
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("http://{host}")).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let hostname = url.host_str()?;
+    if !matches!(hostname, "127.0.0.1" | "localhost") {
+        return None;
+    }
+    Some((hostname.to_owned(), url.port_or_known_default()))
+}
+
+fn verify_same_origin(headers: &HeaderMap) -> bool {
+    let Ok(host_header) = single_header(headers, &header::HOST) else {
+        return false;
+    };
+    let host_authority = match host_header {
+        Some(host) => match parse_local_authority(host) {
+            Some(authority) => Some(authority),
+            None => return false,
+        },
+        None => None,
+    };
+
+    let Ok(sec_fetch_site) = single_header(headers, &SEC_FETCH_SITE) else {
+        return false;
+    };
+    if let Some(site) = sec_fetch_site
+        && !matches!(site.trim(), "same-origin" | "none")
+    {
+        return false;
+    }
+
+    let Ok(origin_header) = single_header(headers, &header::ORIGIN) else {
+        return false;
+    };
+    if let Some(raw_origin) = origin_header {
+        let trimmed = raw_origin.trim();
+        if trimmed.ends_with('/') {
+            return false;
+        }
+        let Ok(origin) = reqwest::Url::parse(trimmed) else {
+            return false;
+        };
+        if origin.scheme() != "http"
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return false;
+        }
+        let Some(hostname) = origin.host_str() else {
+            return false;
+        };
+        if !matches!(hostname, "127.0.0.1" | "localhost") {
+            return false;
+        }
+        if let Some((ref expected_host, expected_port)) = host_authority
+            && (hostname != expected_host || origin.port_or_known_default() != expected_port)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    let Ok(referer_header) = single_header(headers, &header::REFERER) else {
+        return false;
+    };
+    if let Some(raw_referer) = referer_header {
+        let Ok(referer) = reqwest::Url::parse(raw_referer.trim()) else {
+            return false;
+        };
+        if referer.scheme() != "http"
+            || !referer.username().is_empty()
+            || referer.password().is_some()
+        {
+            return false;
+        }
+        let Some(hostname) = referer.host_str() else {
+            return false;
+        };
+        if !matches!(hostname, "127.0.0.1" | "localhost") {
+            return false;
+        }
+        if let Some((ref expected_host, expected_port)) = host_authority
+            && (hostname != expected_host || referer.port_or_known_default() != expected_port)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn error_response(status: StatusCode, code: &'static str, message: &str) -> Response {
+    no_store((
+        status,
+        Json(json!({ "error": { "code": code, "message": message } })),
+    ))
+    .into_response()
+}
+
+async fn retry_issue(
+    State(state): State<DashboardState>,
+    Path(identifier): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !verify_same_origin(&headers) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Cross-origin retry requests are forbidden",
+        );
+    }
+    let bytes = match to_bytes(body, MAX_RETRY_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid retry request body",
+            );
+        }
+    };
+    let clear_local_handoff = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        true
+    } else {
+        match serde_json::from_slice::<RetryRequest>(&bytes) {
+            Ok(parsed) => parsed.clear_local_handoff,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid retry request body",
+                );
+            }
+        }
+    };
+    let Some(commands) = state.commands.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orchestrator_unavailable",
+            "Orchestrator is unavailable",
+        );
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if commands
+        .send(OperatorCommand::Retry {
+            identifier,
+            clear_local_handoff,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orchestrator_unavailable",
+            "Orchestrator is unavailable",
+        );
+    }
+    let result = match reply_rx.await {
+        Ok(result) => result,
+        Err(_) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "orchestrator_unavailable",
+                "Orchestrator is unavailable",
+            );
+        }
+    };
+    match result {
+        RetryCommandResult::Accepted {
+            issue_id,
+            issue_identifier,
+            previous_state,
+            cleared_local_handoff,
+        } => no_store((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "queued": true,
+                "issue_id": issue_id,
+                "issue_identifier": issue_identifier,
+                "previous_state": previous_state,
+                "cleared_local_handoff": cleared_local_handoff,
+                "requested_at": date(OffsetDateTime::now_utc()),
+            })),
+        ))
+        .into_response(),
+        RetryCommandResult::NotFound => {
+            error_response(StatusCode::NOT_FOUND, "issue_not_found", "Issue not found")
+        }
+        RetryCommandResult::AlreadyRunning => error_response(
+            StatusCode::CONFLICT,
+            "issue_already_running",
+            "Issue already has an active attempt",
+        ),
+        RetryCommandResult::NotRetryable => error_response(
+            StatusCode::CONFLICT,
+            "issue_not_retryable",
+            "Issue is not in a retryable state",
+        ),
+        RetryCommandResult::Failed(message) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "retry_failed", &message)
+        }
+    }
+}
+
 async fn events(State(state): State<DashboardState>) -> impl IntoResponse {
-    let stream =
-        futures_util::stream::unfold((state.0, true), |(mut receiver, initial)| async move {
+    let stream = futures_util::stream::unfold(
+        (state.projection, true),
+        |(mut receiver, initial)| async move {
             if !initial {
                 receiver.changed().await.ok()?;
             }
@@ -637,7 +935,8 @@ async fn events(State(state): State<DashboardState>) -> impl IntoResponse {
                 .json_data(projection.snapshot())
                 .expect("snapshot is serializable");
             Some((Ok::<_, Infallible>(event), (receiver, false)))
-        });
+        },
+    );
     no_store(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -730,7 +1029,7 @@ mod tests {
         };
         for event in ["attempt_launched", "turn_completed", "failed"] {
             dashboard.record(&ticket, event, None, true);
-            dashboard.publish(vec![], vec![], HashMap::new());
+            dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new());
         }
         let mut reconnect = get(&router, "/api/v1/events")
             .await
@@ -820,7 +1119,7 @@ mod tests {
             &ticket,
             format!("Résumé final TOKEN=ghp_1234567890abcdef {}", "x".repeat(2500)),
         );
-        dashboard.publish(vec![], vec![], HashMap::new());
+        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new());
 
         let state_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 1024 * 1024)
             .await
@@ -856,5 +1155,250 @@ mod tests {
         assert!(!summary.contains("ghp_1234567890abcdef"));
         assert!(summary.contains("TOKEN=[REDACTED]"));
         assert!(!detail.to_string().contains("token=secret"));
+        assert_eq!(detail["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn retry_endpoint_validates_same_origin_methods_and_status_codes() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut dashboard, state) = Dashboard::with_commands(Some(tx));
+        let router = state.router();
+        let ticket = Ticket {
+            id: "69".into(),
+            identifier: "GH-69".into(),
+            title: "Relance depuis le tableau de bord".into(),
+            ..Ticket::default()
+        };
+        dashboard.record(
+            &ticket,
+            "failed",
+            Some("antigravity_permission_denied"),
+            true,
+        );
+        dashboard.publish(
+            vec![],
+            vec![],
+            HashSet::from([String::from("69")]),
+            HashMap::new(),
+        );
+
+        let detail_body = to_bytes(get(&router, "/api/v1/GH-69").await.into_body(), 4096)
+            .await
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_slice(&detail_body).unwrap();
+        assert_eq!(detail["retryable"], true);
+
+        // Unsupported GET method -> 405 Method Not Allowed
+        let method_not_allowed = get(&router, "/api/v1/GH-69/retry").await;
+        assert_eq!(method_not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Cross-origin / non-loopback requests -> 403 Forbidden without sending command
+        let forbidden_cases = [
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "null")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "http://127.0.0.1:9999")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(SEC_FETCH_SITE, "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::REFERER, "https://evil.example/attack")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/GH-69/retry")
+                .header(header::HOST, "evil.example:8080")
+                .body(Body::empty())
+                .unwrap(),
+        ];
+        for request in forbidden_cases {
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+                "forbidden_origin"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Invalid JSON body -> 400 Bad Request
+        let bad_body = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::from("{invalid"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+
+        // Same-origin browser request -> 202 Accepted
+        let responder = tokio::spawn(async move {
+            let OperatorCommand::Retry {
+                identifier,
+                clear_local_handoff,
+                reply,
+            } = rx.recv().await.unwrap();
+            assert_eq!(identifier, "GH-69");
+            assert!(clear_local_handoff);
+            let _ = reply.send(RetryCommandResult::Accepted {
+                issue_id: "69".into(),
+                issue_identifier: "GH-69".into(),
+                previous_state: "blocked",
+                cleared_local_handoff: false,
+            });
+
+            // 409 AlreadyRunning
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let _ = reply.send(RetryCommandResult::AlreadyRunning);
+
+            // 409 NotRetryable
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let _ = reply.send(RetryCommandResult::NotRetryable);
+
+            // 404 NotFound
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let _ = reply.send(RetryCommandResult::NotFound);
+
+            // 500 Failed
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let _ = reply.send(RetryCommandResult::Failed("disk error".into()));
+        });
+
+        let accepted = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::ORIGIN, "http://127.0.0.1:8080")
+                    .header(SEC_FETCH_SITE, "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert_eq!(accepted.headers()[header::CACHE_CONTROL], "no-store");
+        let accepted_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(accepted.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(accepted_json["queued"], true);
+        assert_eq!(accepted_json["issue_identifier"], "GH-69");
+        assert_eq!(accepted_json["previous_state"], "blocked");
+        assert_eq!(accepted_json["cleared_local_handoff"], false);
+
+        // Local CLI request (no Origin) -> 409 AlreadyRunning
+        let running = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(running.status(), StatusCode::CONFLICT);
+        let running_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(running.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(running_json["error"]["code"], "issue_already_running");
+
+        // 409 NotRetryable
+        let not_retryable = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_retryable.status(), StatusCode::CONFLICT);
+        let not_retryable_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(not_retryable.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(not_retryable_json["error"]["code"], "issue_not_retryable");
+
+        // 404 NotFound
+        let missing = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-404/retry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // 500 Failed
+        let failed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let failed_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(failed.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(failed_json["error"]["code"], "retry_failed");
+
+        responder.await.unwrap();
+
+        // Channel closed -> 503 Service Unavailable
+        let unavailable = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/GH-69/retry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

@@ -928,3 +928,50 @@ async fn after_run_and_before_remove_log_errors_and_preserve_safety_and_cleanup(
         entry["fields"]["event"] == "hook_timed_out" && entry["fields"]["hook"] == "before_remove"
     }));
 }
+
+#[tokio::test]
+async fn clear_local_handoff_verifies_ownership_and_rejects_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let workspaces = Workspaces::new(&root, &source).unwrap();
+    let (_tx, mut stop) = watch::channel(false);
+    let ticket = Ticket {
+        id: "ticket-69".into(),
+        identifier: "GH-69".into(),
+        ..Ticket::default()
+    };
+
+    // Absent workspace / marker returns Ok(false)
+    assert!(!workspaces.clear_local_handoff(&ticket).unwrap());
+
+    // Prepared workspace without marker returns Ok(false)
+    let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+    assert!(!workspaces.clear_local_handoff(&ticket).unwrap());
+
+    // Regular marker file owned by ticket is removed and returns Ok(true)
+    let marker = copy.join(".git/meloetta-local-handoff");
+    fs::write(&marker, "").unwrap();
+    assert!(workspaces.clear_local_handoff(&ticket).unwrap());
+    assert!(!marker.exists());
+
+    // Wrong owner rejects removal and preserves marker
+    let other_ticket = Ticket {
+        id: "other-id".into(),
+        identifier: "GH-69".into(),
+        ..Ticket::default()
+    };
+    fs::write(&marker, "").unwrap();
+    assert!(workspaces.clear_local_handoff(&other_ticket).is_err());
+    assert!(marker.exists());
+    fs::remove_file(&marker).unwrap();
+
+    // Symlink marker is rejected and target is untouched
+    let target = dir.path().join("outside-file");
+    fs::write(&target, "keep").unwrap();
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    assert!(workspaces.clear_local_handoff(&ticket).is_err());
+    assert!(target.exists());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+}
