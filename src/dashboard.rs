@@ -3,7 +3,7 @@
 use crate::{
     agent::{
         ActivityKind, ActivityStatus, ActivityStep, CiStatus, ReviewObservation, TokenUsage,
-        sanitize_turn_summary,
+        redact_secrets, sanitize_turn_summary,
     },
     tracker::Ticket,
     workflow::AgentKind,
@@ -21,13 +21,16 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     io,
     net::Ipv4Addr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -38,8 +41,18 @@ use tokio::{
 };
 
 pub const MAX_ACTIVITY_STEPS: usize = 50;
-const MAX_RETRY_BODY_BYTES: usize = 1024;
+const MAX_OPERATOR_BODY_BYTES: usize = 1024;
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+pub(crate) struct RefreshGuard {
+    pending: Arc<AtomicBool>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
 
 pub(crate) enum OperatorCommand {
     Retry {
@@ -47,6 +60,7 @@ pub(crate) enum OperatorCommand {
         clear_local_handoff: bool,
         reply: oneshot::Sender<RetryCommandResult>,
     },
+    Refresh(RefreshGuard),
 }
 
 pub(crate) enum RetryCommandResult {
@@ -177,6 +191,8 @@ impl Issue {
 pub(crate) struct Active {
     #[serde(skip)]
     pub issue_id: String,
+    pub state: String,
+    pub session_id: Option<String>,
     pub agent_kind: AgentKind,
     pub resumed_from: Option<AgentKind>,
     pub resume_reason: Option<String>,
@@ -207,6 +223,7 @@ struct Projection {
     pub retrying: Vec<Retry>,
     pub retryable: HashSet<String>,
     pub metrics_by_agent: HashMap<AgentKind, Totals>,
+    pub rate_limits: Option<Map<String, Value>>,
 }
 
 #[derive(Serialize)]
@@ -264,6 +281,7 @@ impl Dashboard {
             DashboardState {
                 projection: receiver,
                 commands,
+                refresh_pending: Arc::new(AtomicBool::new(false)),
             },
         )
     }
@@ -435,6 +453,7 @@ impl Dashboard {
         retrying: Vec<Retry>,
         retryable: HashSet<String>,
         metrics_by_agent: HashMap<AgentKind, Totals>,
+        rate_limits: Option<&Map<String, Value>>,
     ) {
         let projection = Projection {
             issues: self.issues.clone(),
@@ -442,6 +461,7 @@ impl Dashboard {
             retrying,
             retryable,
             metrics_by_agent,
+            rate_limits: rate_limits.and_then(sanitize_rate_limits),
         };
         self.sender.send_if_modified(|current| {
             if **current == projection {
@@ -498,6 +518,109 @@ fn lifecycle_step(event: &'static str, reason: Option<&str>) -> Option<ActivityS
         None => base.to_owned(),
     };
     ActivityStep::new(ActivityKind::Lifecycle, &summary, Some(status))
+}
+
+fn is_sensitive_rate_limit_key(key: &str, value: &Value) -> bool {
+    let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        normalized.as_str(),
+        "raw"
+            | "header"
+            | "headers"
+            | "request_headers"
+            | "response_headers"
+            | "raw_headers"
+            | "authorization"
+            | "proxy_authorization"
+            | "cookie"
+            | "set_cookie"
+            | "bearer"
+            | "pat"
+    ) {
+        return true;
+    }
+    if [
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "cookie",
+        "private_key",
+        "signing_key",
+        "api_key",
+        "apikey",
+        "auth",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+    {
+        return true;
+    }
+    if normalized.contains("token") {
+        match value {
+            Value::String(_) => return true,
+            Value::Array(items) if items.iter().any(Value::is_string) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn sanitize_rate_limit_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && let Ok(mut url) = reqwest::Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+    {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        return url.into();
+    }
+    redact_secrets(raw)
+}
+
+fn sanitize_rate_limit_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Some(Value::Object(Map::new()));
+            }
+            let mut clean = Map::new();
+            for (key, item) in map {
+                if is_sensitive_rate_limit_key(key, item) {
+                    continue;
+                }
+                if let Some(sanitized) = sanitize_rate_limit_value(item) {
+                    clean.insert(key.clone(), sanitized);
+                }
+            }
+            (!clean.is_empty()).then_some(Value::Object(clean))
+        }
+        Value::Array(items) => Some(Value::Array(
+            items
+                .iter()
+                .filter_map(sanitize_rate_limit_value)
+                .collect(),
+        )),
+        Value::String(text) => Some(Value::String(sanitize_rate_limit_string(text))),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
+    }
+}
+
+fn sanitize_rate_limits(raw: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut clean = Map::new();
+    for (key, item) in raw {
+        if is_sensitive_rate_limit_key(key, item) {
+            continue;
+        }
+        if let Some(sanitized) = sanitize_rate_limit_value(item) {
+            clean.insert(key.clone(), sanitized);
+        }
+    }
+    (!clean.is_empty()).then_some(clean)
 }
 
 fn public_url(raw: &str) -> Option<String> {
@@ -594,6 +717,7 @@ impl Projection {
             "agent_totals": global.json(),
             "metrics_by_agent": by_agent,
             "codex_totals": codex.json(),
+            "rate_limits": self.rate_limits,
         })
     }
 }
@@ -603,6 +727,7 @@ impl Projection {
 pub struct DashboardState {
     projection: watch::Receiver<Arc<Projection>>,
     commands: Option<mpsc::Sender<OperatorCommand>>,
+    refresh_pending: Arc<AtomicBool>,
 }
 
 impl DashboardState {
@@ -612,6 +737,10 @@ impl DashboardState {
             .route("/assets/{name}", get(asset))
             .route("/api/v1/state", get(state))
             .route("/api/v1/events", get(events))
+            .route(
+                "/api/v1/refresh",
+                post(refresh).fallback(refresh_method_not_allowed),
+            )
             .route("/api/v1/{identifier}", get(issue))
             .route("/api/v1/{identifier}/retry", post(retry_issue))
             .with_state(self)
@@ -815,6 +944,99 @@ fn error_response(status: StatusCode, code: &'static str, message: &str) -> Resp
     .into_response()
 }
 
+async fn refresh_method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [
+            (header::ALLOW, "POST"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(json!({
+            "error": {
+                "code": "method_not_allowed",
+                "message": "Method not allowed",
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn refresh(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !verify_same_origin(&headers) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Cross-origin refresh requests are forbidden",
+        );
+    }
+    let bytes = match to_bytes(body, MAX_OPERATOR_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid refresh request body",
+            );
+        }
+    };
+    if !bytes.iter().all(|b| b.is_ascii_whitespace())
+        && !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(map)) if map.is_empty())
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid refresh request body",
+        );
+    }
+    let Some(commands) = state.commands.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orchestrator_unavailable",
+            "Orchestrator is unavailable",
+        );
+    };
+    if commands.is_closed() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orchestrator_unavailable",
+            "Orchestrator is unavailable",
+        );
+    }
+    let coalesced = state.refresh_pending.swap(true, Ordering::AcqRel);
+    if !coalesced {
+        let guard = RefreshGuard {
+            pending: Arc::clone(&state.refresh_pending),
+        };
+        if commands.send(OperatorCommand::Refresh(guard)).await.is_err() {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "orchestrator_unavailable",
+                "Orchestrator is unavailable",
+            );
+        }
+    } else if commands.is_closed() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orchestrator_unavailable",
+            "Orchestrator is unavailable",
+        );
+    }
+    no_store((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "queued": true,
+            "coalesced": coalesced,
+            "requested_at": date(OffsetDateTime::now_utc()),
+            "operations": ["poll", "reconcile"],
+        })),
+    ))
+    .into_response()
+}
+
 async fn retry_issue(
     State(state): State<DashboardState>,
     Path(identifier): Path<String>,
@@ -828,7 +1050,7 @@ async fn retry_issue(
             "Cross-origin retry requests are forbidden",
         );
     }
-    let bytes = match to_bytes(body, MAX_RETRY_BODY_BYTES).await {
+    let bytes = match to_bytes(body, MAX_OPERATOR_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return error_response(
@@ -1029,7 +1251,7 @@ mod tests {
         };
         for event in ["attempt_launched", "turn_completed", "failed"] {
             dashboard.record(&ticket, event, None, true);
-            dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new());
+            dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
         }
         let mut reconnect = get(&router, "/api/v1/events")
             .await
@@ -1119,7 +1341,7 @@ mod tests {
             &ticket,
             format!("Résumé final TOKEN=ghp_1234567890abcdef {}", "x".repeat(2500)),
         );
-        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new());
+        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
 
         let state_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 1024 * 1024)
             .await
@@ -1180,6 +1402,7 @@ mod tests {
             vec![],
             HashSet::from([String::from("69")]),
             HashMap::new(),
+            None,
         );
 
         let detail_body = to_bytes(get(&router, "/api/v1/GH-69").await.into_body(), 4096)
@@ -1268,7 +1491,10 @@ mod tests {
                 identifier,
                 clear_local_handoff,
                 reply,
-            } = rx.recv().await.unwrap();
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("expected retry command");
+            };
             assert_eq!(identifier, "GH-69");
             assert!(clear_local_handoff);
             let _ = reply.send(RetryCommandResult::Accepted {
@@ -1279,19 +1505,27 @@ mod tests {
             });
 
             // 409 AlreadyRunning
-            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected retry command");
+            };
             let _ = reply.send(RetryCommandResult::AlreadyRunning);
 
             // 409 NotRetryable
-            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected retry command");
+            };
             let _ = reply.send(RetryCommandResult::NotRetryable);
 
             // 404 NotFound
-            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected retry command");
+            };
             let _ = reply.send(RetryCommandResult::NotFound);
 
             // 500 Failed
-            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap();
+            let OperatorCommand::Retry { reply, .. } = rx.recv().await.unwrap() else {
+                panic!("expected retry command");
+            };
             let _ = reply.send(RetryCommandResult::Failed("disk error".into()));
         });
 
@@ -1400,5 +1634,394 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn refresh_endpoint_validates_same_origin_methods_body_coalescing_and_availability() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_dashboard, state) = Dashboard::with_commands(Some(tx));
+        let router = state.router();
+
+        // Unsupported GET method on static /api/v1/refresh -> 405 Method Not Allowed (not 404 issue_not_found)
+        let method_not_allowed = get(&router, "/api/v1/refresh").await;
+        assert_eq!(method_not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(method_not_allowed.headers()[header::ALLOW], "POST");
+        assert_eq!(
+            method_not_allowed.headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+        let mna_body = to_bytes(method_not_allowed.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&mna_body).unwrap()["error"]["code"],
+            "method_not_allowed"
+        );
+
+        // Cross-origin / non-loopback requests -> 403 Forbidden without queueing refresh
+        let forbidden_cases = [
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "null")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "http://127.0.0.1:9999")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(SEC_FETCH_SITE, "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::REFERER, "https://evil.example/attack")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(header::HOST, "evil.example:8080")
+                .body(Body::empty())
+                .unwrap(),
+        ];
+        for request in forbidden_cases {
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+                "forbidden_origin"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Invalid / unknown / oversized JSON bodies -> 400 Bad Request
+        let oversized = " ".repeat(MAX_OPERATOR_BODY_BYTES + 1);
+        for invalid_body in ["{invalid", "[]", "null", r#"{"force":true}"#, &oversized] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/refresh")
+                        .header(header::HOST, "127.0.0.1:8080")
+                        .body(Body::from(invalid_body.to_owned()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+                "invalid_request"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // First request (empty body, same-origin) -> 202 Accepted, coalesced: false
+        let first = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::ORIGIN, "http://127.0.0.1:8080")
+                    .header(SEC_FETCH_SITE, "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+        let first_json: Value =
+            serde_json::from_slice(&to_bytes(first.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(first_json["queued"], true);
+        assert_eq!(first_json["coalesced"], false);
+        assert_eq!(first_json["operations"], json!(["poll", "reconcile"]));
+        assert!(
+            crate::tracker::parse_date(first_json["requested_at"].as_str().unwrap()).is_some()
+        );
+
+        // Second request while first is pending -> 202 Accepted, coalesced: true, no duplicate command
+        let second = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        let second_json: Value =
+            serde_json::from_slice(&to_bytes(second.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(second_json["queued"], true);
+        assert_eq!(second_json["coalesced"], true);
+        assert_eq!(second_json["operations"], json!(["poll", "reconcile"]));
+
+        // Drain the single queued Refresh command; while held, another request still coalesces
+        let cmd = rx.recv().await.unwrap();
+        assert!(matches!(cmd, OperatorCommand::Refresh(_)));
+        assert!(rx.try_recv().is_err());
+
+        let while_running = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .body(Body::from("  {}  "))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(while_running.status(), StatusCode::ACCEPTED);
+        let while_running_json: Value =
+            serde_json::from_slice(&to_bytes(while_running.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(while_running_json["coalesced"], true);
+        assert!(rx.try_recv().is_err());
+
+        // Drop guard to complete cycle -> next request triggers fresh refresh (coalesced: false)
+        drop(cmd);
+        let third = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.status(), StatusCode::ACCEPTED);
+        let third_json: Value =
+            serde_json::from_slice(&to_bytes(third.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(third_json["coalesced"], false);
+        let cmd2 = rx.recv().await.unwrap();
+        assert!(matches!(cmd2, OperatorCommand::Refresh(_)));
+        drop(cmd2);
+
+        // Closed channel -> 503 Service Unavailable
+        drop(rx);
+        let unavailable = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let unavail_json: Value =
+            serde_json::from_slice(&to_bytes(unavailable.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(unavail_json["error"]["code"], "orchestrator_unavailable");
+
+        // Missing command channel -> 503 Service Unavailable
+        let (_dash_no_cmd, state_no_cmd) = Dashboard::new();
+        let no_cmd = state_no_cmd
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_cmd.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn state_and_issue_expose_sanitized_rate_limits_session_id_and_state() {
+        let (mut dashboard, state) = Dashboard::new();
+        let router = state.router();
+
+        // Initial state has rate_limits: null
+        let initial_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 65536)
+            .await
+            .unwrap();
+        let initial: Value = serde_json::from_slice(&initial_body).unwrap();
+        assert!(initial["rate_limits"].is_null());
+
+        let mut stream = get(&router, "/api/v1/events")
+            .await
+            .into_body()
+            .into_data_stream();
+        assert!(next_state(&mut stream).await["rate_limits"].is_null());
+
+        let ticket = Ticket {
+            id: "81".into(),
+            identifier: "GH-81".into(),
+            title: "Conformité Symphony §13.7.2".into(),
+            state: "In Progress".into(),
+            ..Ticket::default()
+        };
+        dashboard.record(&ticket, "attempt_launched", None, false);
+
+        // Publish active attempt before session_id is known + sanitized rate_limits
+        let raw_limits = json!({
+            "primary": { "usedPercent": 25, "resetsAt": 1700000000 },
+            "remaining_tokens": 5000,
+            "tokens": { "limit": 10000, "remaining": 5000 },
+            "authorization": "Bearer super-secret-token",
+            "headers": { "X-Api-Key": "sk-1234567890abcdef", "Authorization": "Bearer abc" },
+            "access_token": "ghp_1234567890abcdef",
+            "cookie": "session=secret",
+            "raw": "raw-secret-blob",
+            "note": "Bearer hidden-secret ghp_1234567890abcdef",
+            "docs_url": "https://user:pass@api.example.com/limits?token=secret#frag"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let started = Instant::now();
+        dashboard.publish(
+            vec![Active {
+                issue_id: "81".into(),
+                state: "In Progress".into(),
+                session_id: None,
+                agent_kind: AgentKind::Codex,
+                resumed_from: None,
+                resume_reason: None,
+                quota_retry_at: None,
+                attempt: 1,
+                turn_count: 0,
+                started_at: date(OffsetDateTime::now_utc()),
+                tokens: None,
+                phase: "running",
+                started,
+            }],
+            vec![],
+            HashSet::new(),
+            HashMap::new(),
+            Some(&raw_limits),
+        );
+
+        let sse_update = next_state(&mut stream).await;
+        let state_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 65536)
+            .await
+            .unwrap();
+        let snapshot: Value = serde_json::from_slice(&state_body).unwrap();
+        for view in [&snapshot, &sse_update] {
+            let limits = &view["rate_limits"];
+            assert_eq!(limits["primary"]["usedPercent"], 25);
+            assert_eq!(limits["primary"]["resetsAt"], 1700000000);
+            assert_eq!(limits["remaining_tokens"], 5000);
+            assert_eq!(limits["tokens"]["limit"], 10000);
+            assert_eq!(limits["tokens"]["remaining"], 5000);
+            assert_eq!(limits["note"], "Bearer [REDACTED] [REDACTED]");
+            assert_eq!(limits["docs_url"], "https://api.example.com/limits");
+            assert!(limits.get("authorization").is_none());
+            assert!(limits.get("headers").is_none());
+            assert!(limits.get("access_token").is_none());
+            assert!(limits.get("cookie").is_none());
+            assert!(limits.get("raw").is_none());
+            let serialized = view.to_string();
+            for secret in [
+                "super-secret-token",
+                "sk-1234567890abcdef",
+                "ghp_1234567890abcdef",
+                "hidden-secret",
+                "raw-secret-blob",
+                "user:pass",
+                "token=secret",
+            ] {
+                assert!(!serialized.contains(secret), "leaked {secret}");
+            }
+            assert_eq!(view["running"][0]["state"], "In Progress");
+            assert!(view["running"][0]["session_id"].is_null());
+            assert_eq!(view["running"][0]["issue_identifier"], "GH-81");
+            assert_eq!(view["running"][0]["agent_kind"], "codex");
+        }
+
+        let detail_before: Value = serde_json::from_slice(
+            &to_bytes(get(&router, "/api/v1/GH-81").await.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detail_before["running"]["state"], "In Progress");
+        assert!(detail_before["running"]["session_id"].is_null());
+
+        // Publish with active session_id and updated state; all-secret rate_limits collapses to null
+        let secret_only = json!({
+            "raw": "only-secret",
+            "headers": { "authorization": "Bearer xyz" }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        dashboard.publish(
+            vec![Active {
+                issue_id: "81".into(),
+                state: "open".into(),
+                session_id: Some("thread-1-turn-1".into()),
+                agent_kind: AgentKind::Codex,
+                resumed_from: None,
+                resume_reason: None,
+                quota_retry_at: None,
+                attempt: 1,
+                turn_count: 1,
+                started_at: date(OffsetDateTime::now_utc()),
+                tokens: None,
+                phase: "running",
+                started,
+            }],
+            vec![],
+            HashSet::new(),
+            HashMap::new(),
+            Some(&secret_only),
+        );
+
+        let after_state: Value = serde_json::from_slice(
+            &to_bytes(get(&router, "/api/v1/state").await.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after_state["rate_limits"].is_null());
+        assert_eq!(after_state["running"][0]["state"], "open");
+        assert_eq!(after_state["running"][0]["session_id"], "thread-1-turn-1");
+
+        let detail_after: Value = serde_json::from_slice(
+            &to_bytes(get(&router, "/api/v1/GH-81").await.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detail_after["running"]["state"], "open");
+        assert_eq!(detail_after["running"]["session_id"], "thread-1-turn-1");
     }
 }

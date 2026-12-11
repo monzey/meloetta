@@ -335,6 +335,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 .values()
                 .map(|run| dashboard::Active {
                     issue_id: run.ticket.id.clone(),
+                    state: run.ticket.state.trim().to_owned(),
+                    session_id: run.session.clone(),
                     agent_kind: run.agent_kind,
                     resumed_from: run.resume.as_ref().map(|resume| resume.from),
                     resume_reason: run.resume.as_ref().map(|resume| resume.reason.clone()),
@@ -360,6 +362,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             retrying,
             retryable,
             self.metrics.by_agent.clone(),
+            self.metrics.rate_limits.as_ref(),
         );
     }
 
@@ -501,6 +504,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             } else {
                 None
             };
+            let mut refresh_guard = None;
             tokio::select! {
                 biased;
                 _ = cancelled(&mut shutdown) => break,
@@ -527,8 +531,25 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     }
                 },
                 Some(command) = self.commands.recv() => {
-                    if self.handle_operator_command(command) {
-                        dispatch_allowed = self.reload_workflow();
+                    match command {
+                        OperatorCommand::Refresh(guard) => {
+                            tracing::info!(event = "operator_refresh_requested");
+                            dispatch_allowed = self.reload_workflow();
+                            tokio::select! {
+                                biased;
+                                _ = cancelled(&mut shutdown) => break,
+                                _ = self.poll(dispatch_allowed) => {}
+                            }
+                            let period = self.workflow.poll_interval();
+                            ticks = time::interval_at(Instant::now() + period, period);
+                            ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                            refresh_guard = Some(guard);
+                        }
+                        command => {
+                            if self.handle_operator_command(command) {
+                                dispatch_allowed = self.reload_workflow();
+                            }
+                        }
                     }
                 },
                 _ = wait_until(due) => {
@@ -552,6 +573,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             self.persist_recovery();
             self.publish_dashboard();
+            drop(refresh_guard);
             let period = self.workflow.poll_interval();
             if ticks.period() != period {
                 ticks = time::interval_at(Instant::now() + period, period);
@@ -1712,7 +1734,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             identifier,
             clear_local_handoff,
             reply,
-        } = command;
+        } = command
+        else {
+            return false;
+        };
 
         if self
             .running

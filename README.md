@@ -363,15 +363,45 @@ Antigravity et ajoute le message assemblé à la clôture de l’étape.
 Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
 `GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
 l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou
-de la relance, le dernier compte rendu de tour borné, la timeline
+de la relance (incluant `session_id` et l’état tracker `state` sur les entrées
+`running`), le dernier compte rendu de tour borné, la timeline
 d’activité bornée aux 50 dernières étapes ainsi qu’un aperçu Git en lecture seule
 de la copie de travail (branche courante, SHA de `HEAD`, commits locaux en avance
 et fichiers modifiés en chemins relatifs ; `null` sans erreur lorsque la copie
-est absente, en préparation ou nettoyée). Aucune donnée brute d’intégration,
-variable d’environnement, jeton ou sortie brute de commande n’est exposée. Le
-suivi continue entre les tentatives et les données restent en mémoire jusqu’au
-redémarrage. [Contrat du tableau de bord](specs/018-dashboard-activity-git-detail/contracts/dashboard.md) ·
+est absente, en préparation ou nettoyée). `GET /api/v1/state` (et les événements
+SSE `state`) expose également `rate_limits` (`null` tant qu’aucune limite de
+débit n’a été observée, ou le dernier instantané JSON assaini) ainsi que
+`session_id` et `state` sur chaque entrée `running`. Aucune donnée brute
+d’intégration, variable d’environnement, jeton, en-tête d’authentification ou
+sortie brute de commande n’est exposée. Le suivi continue entre les tentatives
+et les données restent en mémoire jusqu’au redémarrage.
+[Contrat du tableau de bord](specs/018-dashboard-activity-git-detail/contracts/dashboard.md) ·
+[Contrat API HTTP §13.7.2](specs/GH-81-http-api-refresh-rate-limits/contracts/http-api.md) ·
 [Suivi de la CI](specs/015-follow-pull-request-ci/contracts/ci-follow-up.md)
+
+### Déclencher immédiatement un rafraîchissement (`POST /api/v1/refresh`)
+
+Pour forcer immédiatement un cycle de réconciliation et de sondage du tracker
+sans attendre la fin du `polling.interval_ms`, appelle localement l’endpoint
+same-origin `POST /api/v1/refresh` (lié exclusivement à `127.0.0.1`, corps vide
+ou `{}`) :
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/v1/refresh
+```
+
+- **Accepté (`202 Accepted`)** : met en file un cycle immédiat `reconcile` +
+  `poll` (avec rechargement préalable de `WORKFLOW.md`) et renvoie
+  `{"queued": true, "coalesced": false, "requested_at": "...", "operations": ["poll", "reconcile"]}`.
+  Les demandes concurrentes ou reçues pendant qu’un rafraîchissement est déjà en
+  attente ou en cours sont fusionnées (`"coalesced": true`).
+- **Origine croisée ou hôte non local (`403 Forbidden`)** : même garde
+  same-origin que `POST /api/v1/{issue_identifier}/retry`.
+- **Corps JSON invalide ou champs inconnus (`400 Bad Request`)**, **méthode non
+  autorisée ex. `GET` (`405 Method Not Allowed`)** et **orchestrateur
+  indisponible (`503 Service Unavailable`)** : renvoient une enveloppe JSON
+  `{"error":{"code":"...","message":"..."}}`.
+  [Contrat API HTTP §13.7.2](specs/GH-81-http-api-refresh-rate-limits/contracts/http-api.md)
 
 ### Relancer un ticket bloqué sans redémarrer Meloetta
 

@@ -36,6 +36,7 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct State {
     tickets: Vec<Ticket>,
+    reads: usize,
     refreshes: usize,
     fail_reads: bool,
     fail_refresh_for: Option<String>,
@@ -86,7 +87,8 @@ impl Tracker for FakeTracker {
         states: &[String],
         _: Routing<'_>,
     ) -> Result<Vec<Ticket>, String> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        state.reads += 1;
         if state.fail_reads {
             return Err("unavailable".into());
         }
@@ -5510,5 +5512,232 @@ async fn operator_retry_unblocks_max_failures_reached_and_resets_consecutive_fai
         detail_1_again["last_result"]["reason"],
         "max_failures_reached"
     );
+    fixture.stop().await;
+}
+
+async fn post_refresh(router: &Router, body: &str) -> (axum::http::StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/refresh")
+                .header(axum::http::header::HOST, "127.0.0.1:8080")
+                .header(axum::http::header::ORIGIN, "http://127.0.0.1:8080")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_endpoint_triggers_immediate_reconcile_and_poll_with_coalescing() {
+    let (temp, workspaces, workflow) = workspace_fixture(60_000, 1);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("GH-1", 1)];
+    let (launches, pending) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches,
+            announce_session: true,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker.clone(), pending, runner);
+
+    // Initial tick at t=0 launches GH-1
+    let first = fixture.launch().await;
+    assert_eq!(first.run.ticket.identifier, "GH-1");
+    step(10).await;
+    let reads_before = tracker.0.lock().unwrap().reads;
+    let refreshes_before = tracker.0.lock().unwrap().refreshes;
+
+    // Make GH-1 ineligible and add a new eligible ticket GH-2 while poll_interval is 60s
+    {
+        let mut state = tracker.0.lock().unwrap();
+        state.tickets[0].labels.clear();
+        state.tickets.push(ticket("GH-2", 2));
+    }
+
+    // Burst of concurrent POST /api/v1/refresh requests before the orchestrator runs the cycle
+    let (status_a, body_a) = post_refresh(&router, "").await;
+    let (status_b, body_b) = post_refresh(&router, "{}").await;
+    assert_eq!(status_a, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(body_a["queued"], true);
+    assert_eq!(body_a["coalesced"], false);
+    assert_eq!(body_a["operations"], json!(["poll", "reconcile"]));
+    assert!(meloetta::tracker::parse_date(body_a["requested_at"].as_str().unwrap()).is_some());
+
+    assert_eq!(status_b, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(body_b["queued"], true);
+    assert_eq!(body_b["coalesced"], true);
+    assert_eq!(body_b["operations"], json!(["poll", "reconcile"]));
+
+    // Without advancing time anywhere near 60s, reconcile stops GH-1 immediately
+    step(10).await;
+    assert!(*first.stop.borrow());
+    assert_eq!(tracker.0.lock().unwrap().refreshes, refreshes_before + 1);
+    // Slot was full during that first refresh (GH-1 hadn't finished yet), so finish GH-1
+    first.finish.send(Outcome::Cancelled).unwrap();
+    step(10).await;
+
+    // Trigger a fresh refresh after previous cycle completed -> coalesced: false, polls & launches GH-2 immediately
+    let (status_c, body_c) = post_refresh(&router, "{}").await;
+    assert_eq!(status_c, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(body_c["coalesced"], false);
+
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.identifier, "GH-2");
+    assert_eq!(tracker.0.lock().unwrap().reads, reads_before + 1);
+
+    second.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_exposes_rate_limits_session_id_and_tracker_state() {
+    let (temp, workspaces, workflow) = workspace_fixture(60_000, 1);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("GH-81", 1)];
+    let (launches, pending) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker.clone(), pending, runner);
+
+    let launch = fixture.launch().await;
+    step(10).await;
+
+    // Before SessionEvent::Started and before any rate_limits update
+    let before = dashboard_json(&router, "/api/v1/state").await;
+    assert!(before["rate_limits"].is_null());
+    assert_eq!(before["running"][0]["issue_identifier"], "GH-81");
+    assert_eq!(before["running"][0]["state"], "open");
+    assert!(before["running"][0]["session_id"].is_null());
+
+    let detail_before = dashboard_json(&router, "/api/v1/GH-81").await;
+    assert_eq!(detail_before["running"]["state"], "open");
+    assert!(detail_before["running"]["session_id"].is_null());
+
+    // Announce session_id and emit rate_limits with sensitive header that must be scrubbed
+    launch
+        .events
+        .send(SessionEvent::Started {
+            key: launch.run.key,
+            session_id: "thread-81-turn-1".into(),
+        })
+        .unwrap();
+    launch
+        .events
+        .send(SessionEvent::Metrics {
+            key: launch.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                total_tokens: Some(15),
+            },
+            rate_limits: json!({
+                "primary": { "usedPercent": 15, "resetsAt": 1700000100 },
+                "authorization": "Bearer top-secret",
+                "headers": { "x-api-key": "sk-secret123456" }
+            })
+            .as_object()
+            .cloned(),
+        })
+        .unwrap();
+    step(10).await;
+
+    let mid = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(mid["rate_limits"]["primary"]["usedPercent"], 15);
+    assert_eq!(mid["rate_limits"]["primary"]["resetsAt"], 1700000100);
+    assert!(mid["rate_limits"].get("authorization").is_none());
+    assert!(mid["rate_limits"].get("headers").is_none());
+    assert!(!mid.to_string().contains("top-secret"));
+    assert!(!mid.to_string().contains("sk-secret123456"));
+    assert_eq!(mid["running"][0]["session_id"], "thread-81-turn-1");
+    assert_eq!(mid["running"][0]["state"], "open");
+
+    let detail_mid = dashboard_json(&router, "/api/v1/GH-81").await;
+    assert_eq!(detail_mid["running"]["session_id"], "thread-81-turn-1");
+    assert_eq!(detail_mid["running"]["state"], "open");
+
+    // Metrics event with rate_limits: None preserves last observed rate_limits
+    launch
+        .events
+        .send(SessionEvent::Metrics {
+            key: launch.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(20),
+                output_tokens: Some(10),
+                total_tokens: Some(30),
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(10).await;
+    let preserved = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(preserved["rate_limits"]["primary"]["usedPercent"], 15);
+
+    // Update tracker state (trimmed, case-preserving) and trigger POST /api/v1/refresh -> state updates on running row
+    tracker.0.lock().unwrap().tickets[0].state = " Open ".into();
+    let (status, _) = post_refresh(&router, "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    step(10).await;
+
+    let refreshed_state = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(refreshed_state["running"][0]["state"], "Open");
+    assert_eq!(
+        refreshed_state["running"][0]["session_id"],
+        "thread-81-turn-1"
+    );
+    let refreshed_detail = dashboard_json(&router, "/api/v1/GH-81").await;
+    assert_eq!(refreshed_detail["running"]["state"], "Open");
+    assert_eq!(refreshed_detail["running"]["session_id"], "thread-81-turn-1");
+
+    // Newer rate_limits replaces previous snapshot
+    launch
+        .events
+        .send(SessionEvent::Metrics {
+            key: launch.run.key,
+            usage: TokenUsage::default(),
+            rate_limits: json!({ "primary": { "usedPercent": 42 } })
+                .as_object()
+                .cloned(),
+        })
+        .unwrap();
+    step(10).await;
+    let updated = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(
+        updated["rate_limits"],
+        json!({ "primary": { "usedPercent": 42 } })
+    );
+
+    // Terminal state transition during refresh updates state on the stopping running row
+    tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+    let (status, _) = post_refresh(&router, "{}").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    step(10).await;
+    let stopping_state = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(stopping_state["running"][0]["state"], "closed");
+    assert_eq!(stopping_state["running"][0]["phase"], "stopping");
+    assert!(*launch.stop.borrow());
+
+    launch.finish.send(Outcome::Cancelled).unwrap();
     fixture.stop().await;
 }

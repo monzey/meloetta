@@ -8,9 +8,11 @@ Ce contrat étend le [contrat HTTP/SSE](../../011-live-dashboard/contracts/dashb
 | --- | --- |
 | `GET /` | Document HTML Solid compilé |
 | `GET /assets/{name}` | Ressources JavaScript et CSS embarquées |
-| `GET /api/v1/state` | Instantané global JSON (`generated_at`, `counts`, `running`, `retrying`, `issues`, `agent_totals`, `metrics_by_agent`, `codex_totals`) |
+| `GET /api/v1/state` | Instantané global JSON (`generated_at`, `counts`, `running`, `retrying`, `issues`, `agent_totals`, `metrics_by_agent`, `codex_totals`, `rate_limits`) |
 | `GET /api/v1/events` | Flux SSE `event: state` portant le même format JSON que `GET /api/v1/state` |
+| `POST /api/v1/refresh` | Déclenche un cycle immédiat `poll` + `reconcile` (same-origin `127.0.0.1`, corps vide ou `{}`, `202 Accepted` avec coalescing, `405` sur autre méthode) |
 | `GET /api/v1/{issue_identifier}` | Détail JSON du ticket avec `activity`, `last_turn_summary`, `git`, `running` et `retry` (ou 404 JSON si inconnu) |
+| `POST /api/v1/{issue_identifier}/retry` | Relance ciblée d’un ticket bloqué, en relance planifiée ou en remise locale (voir [contrat de relance](../../GH-69-dashboard-ticket-retry/contracts/retry-api.md)) |
 
 ## Champs ajoutés aux projections de tickets
 
@@ -30,6 +32,11 @@ Chaque objet ticket présent dans `issues[]`, aplati dans `running[]` et `retryi
   - `summary` : résumé court sanitizé (<= 200 caractères)
   - `status` ∈ `{"running", "completed", "failed", null}`
   - `at` : date UTC RFC 3339
+
+En conformité avec `SPEC.md` §13.3 et §13.7.2 (voir [contrat HTTP v1 GH-81](../../GH-81-http-api-refresh-rate-limits/contracts/http-api.md)) :
+
+- `GET /api/v1/state` (et les événements SSE `state`) exposent `"rate_limits"` (`object | null`), valant `null` avant toute observation non secrète, ou le dernier instantané JSON de limites de débit assaini de tout jeton, en-tête sensible ou champ brut (`SPEC.md` §15.3).
+- Chaque entrée `running[]` de `GET /api/v1/state` et l’objet `running` de `GET /api/v1/{issue_identifier}` exposent `"session_id"` (`string | null`, `null` avant démarrage de session) et `"state"` (`string`, état courant du ticket dans le tracker).
 
 ## Réponse `GET /api/v1/{issue_identifier}`
 
