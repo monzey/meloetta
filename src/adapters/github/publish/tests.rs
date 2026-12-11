@@ -6,7 +6,7 @@ use crate::{
         SessionEvent,
     },
     orchestrator::Orchestrator,
-    tracker::Tracker,
+    tracker::{Routing, Tracker},
     workflow::{CodexSettings, HooksSettings, Workflow},
     workspace::{Workspaces, is_base_sync_error},
 };
@@ -251,7 +251,11 @@ impl Api for FakeGitHub {
 }
 
 impl Tracker for Arc<FakeGitHub> {
-    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        _: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
         if !states.iter().any(|state| state == "open") {
             return Ok(Vec::new());
         }
@@ -260,7 +264,7 @@ impl Tracker for Arc<FakeGitHub> {
         Ok(vec![review_ticket(state.label)])
     }
 
-    async fn refresh(&self, _: &Ticket) -> Result<Option<Ticket>, String> {
+    async fn refresh(&self, _: &Ticket, _: Routing<'_>) -> Result<Option<Ticket>, String> {
         let mut state = self.state.lock().unwrap();
         if !state.label {
             state.refresh_without_label += 1;

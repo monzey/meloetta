@@ -1,4 +1,4 @@
-use crate::tracker::{Ticket, normalized};
+use crate::tracker::{Routing, Ticket, normalized};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -64,6 +64,14 @@ pub struct TrackerSettings {
 }
 
 impl TrackerSettings {
+    pub(crate) fn routing(&self) -> Routing<'_> {
+        Routing {
+            active_states: &self.active_states,
+            terminal_states: &self.terminal_states,
+            required_labels: &self.required_labels,
+        }
+    }
+
     pub(crate) fn scope(&self) -> &str {
         &self.provider.repository
     }
@@ -583,26 +591,10 @@ impl Workflow {
     }
 
     pub fn terminal(&self, ticket: &Ticket) -> bool {
-        self.settings
-            .tracker
-            .terminal_states
-            .contains(&normalized(&ticket.state))
+        self.settings.tracker.routing().terminal(&ticket.state)
     }
 
     pub fn eligible(&self, ticket: &Ticket) -> bool {
-        ticket.valid()
-            && ticket.dispatchable
-            && !self.terminal(ticket)
-            && self
-                .settings
-                .tracker
-                .active_states
-                .contains(&normalized(&ticket.state))
-            && self
-                .settings
-                .tracker
-                .required_labels
-                .iter()
-                .all(|label| ticket.labels.contains(label))
+        ticket.valid() && ticket.dispatchable && self.settings.tracker.routing().matches(ticket)
     }
 }

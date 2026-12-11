@@ -19,4 +19,5 @@ Les règles Symphony visées figurent dans la spécification. L’interface du t
 - Préparer les artefacts et vérifier les outils du dépôt.
 - Décrire le [modèle](data-model.md), le format et les transitions dans `src/orchestrator/recovery.rs`. Utiliser le stockage validé par `src/workspace.rs`.
 - Brancher les écritures sur les transitions dans `src/orchestrator.rs` et les diagnostics dans le tableau de bord. Valider chaque comportement dans `tests/orchestration.rs`.
-- Documenter l’exploitation dans `README.md` et la politique Symfony dans `SPEC.md`. Exécuter le [guide de validation](quickstart.md) et la suite Cargo.
+- Lors de l’intégration de GH-56, transmettre le routage courant à l’adaptateur dès la revalidation initiale et à l’échéance. Le cœur applique l’éligibilité calculée par le tracker, y compris pour un ticket devenu bloqué par une dépendance.
+- Documenter l’exploitation dans `README.md` et la politique Symphony dans `SPEC.md`. Exécuter la sélection Cargo du [guide de validation](quickstart.md) et confier la suite complète à `nix.yml`.

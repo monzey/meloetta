@@ -496,7 +496,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         else {
             return Err(Outcome::Cancelled);
         };
-        match run.tracker.refresh(&run.ticket).await {
+        let routing = self.workflow.settings.tracker.routing();
+        match run.tracker.refresh(&run.ticket, routing).await {
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 if (ticket.url != run.ticket.url || ticket.title != run.ticket.title)
                     && let Some(dashboard) = &mut self.dashboard
@@ -559,9 +560,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if !dispatch_allowed || !self.has_global_slot() {
             return;
         }
+        let routing = self.workflow.settings.tracker.routing();
         match self
             .tracker
-            .issues_by_states(&self.workflow.settings.tracker.active_states)
+            .issues_by_states(routing.active_states, routing)
             .await
         {
             Ok(tickets) => {
@@ -1167,9 +1169,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     async fn cleanup_terminal_workspaces(&mut self) {
+        let routing = self.workflow.settings.tracker.routing();
         match self
             .tracker
-            .issues_by_states(&self.workflow.settings.tracker.terminal_states)
+            .issues_by_states(routing.terminal_states, routing)
             .await
         {
             Ok(tickets) => {
@@ -1572,9 +1575,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     async fn reconcile_retry(&mut self, retry: &Retry) -> Result<Option<Ticket>, String> {
-        let current = self.tracker.refresh(&retry.ticket).await?.filter(|ticket| {
-            ticket.id == retry.ticket.id && ticket.identifier == retry.ticket.identifier
-        });
+        let routing = self.workflow.settings.tracker.routing();
+        let current = self
+            .tracker
+            .refresh(&retry.ticket, routing)
+            .await?
+            .filter(|ticket| {
+                ticket.id == retry.ticket.id && ticket.identifier == retry.ticket.identifier
+            });
         let terminal = current
             .as_ref()
             .is_some_and(|ticket| self.workflow.terminal(ticket));

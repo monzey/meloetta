@@ -50,6 +50,29 @@ pub fn normalized(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
+#[derive(Clone, Copy)]
+pub struct Routing<'a> {
+    pub active_states: &'a [String],
+    pub terminal_states: &'a [String],
+    pub required_labels: &'a [String],
+}
+
+impl Routing<'_> {
+    pub fn terminal(self, state: &str) -> bool {
+        self.terminal_states.contains(&normalized(state))
+    }
+
+    pub fn matches(self, ticket: &Ticket) -> bool {
+        let state = normalized(&ticket.state);
+        self.active_states.contains(&state)
+            && !self.terminal_states.contains(&state)
+            && self
+                .required_labels
+                .iter()
+                .all(|label| ticket.labels.contains(label))
+    }
+}
+
 pub trait Tracker {
     /// Validate the local identity needed to refresh a ticket restored from disk.
     fn can_refresh(&self, _ticket: &Ticket) -> bool {
@@ -59,9 +82,11 @@ pub trait Tracker {
     fn issues_by_states(
         &self,
         states: &[String],
+        routing: Routing<'_>,
     ) -> impl Future<Output = Result<Vec<Ticket>, String>> + Send;
     fn refresh(
         &self,
         ticket: &Ticket,
+        routing: Routing<'_>,
     ) -> impl Future<Output = Result<Option<Ticket>, String>> + Send;
 }

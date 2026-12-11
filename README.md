@@ -71,6 +71,32 @@ authentifie l’agent.
    résolue depuis le répertoire courant. Les deux chemins acceptent `~` en tête
    et les références d’environnement `$VAR`.
 
+### Dépendances d’issues GitHub
+
+Meloetta lit les dépendances natives « bloquée par » des issues actives qui
+portent tous les labels de `tracker.required_labels`. Une issue attend tant
+qu’un bloqueur est actif. Dès que tous les bloqueurs sont terminaux, le prochain
+cycle de lecture réussi rend l’issue éligible. GitHub utilise l’état terminal
+`closed`, comparé sans tenir compte de la casse. Un nouveau bloqueur actif
+déclenche la réconciliation habituelle d’une tentative en cours, avec
+conservation de sa copie de travail. [API des dépendances GitHub](https://docs.github.com/en/rest/issues/issue-dependencies)
+
+Les lectures suivent la pagination et les délais de quota du client GitHub
+avec le jeton de lecture. En cas d’erreur réseau, de quota ou de réponse
+incomplète, le cycle de sélection est ignoré. Un `404` sur les dépendances
+reste une erreur, car il peut indiquer une ressource inaccessible. Un `501`
+sur la première page, en l’absence de signal de quota, indique que l’instance
+ne fournit pas cette fonctionnalité et conserve le routage historique pour
+cette lecture. Un `501` sur une page suivante invalide la lecture.
+
+Le prompt Liquid peut itérer sur `issue.blocked_by`. Chaque entrée expose
+`id`, `identifier` et `state`, y compris quand son bloqueur est fermé.
+L’identifiant prend la forme `GH-N` dans le dépôt configuré ou
+`owner/repo#N` pour un bloqueur d’un autre dépôt. L’ID d’issue GitHub
+reste stable entre les lectures.
+
+### Concurrence
+
 `agent.max_concurrent_agents` fixe le plafond global des tentatives simultanées.
 Il accepte un entier strictement positif et vaut 10 par défaut. Le workflow du
 dépôt fixe ce plafond à 2. `agent.max_concurrent_agents_by_state` permet de

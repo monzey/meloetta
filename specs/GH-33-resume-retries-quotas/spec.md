@@ -27,6 +27,7 @@ L’opérateur redémarre pendant une tentative ou une attente de CI. Meloetta r
 ### Cas limites
 
 - Si le suivi des tickets est momentanément indisponible, la relance attend une validation réussie.
+- Un ticket bloqué par une dépendance pendant l’arrêt suit les règles d’éligibilité courantes. Sa copie reste disponible si la dépendance est levée.
 - Un enregistrement incomplet est signalé, tandis que les enregistrements exploitables restent récupérables.
 - Un processus de l’ancienne exécution ne compte jamais comme actif au démarrage. Toute reprise effective passe par l’adaptateur.
 

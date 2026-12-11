@@ -37,3 +37,13 @@ Test indépendant — Interrompre le travail ou le suivi de CI et observer la co
 ## Dépendances et livraison
 
 T001 précède T002, puis les scénarios sont livrés dans l’ordre US1, US2 et US3. Le MVP couvre US1. Les scénarios partagent l’orchestrateur et la fixture de tests, leurs modifications se font en série. La relecture de `SPEC.md` et la vérification des commandes du guide peuvent se faire en parallèle à la fin.
+
+## Révision — Intégrer le routage de GH-56
+
+Test indépendant — Redémarrer avec une relance future dont le ticket a acquis un bloqueur. Conserver la copie, retirer la relance enregistrée et laisser le cycle ordinaire lancer le ticket une fois le bloqueur levé.
+
+- [X] T011 [US2] Tester la reprise d’un ticket devenu bloqué pendant l’arrêt dans `tests/orchestration.rs`.
+- [X] T012 [US2] Résoudre les conflits dans `src/orchestrator.rs`, `src/adapters/github.rs` et `tests/orchestration.rs`. Conserver la validation locale de la référence et appliquer le routage courant lors des lectures du tracker.
+- [X] T013 Vérifier le diff contre `main` et exécuter la sélection locale décrite dans `specs/GH-33-resume-retries-quotas/quickstart.md`.
+
+T011 décrit la régression à couvrir avant T012. T013 vérifie leur intégration.
