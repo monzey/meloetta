@@ -6,8 +6,8 @@ use axum::{
 use meloetta::{
     adapters::codex::Codex,
     agent::{
-        Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReviewCheck, ReviewObservation,
-        ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
+        Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReadyReview, ReviewCheck,
+        ReviewObservation, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
     },
     orchestrator::Orchestrator,
     tracker::{Blocker, Routing, Ticket, Tracker, normalized},
@@ -56,6 +56,21 @@ enum Withdrawal {
 struct FakeTracker(Arc<Mutex<State>>);
 
 impl Tracker for FakeTracker {
+    async fn issue_by_identifier(
+        &self,
+        identifier: &str,
+        _: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|ticket| ticket.identifier == identifier)
+            .cloned())
+    }
+
     fn can_refresh(&self, ticket: &Ticket) -> bool {
         self.0
             .lock()
@@ -128,11 +143,77 @@ struct FakeReview {
     tracker: FakeTracker,
     checks: Arc<Mutex<VecDeque<ReviewCheck>>>,
     base_syncs: Arc<Mutex<usize>>,
+    ready: Arc<Mutex<Vec<(String, ReviewTarget, ReviewOutcome)>>>,
 }
 
 impl Agent for FakeAgent {
     fn supports_publication(&self, kind: AgentKind) -> bool {
         kind == AgentKind::Codex
+    }
+
+    async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
+        Ok(self
+            .review
+            .as_ref()
+            .map(|review| {
+                review
+                    .ready
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, target, _)| ReadyReview {
+                        identifier: id.clone(),
+                        target: target.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn check_ready_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        _: bool,
+    ) -> ReviewOutcome {
+        assert!(cwd.join(".git/meloetta-owner").is_file());
+        self.review
+            .as_ref()
+            .unwrap()
+            .ready
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, candidate, _)| {
+                *id == ticket.identifier && candidate.number == target.number
+            })
+            .map(|(_, _, outcome)| outcome.clone())
+            .unwrap_or(ReviewOutcome::Blocked)
+    }
+
+    async fn reactivate_review(
+        &self,
+        ticket: &Ticket,
+        _: &Path,
+        target: &ReviewTarget,
+        _: Option<&MergeConflict>,
+    ) -> Result<bool, ReviewOutcome> {
+        let review = self.review.as_ref().unwrap();
+        review
+            .ready
+            .lock()
+            .unwrap()
+            .retain(|(_, candidate, _)| candidate.number != target.number);
+        let mut state = review.tracker.0.lock().unwrap();
+        let issue = state
+            .tickets
+            .iter_mut()
+            .find(|issue| issue.id == ticket.id)
+            .unwrap();
+        assert!(issue.labels.is_empty());
+        issue.labels.push("meloetta".into());
+        Ok(true)
     }
 
     async fn follow_review(
@@ -144,7 +225,7 @@ impl Agent for FakeAgent {
         let review = self.review.as_ref()?;
         assert!(cwd.exists());
         assert_eq!(target.number, 42);
-        assert_eq!(target.commit, "a".repeat(40));
+        assert!(target.commit == "a".repeat(40) || target.commit == "c".repeat(40));
         let check = review
             .checks
             .lock()
@@ -667,6 +748,7 @@ fn review_fixture(
         tracker: tracker.clone(),
         checks: checks.clone(),
         base_syncs: Arc::default(),
+        ready: Arc::default(),
     };
     let mut runner = Orchestrator::from_workflow(path, move |workflow| {
         let settings = &workflow.settings.workspace;
@@ -818,6 +900,108 @@ async fn merge_conflict_resumes_codex_after_base_sync_and_backoff() {
 #[tokio::test(start_paused = true)]
 async fn merge_conflict_resumes_antigravity_after_base_sync_and_backoff() {
     assert_merge_recovery(AgentKind::Antigravity).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_pull_conflict_reactivates_only_the_remaining_pull() {
+    let (mut fixture, _, _) = review_fixture(vec![ticket("first", 1), ticket("second", 2)], []);
+    let first = fixture.launch().await;
+    let first_copy = first.run.cwd.clone();
+    fixture.tracker.0.lock().unwrap().tickets[0].labels.clear();
+    first.finish.send(Outcome::ReviewReady).unwrap();
+    step(100).await;
+    let second = fixture.launch().await;
+    let second_copy = second.run.cwd.clone();
+    fixture.tracker.0.lock().unwrap().tickets[1].labels.clear();
+    second.finish.send(Outcome::ReviewReady).unwrap();
+    step(0).await;
+
+    let mut first_target = review_target();
+    first_target.number = 41;
+    let review = FakeReview {
+        tracker: fixture.tracker.clone(),
+        checks: Arc::new(Mutex::new(VecDeque::from([
+            review_check(ReviewOutcome::Waiting, Some((CiStatus::Pending, None))),
+            review_check(
+                ReviewOutcome::Ready,
+                Some((CiStatus::Success, Some(CI_RUN))),
+            ),
+        ]))),
+        base_syncs: Arc::default(),
+        ready: Arc::new(Mutex::new(vec![
+            ("first".into(), first_target, ReviewOutcome::Withdrawn),
+            ("second".into(), review_target(), ReviewOutcome::Waiting),
+        ])),
+    };
+    let (mut fixture, _) = fixture.reboot(|_| {}, Some(review.clone())).await;
+    step(0).await;
+    assert!(fixture.launches.try_recv().is_err());
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        state.tickets[0].state = "closed".into();
+        state.tickets[1].dispatchable = false;
+    }
+    {
+        let mut ready = review.ready.lock().unwrap();
+        ready.remove(0);
+        ready[0].2 = ReviewOutcome::Conflicting(MergeConflict {
+            base: "main".into(),
+            base_sha: "b".repeat(40),
+        });
+    }
+
+    step(30_000).await;
+    assert_eq!(*review.base_syncs.lock().unwrap(), 0);
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.tracker.0.lock().unwrap().tickets[1].dispatchable = true;
+    step(30_000).await;
+    assert_eq!(*review.base_syncs.lock().unwrap(), 1);
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(
+        fixture.tracker.0.lock().unwrap().tickets[1]
+            .labels
+            .is_empty()
+    );
+
+    let (mut fixture_after_failure, _) = fixture.reboot(|_| {}, Some(review.clone())).await;
+    step(0).await;
+    step(30_000).await;
+    assert_eq!(*review.base_syncs.lock().unwrap(), 2);
+    assert!(fixture_after_failure.launches.try_recv().is_err());
+    step(10_000).await;
+    let resumed = fixture_after_failure.launch().await;
+    assert_eq!(resumed.run.ticket.identifier, "second");
+    assert_eq!(resumed.run.cwd, second_copy);
+    assert_ne!(resumed.run.cwd, first_copy);
+    assert!(resumed.run.prompt.contains("refs/remotes/meloetta/main"));
+    let mut corrected = review_target();
+    corrected.commit = "c".repeat(40);
+    resumed
+        .events
+        .send(SessionEvent::TrackReview {
+            key: resumed.run.key,
+            target: corrected,
+        })
+        .unwrap();
+    resumed
+        .finish
+        .send(Outcome::Transient("review_handoff_pending"))
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert_eq!(
+        fixture_after_failure.tracker.0.lock().unwrap().tickets[1].labels,
+        ["meloetta"]
+    );
+    assert!(fixture_after_failure.launches.try_recv().is_err());
+    step(30_000).await;
+    assert!(
+        fixture_after_failure.tracker.0.lock().unwrap().tickets[1]
+            .labels
+            .is_empty()
+    );
+    assert!(fixture_after_failure.launches.try_recv().is_err());
+    fixture_after_failure.stop().await;
 }
 
 async fn assert_merge_recovery(kind: AgentKind) {
@@ -3747,6 +3931,7 @@ async fn restart_resumes_review_of_the_same_publication() {
                 tracker,
                 checks: checks.clone(),
                 base_syncs: Arc::new(Mutex::new(0)),
+                ready: Arc::default(),
             }),
         )
         .await;

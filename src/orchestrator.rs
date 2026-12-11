@@ -2,10 +2,11 @@ mod recovery;
 
 use crate::{
     agent::{
-        Agent, MergeConflict, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
+        Agent, MergeConflict, Outcome, ReadyReview, ReviewOutcome, ReviewTarget, Run, SessionEvent,
+        TokenUsage,
     },
     dashboard::{self, Dashboard, DashboardState, Totals},
-    tracker::{Ticket, Tracker, normalized},
+    tracker::{Routing, Ticket, Tracker, normalized},
     workflow::{AgentKind, GitHubPublishSettings, Workflow},
     workspace::{BASE_SYNC_FAILED, Workspaces, is_base_sync_error, is_hook_error},
 };
@@ -110,6 +111,8 @@ enum ReviewRecovery {
 struct ReviewWait {
     target: ReviewTarget,
     errors: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    after_handoff: bool,
 }
 
 struct Cooldown {
@@ -177,6 +180,7 @@ impl<T> Running<T> {
         retry.review = self.review_target.as_ref().map(|target| ReviewWait {
             target: target.clone(),
             errors: 0,
+            after_handoff: false,
         });
         retry
     }
@@ -201,6 +205,7 @@ pub struct Orchestrator<T, A> {
     metrics: SessionMetrics,
     dashboard: Option<Dashboard>,
     pending: HashMap<String, Retry>,
+    next_review_scan: Instant,
     quota: HashMap<AgentKind, Cooldown>,
     recovery_path: PathBuf,
     recovery_dirty: bool,
@@ -225,6 +230,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             metrics: SessionMetrics::default(),
             dashboard: None,
             pending: HashMap::new(),
+            next_review_scan: Instant::now(),
             quota: HashMap::new(),
             recovery_path,
             recovery_dirty: false,
@@ -343,6 +349,20 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 } else {
                     let publication_changed =
                         workflow.settings.github_publish != self.workflow.settings.github_publish;
+                    if publication_changed || workspaces.root() != self.workspaces.root() {
+                        self.pending.retain(|_, retry| {
+                            let Some(review) =
+                                retry.review.as_ref().filter(|review| review.after_handoff)
+                            else {
+                                return true;
+                            };
+                            if let Some(dashboard) = &mut self.dashboard {
+                                dashboard
+                                    .observe(&retry.ticket, review.target.observation(false, None));
+                            }
+                            false
+                        });
+                    }
                     for retry in self.pending.values_mut() {
                         if retry.reason == "agent_quota_wait" {
                             retry.due = Instant::now();
@@ -388,6 +408,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
                 source.content = content;
                 self.workflow = workflow;
+                self.next_review_scan = Instant::now();
                 self.recovery_path = recovery::path(workspaces.root(), Some(&source.identity));
                 self.recovery_dirty = true;
                 self.workspaces = workspaces;
@@ -557,7 +578,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         for key in running {
             let _ = self.refresh_running(key).await;
         }
-        if !dispatch_allowed || !self.has_global_slot() {
+        if !dispatch_allowed {
+            return;
+        }
+        if Instant::now() >= self.next_review_scan {
+            self.scan_ready_reviews().await;
+            self.next_review_scan = Instant::now() + CI_POLL_INTERVAL;
+        }
+        if !self.has_global_slot() {
             return;
         }
         let routing = self.workflow.settings.tracker.routing();
@@ -589,6 +617,103 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             Err(reason) => tracing::warn!(event = "candidate_read_failed", %reason),
         }
+    }
+
+    fn ready_review_labels(&self) -> Option<(&str, Vec<String>)> {
+        let label = &self
+            .workflow
+            .settings
+            .github_publish
+            .as_ref()?
+            .review
+            .as_ref()?
+            .label;
+        let labels = self
+            .workflow
+            .settings
+            .tracker
+            .required_labels
+            .iter()
+            .filter(|required| *required != label)
+            .cloned()
+            .collect();
+        Some((label, labels))
+    }
+
+    async fn scan_ready_reviews(&mut self) {
+        let Some((label, required_labels)) = self.ready_review_labels() else {
+            return;
+        };
+        let label = label.to_owned();
+        let candidates = match self.agent.ready_reviews().await {
+            Ok(candidates) => candidates,
+            Err(reason) => {
+                tracing::warn!(event = "ready_reviews_read_failed", %reason);
+                return;
+            }
+        };
+        for ReadyReview { identifier, target } in candidates {
+            let routing = Routing {
+                required_labels: &required_labels,
+                ..self.workflow.settings.tracker.routing()
+            };
+            let ticket = match self.tracker.issue_by_identifier(&identifier, routing).await {
+                Ok(Some(ticket)) => ticket,
+                Ok(None) => continue,
+                Err(reason) => {
+                    tracing::warn!(event = "ready_review_issue_read_failed", issue_identifier = %identifier, %reason);
+                    continue;
+                }
+            };
+            if ticket.identifier != identifier
+                || !ticket.valid()
+                || !ticket.dispatchable
+                || !routing.matches(&ticket)
+                || ticket.labels.contains(&label)
+                || self.running.values().any(|run| run.ticket.id == ticket.id)
+                || self.pending.contains_key(&ticket.id)
+                || self.blocked.contains(&ticket.id)
+                || self.cleanup_pending.contains_key(&ticket.id)
+                || !Self::owns_review_workspace(&self.workspaces, &ticket)
+            {
+                continue;
+            }
+            let path = self.workspaces.path(&ticket);
+            if !matches!(
+                self.agent
+                    .check_ready_review(&ticket, &path, &target, false)
+                    .await,
+                ReviewOutcome::Conflicting(_)
+            ) {
+                continue;
+            }
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.observe(&ticket, target.observation(true, None));
+                dashboard.record(&ticket, PR_MERGE_CONFLICT, None, true);
+            }
+            let mut retry = Retry::new(
+                ticket,
+                RetryContext {
+                    workspaces: self.workspaces.clone(),
+                    resume: None,
+                    review_recovery: None,
+                },
+                1,
+                Duration::ZERO,
+                PR_MERGE_CONFLICT,
+            );
+            retry.review = Some(ReviewWait {
+                target,
+                errors: 0,
+                after_handoff: true,
+            });
+            self.enqueue(retry, None);
+        }
+    }
+
+    fn owns_review_workspace(workspaces: &Workspaces, ticket: &Ticket) -> bool {
+        workspaces.verify_owner(ticket).is_ok()
+            && matches!(workspaces.locally_handed_off(ticket), Ok(false))
     }
 
     fn stop_stalled(&mut self) {
@@ -1102,6 +1227,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     retry.review = Some(ReviewWait {
                         target: target.clone(),
                         errors: 0,
+                        after_handoff: false,
                     });
                     self.enqueue(retry, run.session.as_deref());
                     return;
@@ -1411,7 +1537,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             (self.backoff(review.errors).max(CI_POLL_INTERVAL), reason)
         } else {
             review.errors = 0;
-            (CI_POLL_INTERVAL, "ci_waiting")
+            (
+                CI_POLL_INTERVAL,
+                if review.after_handoff {
+                    PR_MERGE_CONFLICT
+                } else {
+                    "ci_waiting"
+                },
+            )
         };
         let mut next = Retry::new(retry.ticket, retry.context, retry.attempt, delay, reason);
         next.review = Some(review);
@@ -1421,6 +1554,40 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     async fn follow_review(&mut self, mut retry: Retry, review: ReviewWait) {
         let target = &review.target;
         let path = retry.context.workspaces.path(&retry.ticket);
+        if review.after_handoff {
+            // A restart must recover the claim even if a remote write succeeded
+            // without returning a response.
+            if self.recovery_dirty {
+                self.requeue_review(retry, review, Some(PR_MERGE_CONFLICT));
+                return;
+            }
+            if !Self::owns_review_workspace(&retry.context.workspaces, &retry.ticket) {
+                self.finish_reactivation(retry, review, ReviewOutcome::Withdrawn);
+                return;
+            }
+            match self
+                .agent
+                .check_ready_review(&retry.ticket, &path, target, true)
+                .await
+            {
+                ReviewOutcome::Conflicting(conflict) => {
+                    self.recover_merge_conflict(retry, review, &path, &conflict)
+                        .await;
+                }
+                ReviewOutcome::Ready => {
+                    // Finish any interrupted conversion before handing back an unchanged draft.
+                    let outcome = self
+                        .agent
+                        .reactivate_review(&retry.ticket, &path, target, None)
+                        .await
+                        .err()
+                        .unwrap_or(ReviewOutcome::Ready);
+                    self.finish_reactivation(retry, review, outcome);
+                }
+                outcome => self.finish_reactivation(retry, review, outcome),
+            }
+            return;
+        }
         let Some(check) = self.agent.follow_review(&retry.ticket, &path, target).await else {
             self.queue(
                 retry.ticket,
@@ -1534,6 +1701,20 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         match synced {
             Ok(base_ref) => {
+                if review.after_handoff {
+                    let reactivation = self
+                        .agent
+                        .reactivate_review(&retry.ticket, path, &review.target, Some(conflict))
+                        .await;
+                    if reactivation != Ok(true) {
+                        self.finish_reactivation(
+                            retry,
+                            review,
+                            reactivation.err().unwrap_or(ReviewOutcome::Ready),
+                        );
+                        return;
+                    }
+                }
                 retry.context.review_recovery = Some(ReviewRecovery::MergeConflict { base_ref });
                 if let Some(resume) = &mut retry.context.resume {
                     resume.reason = PR_MERGE_CONFLICT.into();
@@ -1551,6 +1732,31 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Err(error) => {
                 tracing::warn!(event = "review_base_sync_failed", issue_id = %retry.ticket.id, %error);
                 self.requeue_review(retry, review, Some(PR_MERGE_CONFLICT));
+            }
+        }
+    }
+
+    fn finish_reactivation(
+        &mut self,
+        retry: Retry,
+        mut review: ReviewWait,
+        outcome: ReviewOutcome,
+    ) {
+        match outcome {
+            ReviewOutcome::Waiting | ReviewOutcome::Unavailable => {
+                let failure = (outcome == ReviewOutcome::Unavailable).then_some(PR_MERGE_CONFLICT);
+                self.requeue_review(retry, review, failure);
+            }
+            ReviewOutcome::Ready => {
+                // A previous conversion may have succeeded before we received the reply.
+                // If the conflict cleared in the meantime, hand back the unchanged draft.
+                review.after_handoff = false;
+                self.requeue_review(retry, review, None);
+            }
+            _ => {
+                if let Some(dashboard) = &mut self.dashboard {
+                    dashboard.observe(&retry.ticket, review.target.observation(false, None));
+                }
             }
         }
     }
@@ -1575,7 +1781,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     async fn reconcile_retry(&mut self, retry: &Retry) -> Result<Option<Ticket>, String> {
-        let routing = self.workflow.settings.tracker.routing();
+        let mut routing = self.workflow.settings.tracker.routing();
+        let required_labels;
+        if retry
+            .review
+            .as_ref()
+            .is_some_and(|review| review.after_handoff)
+            && let Some((_, labels)) = self.ready_review_labels()
+        {
+            required_labels = labels;
+            routing.required_labels = &required_labels;
+        }
         let current = self
             .tracker
             .refresh(&retry.ticket, routing)
@@ -1587,9 +1803,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .as_ref()
             .is_some_and(|ticket| self.workflow.terminal(ticket));
         if !terminal
-            && current
-                .as_ref()
-                .is_some_and(|ticket| self.workflow.eligible(ticket))
+            && current.as_ref().is_some_and(|ticket| {
+                ticket.valid() && ticket.dispatchable && routing.matches(ticket)
+            })
         {
             return Ok(current);
         }

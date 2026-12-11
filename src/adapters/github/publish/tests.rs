@@ -38,6 +38,10 @@ struct State {
     ci_requests: usize,
     change_head_after_ci: bool,
     ready_mutations: usize,
+    draft_mutations: usize,
+    paginate_ready_reviews: bool,
+    lose_draft_reply: bool,
+    label_additions: usize,
     label: bool,
     fail_removal: bool,
     lose_removal_reply: bool,
@@ -81,6 +85,25 @@ impl Api for FakeGitHub {
                 ("GET", "/repos/test/project/pulls") => {
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
                     assert!(matches!(query["state"].as_ref(), "open" | "all"));
+                    if query.contains_key("base") {
+                        assert_eq!(query["base"], "release/stable");
+                        if state.paginate_ready_reviews && query["page"] == "1" {
+                            return Ok(json!(vec![pull("another-base"); 100]));
+                        }
+                        assert_eq!(
+                            query["page"],
+                            if state.paginate_ready_reviews {
+                                "2"
+                            } else {
+                                "1"
+                            }
+                        );
+                        let mut pulls: Vec<_> = state.pull.iter().cloned().collect();
+                        for pull in &mut pulls {
+                            pull["head"]["sha"] = json!(git_ref(&self.remote, HEAD_BRANCH));
+                        }
+                        return Ok(json!(pulls));
+                    }
                     assert_eq!(query["head"], "test:meloetta/GH-12");
                     let result = json!(state.pull.iter().collect::<Vec<_>>());
                     if let Some(pull) = state.pull_after_lookup.take() {
@@ -108,6 +131,16 @@ impl Api for FakeGitHub {
                         state.ready_mutations += 1;
                         state.pull.as_mut().unwrap()["draft"] = json!(false);
                         json!({"data":{"markPullRequestReadyForReview":{"pullRequest":scope}}})
+                    } else if query.contains("convertPullRequestToDraft") {
+                        assert_eq!(payload["variables"]["id"], "PR_27");
+                        state.draft_mutations += 1;
+                        assert!(!state.label);
+                        state.pull.as_mut().unwrap()["draft"] = json!(true);
+                        if std::mem::take(&mut state.lose_draft_reply) {
+                            return Err("GitHub request failed".into());
+                        }
+                        scope["isDraft"] = json!(true);
+                        json!({"data":{"convertPullRequestToDraft":{"pullRequest":scope}}})
                     } else {
                         state.graphql_reads += 1;
                         let page = |nodes| json!({"nodes":nodes, "pageInfo":{"hasNextPage":false,"endCursor":null}});
@@ -177,6 +210,12 @@ impl Api for FakeGitHub {
                     "id": 321, "number": 12, "state": "open",
                     "labels": if state.label { json!([{"name":"Route"}, {"name":"Keep"}]) } else { json!([{"name":"Keep"}]) }
                 }),
+                ("POST", "/repos/test/project/issues/12/labels") => {
+                    assert_eq!(payload.unwrap(), json!({"labels":["route"]}));
+                    state.label_additions += 1;
+                    state.label = true;
+                    json!([{"name":"Route"}, {"name":"Keep"}])
+                }
                 ("DELETE", "/repos/test/project/issues/12/labels/Route") => {
                     state.removals += 1;
                     if std::mem::take(&mut state.fail_removal) {
@@ -1313,6 +1352,131 @@ async fn publish_updates_editorial_content_and_preserves_review_tracking() {
     assert_eq!(state.create_attempts, 1);
     assert_eq!(state.update_attempts, 2);
     assert_eq!(state.pull.as_ref().unwrap()["title"], revision["title"]);
+}
+
+#[tokio::test]
+async fn ready_conflict_reactivates_the_same_pull_and_checks_the_corrected_commit() {
+    let mut fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(false);
+    let target = publisher
+        .publish(
+            &ticket,
+            &fixture.cwd,
+            &json!({
+                "commit": fixture.commit, "title": "GH-12", "body": "Publication"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(publisher.ready_reviews().await.unwrap().is_empty());
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        state.paginate_ready_reviews = true;
+        let pull = state.pull.as_mut().unwrap();
+        pull["draft"] = json!(false);
+        pull["mergeable"] = Value::Null;
+        pull["mergeable_state"] = json!("unknown");
+    }
+    let candidates = publisher.ready_reviews().await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].identifier, ticket.identifier);
+    assert_eq!(candidates[0].target.number, target.number);
+    assert_eq!(
+        publisher
+            .check_ready_review(&ticket, &fixture.cwd, &target, false)
+            .await,
+        ReviewOutcome::Waiting
+    );
+
+    let conflict = MergeConflict {
+        base: "release/stable".into(),
+        base_sha: "b".repeat(40),
+    };
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        state.lose_draft_reply = true;
+        let pull = state.pull.as_mut().unwrap();
+        pull["base"]["sha"] = json!(conflict.base_sha);
+        pull["mergeable"] = json!(false);
+        pull["mergeable_state"] = json!("dirty");
+        pull["head"]["repo"]["full_name"] = json!("fork/project");
+    }
+    assert!(publisher.ready_reviews().await.unwrap().is_empty());
+    fixture.github.state.lock().unwrap().pull.as_mut().unwrap()["head"]["repo"]["full_name"] =
+        json!("test/project");
+    assert_eq!(
+        publisher
+            .check_ready_review(&ticket, &fixture.cwd, &target, false)
+            .await,
+        ReviewOutcome::Conflicting(conflict.clone())
+    );
+    assert_eq!(
+        publisher
+            .reactivate_review(&ticket, &fixture.cwd, &target, Some(&conflict))
+            .await,
+        Err(ReviewOutcome::Unavailable)
+    );
+    assert!(!fixture.github.state.lock().unwrap().label);
+    assert!(
+        publisher
+            .reactivate_review(&ticket, &fixture.cwd, &target, Some(&conflict))
+            .await
+            .unwrap()
+    );
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.label_additions, 1);
+        assert_eq!(state.draft_mutations, 1);
+        assert_eq!(state.ready_mutations, 0);
+        let pull = state.pull.as_mut().unwrap();
+        assert_eq!(pull["draft"], true);
+        pull["mergeable"] = json!(true);
+        pull["mergeable_state"] = json!("clean");
+        state.ci = Some("stale");
+    }
+    fixture.commit = commit_fixture(&fixture.cwd, "resolve conflict");
+    assert_eq!(
+        publisher
+            .check_ready_review(&ticket, &fixture.cwd, &target, true)
+            .await,
+        ReviewOutcome::Changed
+    );
+    let corrected = publisher
+        .publish(
+            &ticket,
+            &fixture.cwd,
+            &json!({
+                "commit": fixture.commit, "title": "GH-12", "body": "Conflit résolu"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(target.number, corrected.number);
+    assert_eq!(
+        publisher
+            .follow_review(&ticket, &fixture.cwd, &corrected)
+            .await
+            .outcome,
+        ReviewOutcome::Waiting
+    );
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        assert_eq!(state.pull.as_ref().unwrap()["draft"], true);
+        assert_eq!(state.ready_mutations, 0);
+        state.ci = Some("success");
+    }
+    assert_eq!(
+        publisher
+            .follow_review(&ticket, &fixture.cwd, &corrected)
+            .await
+            .outcome,
+        ReviewOutcome::Ready
+    );
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.ready_mutations, 1);
+    assert!(!state.label);
 }
 
 #[tokio::test]

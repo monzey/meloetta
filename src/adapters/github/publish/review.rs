@@ -3,8 +3,8 @@ use super::{
 };
 use crate::{
     agent::{
-        CiObservation, CiStatus, MergeConflict, ReviewCheck, ReviewObservation, ReviewOutcome,
-        ReviewTarget,
+        CiObservation, CiStatus, MergeConflict, ReadyReview, ReviewCheck, ReviewObservation,
+        ReviewOutcome, ReviewTarget,
     },
     tracker::{Ticket, normalized},
 };
@@ -30,6 +30,209 @@ struct Handoff<'a> {
 type ReviewError = (ReviewOutcome, String);
 
 impl Publisher {
+    pub async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
+        if !self.review_enabled() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for page in 1u64.. {
+            let mut url = self.url(&["pulls"]);
+            url.query_pairs_mut().extend_pairs([
+                ("state", "open"),
+                ("base", &self.base),
+                ("per_page", "100"),
+                ("sort", "created"),
+                ("direction", "asc"),
+                ("page", &page.to_string()),
+            ]);
+            let data = self.api.request(Method::GET, url, None).await?;
+            let pulls = data.as_array().ok_or("invalid GitHub pull request page")?;
+            for pull in pulls {
+                if let Some(candidate) = self.ready_candidate(pull)
+                    && seen.insert(candidate.target.number)
+                {
+                    candidates.push(candidate);
+                }
+            }
+            if pulls.len() < 100 {
+                break;
+            }
+        }
+        Ok(candidates)
+    }
+
+    fn ready_candidate(&self, pull: &Value) -> Option<ReadyReview> {
+        if pull["draft"] != false {
+            return None;
+        }
+        let branch = pull["head"]["ref"].as_str()?;
+        let number = self.pull_number(pull, branch)?;
+        let issue = branch
+            .strip_prefix(&format!("{BRANCH_NAMESPACE}/GH-"))?
+            .parse::<u64>()
+            .ok()?;
+        let identifier = format!("GH-{issue}");
+        if issue == 0 || branch != format!("{BRANCH_NAMESPACE}/{identifier}") {
+            return None;
+        }
+        let commit = pull["head"]["sha"].as_str().filter(|sha| valid_sha(sha))?;
+        self.require_review_issue(pull, issue).ok()?;
+        require_published_commit(pull, commit).ok()?;
+        Some(ReadyReview {
+            identifier,
+            target: ReviewTarget {
+                number,
+                pull_url: self.pull_url(number),
+                commit: commit.into(),
+            },
+        })
+    }
+
+    fn require_review_issue(&self, pull: &Value, issue: u64) -> Result<(), String> {
+        let expected = format!(
+            "Issue: https://github.com/{}/issues/{issue}",
+            self.repository
+        );
+        if review_section(pull)
+            .and_then(|section| section.lines().next())
+            .is_some_and(|line| line.eq_ignore_ascii_case(&expected))
+        {
+            Ok(())
+        } else {
+            Err("read_pr: publication points to a different issue".into())
+        }
+    }
+
+    async fn review_reactivation_pull(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Result<(u64, String, Value), ReviewError> {
+        let issue = ticket_number(ticket).map_err(|error| (ReviewOutcome::Blocked, error))?;
+        if !self.review_enabled()
+            || target.pull_url != self.pull_url(target.number)
+            || !valid_sha(&target.commit)
+        {
+            return Err((
+                ReviewOutcome::Blocked,
+                "invalid publication identity".into(),
+            ));
+        }
+        let head = git_head(cwd)
+            .await
+            .map_err(|error| (ReviewOutcome::Changed, error))?;
+        if head.trim() != target.commit {
+            return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
+        }
+        let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
+        let pull = self.published_pull(target, &branch).await?;
+        self.require_review_issue(&pull, issue)
+            .map_err(|error| (ReviewOutcome::Changed, error))?;
+        if !pull["draft"].is_boolean() {
+            return Err((
+                ReviewOutcome::Unavailable,
+                "read_pr: invalid draft state".into(),
+            ));
+        }
+        Ok((issue, branch, pull))
+    }
+
+    pub async fn check_ready_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        reactivating: bool,
+    ) -> ReviewOutcome {
+        let pull = match self.review_reactivation_pull(ticket, cwd, target).await {
+            Ok((_, _, pull)) => pull,
+            Err((outcome, reason)) => {
+                if outcome == ReviewOutcome::Unavailable {
+                    tracing::warn!(event = "ready_review_read_failed", issue_id = %ticket.id, %reason);
+                }
+                return outcome;
+            }
+        };
+        let draft = pull["draft"] == true;
+        if draft && !reactivating {
+            return ReviewOutcome::Withdrawn;
+        }
+        match self.check_mergeability(&pull) {
+            Err((outcome, _)) => outcome,
+            Ok(()) if draft => ReviewOutcome::Ready,
+            Ok(()) => ReviewOutcome::Withdrawn,
+        }
+    }
+
+    pub async fn reactivate_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        conflict: Option<&MergeConflict>,
+    ) -> Result<bool, ReviewOutcome> {
+        let result = async {
+            let (issue, branch, pull) = self.review_reactivation_pull(ticket, cwd, target).await?;
+            let draft = pull["draft"] == true;
+            let conflicting = match self.check_mergeability(&pull) {
+                Err((ReviewOutcome::Conflicting(current), _)) if Some(&current) == conflict => true,
+                Err((ReviewOutcome::Conflicting(_), reason)) => {
+                    return Err((ReviewOutcome::Waiting, reason));
+                }
+                Ok(()) if draft => false,
+                Ok(()) => {
+                    return Err((ReviewOutcome::Withdrawn, "merge conflict cleared".into()));
+                }
+                Err(error) => return Err(error),
+            };
+            let issue = issue.to_string();
+            let review = self.review.as_ref().expect("verified review configuration");
+            let unavailable = |reason| (ReviewOutcome::Unavailable, reason);
+            let labels = self
+                .issue_labels(ticket, &issue)
+                .await
+                .map_err(unavailable)?;
+            let routed = matching_label(&labels, &review.label)
+                .map_err(unavailable)?
+                .is_some();
+            // Keep the issue unrouted until this publication is safely back in draft.
+            if !draft {
+                self.set_draft(&pull, target.number, &branch, &target.commit, true)
+                    .await
+                    .map_err(unavailable)?;
+            }
+            if !routed {
+                let labels = self
+                    .api
+                    .request(
+                        Method::POST,
+                        self.url(&["issues", &issue, "labels"]),
+                        Some(json!({"labels": [&review.label]})),
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if matching_label(&labels, &review.label)
+                    .map_err(unavailable)?
+                    .is_none()
+                {
+                    return Err(unavailable(
+                        "reactivate_review: routing label is absent".into(),
+                    ));
+                }
+            }
+            Ok(conflicting)
+        }
+        .await;
+        result.map_err(|(outcome, reason)| {
+            if outcome == ReviewOutcome::Unavailable {
+                tracing::warn!(event = "review_reactivation_deferred", issue_id = %ticket.id, commit = %target.commit, %reason);
+            }
+            outcome
+        })
+    }
+
     pub fn review_tool_specs() -> [Value; 2] {
         [
             json!({
@@ -231,7 +434,7 @@ impl Publisher {
                     "ready_pr: routing label is absent".into(),
                 ));
             }
-            self.mark_ready(&pull, target.number, branch, &target.commit)
+            self.set_draft(&pull, target.number, branch, &target.commit, false)
                 .await
                 .map_err(|error| (ReviewOutcome::Unavailable, error))?;
         } else if pull["draft"] != false {
@@ -370,21 +573,27 @@ impl Publisher {
         result
     }
 
-    async fn mark_ready(
+    async fn set_draft(
         &self,
         pull: &Value,
         number: u64,
         branch: &str,
         commit: &str,
+        draft: bool,
     ) -> Result<(), String> {
+        let (mutation, operation) = if draft {
+            ("convertPullRequestToDraft", "draft_pr")
+        } else {
+            ("markPullRequestReadyForReview", "ready_pr")
+        };
         let id = pull["node_id"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or("ready_pr: missing pull request node identity")?;
+            .ok_or_else(|| format!("{operation}: missing pull request node identity"))?;
         let query = format!(
             r#"
             mutation($id: ID!) {{
-                markPullRequestReadyForReview(input: {{pullRequestId: $id}}) {{
+                {mutation}(input: {{pullRequestId: $id}}) {{
                     pullRequest {{ {SCOPE} isDraft headRefOid }}
                 }}
             }}
@@ -393,13 +602,13 @@ impl Publisher {
         let data = self
             .graphql(&query, json!({"id": id}))
             .await
-            .map_err(|error| format!("ready_pr: {error}"))?;
-        let ready = &data["markPullRequestReadyForReview"]["pullRequest"];
-        if !self.matches_graphql_pull(ready, number, branch)
-            || ready["isDraft"] != false
-            || ready["headRefOid"] != commit
+            .map_err(|error| format!("{operation}: {error}"))?;
+        let updated = &data[mutation]["pullRequest"];
+        if !self.matches_graphql_pull(updated, number, branch)
+            || updated["isDraft"] != draft
+            || updated["headRefOid"] != commit
         {
-            return Err("ready_pr: unexpected pull request or commit".into());
+            return Err(format!("{operation}: unexpected pull request or commit"));
         }
         Ok(())
     }
@@ -636,12 +845,16 @@ impl Publisher {
     }
 }
 
-fn require_published_commit(pull: &Value, commit: &str) -> Result<(), String> {
-    let section_commit = pull["body"]
+fn review_section(pull: &Value) -> Option<&str> {
+    pull["body"]
         .as_str()
         .and_then(|body| body.rsplit_once(REVIEW_START))
         .and_then(|(_, section)| section.split_once(REVIEW_END))
-        .and_then(|(section, _)| section.trim_start().lines().nth(2));
+        .map(|(section, _)| section.trim_start())
+}
+
+fn require_published_commit(pull: &Value, commit: &str) -> Result<(), String> {
+    let section_commit = review_section(pull).and_then(|section| section.lines().nth(2));
     if pull["head"]["sha"] != commit || section_commit != Some(&format!("Commit: `{commit}`")) {
         return Err(
             "read_pr: pull request publication is not verified for the requested commit".into(),

@@ -79,6 +79,14 @@ pub trait Tracker {
         true
     }
 
+    fn issue_by_identifier(
+        &self,
+        _identifier: &str,
+        _routing: Routing<'_>,
+    ) -> impl Future<Output = Result<Option<Ticket>, String>> + Send {
+        async { Ok(None) }
+    }
+
     fn issues_by_states(
         &self,
         states: &[String],

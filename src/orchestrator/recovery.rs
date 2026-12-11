@@ -241,6 +241,13 @@ impl SavedRetry {
                 None
             };
             if let Some(reason) = reason {
+                if self
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| review.after_handoff)
+                {
+                    return Err(reason);
+                }
                 self.review = None;
                 self.review_recovery = None;
                 self.reason = reason.into();
