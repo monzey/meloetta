@@ -291,7 +291,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
-fn redact_secrets(text: &str) -> String {
+pub(crate) fn redact_secrets(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut redact_next_word = false;
     let mut chars = text.char_indices().peekable();
