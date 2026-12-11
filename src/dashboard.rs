@@ -175,7 +175,7 @@ pub(crate) struct Retry {
 #[derive(Default, PartialEq)]
 struct Projection {
     issues: BTreeMap<String, Issue>,
-    pub running: Option<Active>,
+    pub running: Vec<Active>,
     pub retrying: Vec<Retry>,
     pub metrics_by_agent: HashMap<AgentKind, Totals>,
 }
@@ -375,8 +375,8 @@ impl Dashboard {
         });
     }
 
-    pub fn retain_active(&mut self, id: Option<&str>) {
-        self.issues.retain(|key, _| Some(key.as_str()) == id);
+    pub fn retain_active(&mut self, is_active: impl Fn(&str) -> bool) {
+        self.issues.retain(|key, _| is_active(key));
     }
 
     pub fn forget(&mut self, id: &str) {
@@ -385,7 +385,7 @@ impl Dashboard {
 
     pub fn publish(
         &self,
-        running: Option<Active>,
+        running: Vec<Active>,
         retrying: Vec<Retry>,
         metrics_by_agent: HashMap<AgentKind, Totals>,
     ) {
@@ -477,19 +477,17 @@ pub(crate) fn deadline(now: OffsetDateTime, delay: Duration) -> String {
     date(at.min(latest))
 }
 
-impl Projection {
-    fn active<'a>(&'a self, issue: &'a Issue, now: Instant) -> Option<ActiveRow<'a>> {
-        let active = self
-            .running
-            .as_ref()
-            .filter(|row| row.issue_id == issue.issue_id)?;
-        Some(ActiveRow {
+impl Active {
+    fn row<'a>(&'a self, issue: &'a Issue, now: Instant) -> ActiveRow<'a> {
+        ActiveRow {
             issue,
-            attempt: active,
-            seconds_running: now.saturating_duration_since(active.started).as_secs_f64(),
-        })
+            attempt: self,
+            seconds_running: now.saturating_duration_since(self.started).as_secs_f64(),
+        }
     }
+}
 
+impl Projection {
     fn retry<'a>(&'a self, issue: &'a Issue, retry: &'a Retry, now: Instant) -> RetryRow<'a> {
         RetryRow {
             issue,
@@ -503,11 +501,15 @@ impl Projection {
 
     fn snapshot(&self) -> serde_json::Value {
         let now = Instant::now();
-        let running = self.running.as_ref().and_then(|row| {
-            self.issues
-                .get(&row.issue_id)
-                .and_then(|issue| self.active(issue, now))
-        });
+        let running: Vec<_> = self
+            .running
+            .iter()
+            .filter_map(|row| {
+                self.issues
+                    .get(&row.issue_id)
+                    .map(|issue| row.row(issue, now))
+            })
+            .collect();
         let retrying: Vec<_> = self
             .retrying
             .iter()
@@ -518,7 +520,7 @@ impl Projection {
             })
             .collect();
         let mut metrics = self.metrics_by_agent.clone();
-        if let Some(row) = &self.running {
+        for row in &self.running {
             let total = metrics.entry(row.agent_kind).or_default();
             total.runtime = total
                 .runtime
@@ -532,8 +534,8 @@ impl Projection {
             .collect();
         json!({
             "generated_at": date(OffsetDateTime::now_utc()),
-            "counts": { "running": usize::from(running.is_some()), "retrying": retrying.len() },
-            "running": running.into_iter().collect::<Vec<_>>(),
+            "counts": { "running": running.len(), "retrying": retrying.len() },
+            "running": running,
             "retrying": retrying,
             "issues": self.issues.values().collect::<Vec<_>>(),
             "agent_totals": global.json(),
@@ -598,6 +600,11 @@ async fn issue(
         None => None,
     };
     let now = Instant::now();
+    let running = projection
+        .running
+        .iter()
+        .find(|row| row.issue_id == issue.issue_id)
+        .map(|row| row.row(issue, now));
     let retry = projection
         .retrying
         .iter()
@@ -605,7 +612,7 @@ async fn issue(
         .map(|row| projection.retry(issue, row, now));
     no_store(Json(IssueDetail {
         issue,
-        running: projection.active(issue, now),
+        running,
         retry,
         activity: issue.activity.iter().collect(),
         last_turn_summary: issue.last_turn_summary.as_deref(),
@@ -719,7 +726,7 @@ mod tests {
         };
         for event in ["attempt_launched", "turn_completed", "failed"] {
             dashboard.record(&ticket, event, None, true);
-            dashboard.publish(None, vec![], HashMap::new());
+            dashboard.publish(vec![], vec![], HashMap::new());
         }
         let mut reconnect = get(&router, "/api/v1/events")
             .await
@@ -809,7 +816,7 @@ mod tests {
             &ticket,
             format!("Résumé final TOKEN=ghp_1234567890abcdef {}", "x".repeat(2500)),
         );
-        dashboard.publish(None, vec![], HashMap::new());
+        dashboard.publish(vec![], vec![], HashMap::new());
 
         let state_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 1024 * 1024)
             .await

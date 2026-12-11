@@ -1,14 +1,14 @@
 use crate::{
     agent::{Agent, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage},
     dashboard::{self, Dashboard, DashboardState, Totals},
-    tracker::{Ticket, Tracker},
+    tracker::{Ticket, Tracker, normalized},
     workflow::{AgentKind, GitHubPublishSettings, Workflow},
     workspace::Workspaces,
 };
 use ::time::OffsetDateTime;
 use serde_json::{Map, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -153,7 +153,7 @@ pub struct Orchestrator<T, A> {
     workspaces: Workspaces,
     tracker: Arc<T>,
     agent: A,
-    running: Option<Running<T>>,
+    running: BTreeMap<u64, Running<T>>,
     metrics: SessionMetrics,
     dashboard: Option<Dashboard>,
     pending: HashMap<String, Retry>,
@@ -174,7 +174,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             workspaces,
             tracker: Arc::new(tracker),
             agent,
-            running: None,
+            running: BTreeMap::new(),
             metrics: SessionMetrics::default(),
             dashboard: None,
             pending: HashMap::new(),
@@ -231,28 +231,31 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .collect();
         retrying.sort_unstable_by(|a, b| (a.due, &a.issue_id).cmp(&(b.due, &b.issue_id)));
         dashboard.publish(
-            self.running.as_ref().map(|run| dashboard::Active {
-                issue_id: run.ticket.id.clone(),
-                agent_kind: run.agent_kind,
-                resumed_from: run.resume.map(|resume| resume.from),
-                resume_reason: run.resume.map(|resume| resume.reason),
-                quota_retry_at: run
-                    .resume
-                    .and_then(|resume| self.quota.get(&resume.from))
-                    .map(|quota| quota.due_at.clone()),
-                attempt: run.attempt.unwrap_or(0),
-                turn_count: run.turn_count,
-                started_at: dashboard::date(run.started_at_utc),
-                started: run.started_at,
-                tokens: (!run.reported_tokens.is_empty()).then(|| run.reported_tokens.clone()),
-                phase: if run.stop_reason.is_some() {
-                    "stopping"
-                } else if run.handing_off {
-                    "handing_off"
-                } else {
-                    "running"
-                },
-            }),
+            self.running
+                .values()
+                .map(|run| dashboard::Active {
+                    issue_id: run.ticket.id.clone(),
+                    agent_kind: run.agent_kind,
+                    resumed_from: run.resume.map(|resume| resume.from),
+                    resume_reason: run.resume.map(|resume| resume.reason),
+                    quota_retry_at: run
+                        .resume
+                        .and_then(|resume| self.quota.get(&resume.from))
+                        .map(|quota| quota.due_at.clone()),
+                    attempt: run.attempt.unwrap_or(0),
+                    turn_count: run.turn_count,
+                    started_at: dashboard::date(run.started_at_utc),
+                    started: run.started_at,
+                    tokens: (!run.reported_tokens.is_empty()).then(|| run.reported_tokens.clone()),
+                    phase: if run.stop_reason.is_some() {
+                        "stopping"
+                    } else if run.handing_off {
+                        "handing_off"
+                    } else {
+                        "running"
+                    },
+                })
+                .collect(),
             retrying,
             self.metrics.by_agent.clone(),
         );
@@ -279,8 +282,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if !settings.matches_scope(previous.scope()) {
                     self.pending.clear();
                     if let Some(dashboard) = &mut self.dashboard {
-                        dashboard
-                            .retain_active(self.running.as_ref().map(|run| run.ticket.id.as_str()));
+                        dashboard.retain_active(|id| {
+                            self.running.values().any(|run| run.ticket.id == id)
+                        });
                     }
                 } else {
                     let publication_changed =
@@ -307,10 +311,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if settings.provider != previous.provider {
                     self.tracker = Arc::new(tracker);
                 }
-                if let Some(run) = &mut self.running
-                    && settings.matches_scope(&run.scope)
-                {
-                    run.tracker = self.tracker.clone();
+                for run in self.running.values_mut() {
+                    if settings.matches_scope(&run.scope) {
+                        run.tracker = self.tracker.clone();
+                    }
                 }
                 source.content = content;
                 self.workflow = workflow;
@@ -338,11 +342,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         loop {
             // An overdue retry would wake the loop continuously until a poll validates the workflow.
             let due = if dispatch_allowed {
-                self.pending
-                    .values()
-                    .filter(|retry| self.retry_can_wake(retry))
-                    .map(|retry| retry.due)
-                    .min()
+                self.pending.values().map(|retry| retry.due).min()
             } else {
                 None
             };
@@ -351,7 +351,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 _ = cancelled(&mut shutdown) => break,
                 Some(event) = self.receiver.recv() => match event {
                     SessionEvent::TurnCompleted { key, reply } => {
-                        if let Some(run) = self.running.as_ref().filter(|run| run.key == key && run.stop_reason.is_none()) {
+                        if let Some(run) = self.running.get(&key).filter(|run| run.stop_reason.is_none()) {
                             if let Some(dashboard) = &mut self.dashboard {
                                 dashboard.record(&run.ticket, "turn_completed", None, false);
                             }
@@ -359,7 +359,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             let result = tokio::select! {
                                 biased;
                                 _ = cancelled(&mut shutdown) => break,
-                                result = self.refresh_running() => result,
+                                result = self.refresh_running(key) => result,
                             };
                             let _ = reply.send(result);
                         }
@@ -389,10 +389,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             }
         }
-        if let Some(run) = &self.running {
+        for run in self.running.values() {
             let _ = run.stop.send(true);
         }
-        while self.running.is_some() {
+        while !self.running.is_empty() {
             if let Some(event) = self.receiver.recv().await {
                 self.event(event).await;
                 self.publish_dashboard();
@@ -400,10 +400,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    async fn refresh_running(&mut self) -> Result<(), Outcome> {
+    async fn refresh_running(&mut self, key: u64) -> Result<(), Outcome> {
         let Some(run) = self
             .running
-            .as_mut()
+            .get_mut(&key)
             .filter(|run| !matches!(run.stop_reason, Some(StopReason::Withdrawn { .. })))
         else {
             return Err(Outcome::Cancelled);
@@ -422,6 +422,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 let terminal = ticket
                     .as_ref()
                     .is_some_and(|ticket| self.workflow.terminal(ticket));
+                if let Some(ticket) = ticket {
+                    run.ticket.state = ticket.state;
+                }
                 if run.handing_off && !terminal {
                     return Ok(());
                 }
@@ -459,12 +462,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     async fn poll(&mut self, dispatch_allowed: bool) {
-        if self.running.is_some() {
-            self.stop_stalled();
-            let _ = self.refresh_running().await;
-            return;
+        self.stop_stalled();
+        let running: Vec<_> = self.running.keys().copied().collect();
+        for key in running {
+            let _ = self.refresh_running(key).await;
         }
-        if !dispatch_allowed {
+        if !dispatch_allowed || !self.has_global_slot() {
             return;
         }
         match self
@@ -475,20 +478,20 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Ok(tickets) => {
                 let mut candidates: Vec<_> = tickets
                     .into_iter()
-                    .filter(|ticket| {
-                        self.workflow.eligible(ticket)
-                            && !self.pending.contains_key(&ticket.id)
-                            && !self.blocked.contains(&ticket.id)
-                    })
+                    .filter(|ticket| self.workflow.eligible(ticket))
                     .collect();
                 candidates.sort_by(|left, right| left.rank().cmp(&right.rank()));
                 for ticket in candidates {
+                    if !self.has_slot(&ticket) {
+                        continue;
+                    }
                     let context = RetryContext {
                         workspaces: self.workspaces.clone(),
                         resume: None,
                         ci_failure: None,
                     };
-                    if self.dispatch(ticket, 0, context).await {
+                    self.dispatch(ticket, 0, context).await;
+                    if !self.has_global_slot() {
                         break;
                     }
                 }
@@ -498,24 +501,22 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     fn stop_stalled(&mut self) {
-        let Some(run) = self
-            .running
-            .as_mut()
-            .filter(|run| run.stop_reason.is_none() && !run.handing_off)
-        else {
-            return;
-        };
         let settings = &self.workflow.settings;
-        let timeout_ms = match run.agent_kind {
-            AgentKind::Antigravity => settings.antigravity.stall_timeout_ms,
-            AgentKind::Grok => settings.grok.stall_timeout_ms,
-            _ => settings.codex.stall_timeout_ms,
-        };
-        if timeout_ms <= 0 {
-            return;
-        }
-        let idle = run.last_activity.elapsed();
-        if idle > Duration::from_millis(timeout_ms as u64) {
+        let mut stopped = false;
+        for run in self
+            .running
+            .values_mut()
+            .filter(|run| run.stop_reason.is_none() && !run.handing_off)
+        {
+            let timeout_ms = match run.agent_kind {
+                AgentKind::Antigravity => settings.antigravity.stall_timeout_ms,
+                AgentKind::Grok => settings.grok.stall_timeout_ms,
+                _ => settings.codex.stall_timeout_ms,
+            };
+            let idle = run.last_activity.elapsed();
+            if timeout_ms <= 0 || idle <= Duration::from_millis(timeout_ms as u64) {
+                continue;
+            }
             run.stop_reason = Some(StopReason::Stalled);
             if let Some(dashboard) = &mut self.dashboard {
                 dashboard.record(&run.ticket, "attempt_stalled", Some("agent_stalled"), false);
@@ -524,8 +525,34 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 issue_identifier = %run.ticket.identifier, attempt_key = run.key,
                 session_id = run.session.as_deref(), idle_ms = idle.as_millis() as u64);
             let _ = run.stop.send(true);
+            stopped = true;
+        }
+        if stopped {
             self.publish_dashboard();
         }
+    }
+
+    fn has_global_slot(&self) -> bool {
+        (self.running.len() as u64) < self.workflow.settings.agent.max_concurrent_agents
+    }
+
+    fn has_slot(&self, ticket: &Ticket) -> bool {
+        if !self.has_global_slot() {
+            return false;
+        }
+        let state = normalized(&ticket.state);
+        let count = self
+            .running
+            .values()
+            .filter(|run| normalized(&run.ticket.state) == state)
+            .count();
+        (count as u64) < self.workflow.settings.agent.state_limit(&state)
+    }
+
+    fn active_runtime(&self, now: Instant) -> Duration {
+        self.running.values().fold(Duration::ZERO, |total, run| {
+            total.saturating_add(now.saturating_duration_since(run.started_at))
+        })
     }
 
     fn configured_workspaces(&self, workspaces: Workspaces) -> Workspaces {
@@ -534,9 +561,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .with_removed_env(self.workflow.settings.tracker.provider.token_name())
     }
 
-    async fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) -> bool {
-        if !self.can_start(&ticket, &context.workspaces).await {
-            return false;
+    async fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) {
+        if self.running.values().any(|run| run.ticket.id == ticket.id)
+            || self.pending.contains_key(&ticket.id)
+            || self.blocked.contains(&ticket.id)
+            || !self.can_start(&ticket, &context.workspaces).await
+        {
+            return;
         }
         let publication_only = context.resume.is_some_and(|resume| resume.publication_only)
             && self.workflow.settings.github_publish.is_some();
@@ -567,7 +598,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 });
             }
             self.start(ticket, (attempt > 0).then_some(attempt), kind, context);
-            return true;
+            return;
         }
         if let Some((kind, quota)) = next {
             let retry = Retry {
@@ -589,7 +620,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
             self.blocked.insert(ticket.id);
         }
-        false
     }
 
     fn start(
@@ -661,30 +691,33 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 workspace.clone(),
             );
         }
-        self.running = Some(Running {
+        self.running.insert(
             key,
-            agent_kind,
-            ticket: ticket.clone(),
-            attempt,
-            path,
-            workspaces: workspace.clone(),
-            resume: context.resume,
-            ci_failure: context.ci_failure,
-            publication_started: false,
-            publication_settings: self.workflow.settings.github_publish.clone(),
-            review_target: None,
-            scope: self.workflow.settings.tracker.scope().into(),
-            tracker: self.tracker.clone(),
-            session: None,
-            started_at,
-            started_at_utc: OffsetDateTime::now_utc(),
-            turn_count: 0,
-            last_activity: started_at,
-            reported_tokens: TokenUsage::default(),
-            stop,
-            stop_reason: None,
-            handing_off: false,
-        });
+            Running {
+                key,
+                agent_kind,
+                ticket: ticket.clone(),
+                attempt,
+                path,
+                workspaces: workspace.clone(),
+                resume: context.resume,
+                ci_failure: context.ci_failure,
+                publication_started: false,
+                publication_settings: self.workflow.settings.github_publish.clone(),
+                review_target: None,
+                scope: self.workflow.settings.tracker.scope().into(),
+                tracker: self.tracker.clone(),
+                session: None,
+                started_at,
+                started_at_utc: OffsetDateTime::now_utc(),
+                turn_count: 0,
+                last_activity: started_at,
+                reported_tokens: TokenUsage::default(),
+                stop,
+                stop_reason: None,
+                handing_off: false,
+            },
+        );
         tokio::spawn(async move {
             let outcome = match workspace.prepare(&ticket, &mut cancellation).await {
                 Ok(_) if *cancellation.borrow() => Outcome::Cancelled,
@@ -736,7 +769,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             | SessionEvent::Finished { key, .. }
             | SessionEvent::TurnCompleted { key, .. } => *key,
         };
-        let Some(run) = self.running.as_mut().filter(|run| run.key == key) else {
+        let Some(run) = self.running.get_mut(&key) else {
             return;
         };
         match event {
@@ -771,12 +804,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(rate_limits) = rate_limits {
                     self.metrics.rate_limits = Some(rate_limits);
                 }
-                self.metrics.log(run, now - run.started_at);
                 if let Some(dashboard) = &mut self.dashboard
                     && run.stop_reason.is_none()
                 {
                     dashboard.record(&run.ticket, "metrics_updated", None, false);
                 }
+                self.metrics
+                    .log(&self.running[&key], self.active_runtime(now));
             }
             SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::TrackReview { target, .. } => {
@@ -826,7 +860,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 finished_at,
                 ..
             } => {
-                let run = self.running.take().expect("checked active run");
+                let run = self.running.remove(&key).expect("checked active run");
                 let duration = finished_at.saturating_duration_since(run.started_at);
                 let same_scope = self.workflow.settings.tracker.matches_scope(&run.scope);
                 let needs_publication =
@@ -884,7 +918,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     duration_seconds = duration.as_secs_f64());
                 let totals = self.metrics.by_agent.entry(run.agent_kind).or_default();
                 totals.runtime = totals.runtime.saturating_add(duration);
-                self.metrics.log(&run, Duration::ZERO);
+                self.metrics.log(&run, self.active_runtime(finished_at));
                 if let Some(dashboard) = &mut self.dashboard {
                     let (event, reason) = match (&run.stop_reason, &outcome) {
                         (Some(StopReason::Withdrawn { .. }), _) => {
@@ -1120,10 +1154,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         self.pending.insert(retry.ticket.id.clone(), retry);
     }
 
-    fn retry_can_wake(&self, retry: &Retry) -> bool {
-        self.running.is_none() || retry.reason != "agent_quota_wait"
-    }
-
     fn requeue_review(&mut self, retry: Retry, mut review: ReviewWait, unavailable: bool) {
         let (delay, reason) = if unavailable {
             review.errors = review.errors.saturating_add(1);
@@ -1229,7 +1259,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let id = self
             .pending
             .iter()
-            .filter(|(_, retry)| self.retry_can_wake(retry) && retry.due <= Instant::now())
+            .filter(|(_, retry)| retry.due <= Instant::now())
             .min_by_key(|(_, retry)| {
                 (
                     !matches!(
@@ -1263,7 +1293,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(review) = retry.review.take() {
                     retry.ticket = ticket;
                     self.follow_review(retry, review).await;
-                } else if self.running.is_none() {
+                } else if self.has_slot(&ticket) {
                     if retry.context.resume.is_none() && retry.next_agent.is_none() {
                         retry.context.workspaces = self.workspaces.clone();
                     }
