@@ -12,15 +12,19 @@ use meloetta::{
     orchestrator::Orchestrator,
     tracker::{Ticket, Tracker, normalized},
     workflow::{AgentKind, CodexSettings, HooksSettings, Workflow},
-    workspace::Workspaces,
+    workspace::{WorkspaceBaseSync, Workspaces},
 };
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::{self, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -2869,6 +2873,167 @@ async fn workspace_hooks_run_in_lifecycle_order_and_skip_after_create_on_reuse()
             format!("before_remove:{expected}"),
         ]
     );
+    fixture.stop().await;
+}
+
+#[derive(Default)]
+struct RetryingBase(AtomicUsize);
+
+impl WorkspaceBaseSync for RetryingBase {
+    fn sync<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("fake-sensitive-fetch-error".into());
+            }
+            git(path, &["reset", "--hard", "HEAD"]);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn workspace_base_failure_retries_after_backoff_without_starting_hooks_or_agent() {
+    let capture = capture_logs();
+    let (temp, workspaces, mut workflow) = workspace_fixture(50, 1);
+    let marker = temp.path().join("hook-ran");
+    workflow.settings.hooks = HooksSettings {
+        after_create: Some(format!("printf create >> '{}'", marker.display())),
+        before_run: Some(format!("printf run >> '{}'", marker.display())),
+        ..HooksSettings::default()
+    };
+    let base = Arc::new(RetryingBase::default());
+    let workspaces = workspaces.with_base_sync(base.clone());
+    let mut issue = ticket("base-fetch-retry", 1);
+    issue.identifier = "GH-620".into();
+    let copy = workspaces.path(&issue);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![issue.clone()];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+
+    let retry = wait_for_event(capture, &issue.id, "retry_scheduled").await;
+    assert_eq!(retry["fields"]["reason"], "workspace_base_sync_failed");
+    assert_eq!(retry["fields"]["issue_identifier"], issue.identifier);
+    assert!(retry["fields"]["delay_ms"].as_u64().unwrap() >= 9_900);
+    let failure = wait_for_event(capture, &issue.id, "workspace_base_sync_failed").await;
+    assert_eq!(failure["fields"]["issue_identifier"], issue.identifier);
+    assert!(
+        !serde_json::to_string(&capture.events(&issue.id))
+            .unwrap()
+            .contains("fake-sensitive-fetch-error")
+    );
+    assert_eq!(
+        std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
+        0
+    );
+    assert!(!marker.exists());
+    assert!(fixture.launches.try_recv().is_err());
+    assert_eq!(base.0.load(Ordering::SeqCst), 1);
+
+    tokio::time::pause();
+    step(5_000).await;
+    assert_eq!(base.0.load(Ordering::SeqCst), 1);
+    assert!(fixture.launches.try_recv().is_err());
+    step(5_100).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.cwd, copy);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "createrun");
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sample.txt")).unwrap(),
+        "initial"
+    );
+    assert_eq!(base.0.load(Ordering::SeqCst), 2);
+    launch.finish.send(Outcome::Completed).unwrap();
+    fixture.stop().await;
+}
+
+struct PendingBase(tokio::sync::Notify);
+
+impl WorkspaceBaseSync for PendingBase {
+    fn sync<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn workspace_base_cancellation_removes_the_provisional_copy() {
+    let (_temp, workspaces, _) = workspace_fixture(50, 1);
+    let base = Arc::new(PendingBase(tokio::sync::Notify::new()));
+    let workspaces = workspaces.with_base_sync(base.clone());
+    let issue = ticket("GH-621", 1);
+    let copy = workspaces.path(&issue);
+    let (cancel, mut stop) = watch::channel(false);
+    let (result, ()) = tokio::join!(workspaces.prepare(&issue, &mut stop), async {
+        base.0.notified().await;
+        cancel.send(true).unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn workspace_base_retry_uses_the_reloaded_publication_settings() {
+    let capture = capture_logs();
+    let (temp, workspaces, _) = workspace_fixture(50, 1);
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    let local_workflow = std::fs::read_to_string(&workflow_path).unwrap();
+    let remote_workflow = local_workflow.replacen(
+        "workspace:\n",
+        "github_publish:\n  base: main\nworkspace:\n",
+        1,
+    );
+    std::fs::write(&workflow_path, remote_workflow).unwrap();
+    let issue = ticket("GH-622", 1);
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![issue.clone()];
+    let base = Arc::new(RetryingBase::default());
+    let config_base = base.clone();
+    let config_tracker = tracker.clone();
+    let (launch, launches) = mpsc::unbounded_channel();
+    let runner = Orchestrator::from_workflow(workflow_path, move |workflow| {
+        let settings = &workflow.settings;
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| error.to_string())?;
+        let workspaces = if settings.github_publish.is_some() {
+            workspaces.with_base_sync(config_base.clone())
+        } else {
+            workspaces
+        };
+        Ok((
+            workspaces,
+            config_tracker.clone(),
+            FakeAgent {
+                launches: launch.clone(),
+                announce_session: false,
+                review: None,
+            },
+        ))
+    })
+    .unwrap();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+    wait_for_event(capture, &issue.id, "retry_scheduled").await;
+    fixture.replace_workflow(&local_workflow);
+
+    tokio::time::pause();
+    step(10_100).await;
+    let launch = fixture.launch().await;
+    assert_eq!(base.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(launch.run.cwd.join("sample.txt")).unwrap(),
+        "initial"
+    );
+    launch.finish.send(Outcome::Completed).unwrap();
     fixture.stop().await;
 }
 

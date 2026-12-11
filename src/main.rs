@@ -206,6 +206,10 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?
         .with_hooks(config.hooks.clone())
         .with_removed_env(tracker_secret);
+    let workspaces = match &publisher {
+        Some(publisher) => workspaces.with_base_sync(publisher.clone()),
+        None => workspaces,
+    };
     Ok((
         workspaces,
         tracker,

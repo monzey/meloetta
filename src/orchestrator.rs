@@ -5,7 +5,7 @@ use crate::{
     dashboard::{self, Dashboard, DashboardState, Totals},
     tracker::{Ticket, Tracker, normalized},
     workflow::{AgentKind, GitHubPublishSettings, Workflow},
-    workspace::Workspaces,
+    workspace::{BASE_SYNC_FAILED, Workspaces, is_base_sync_error, is_hook_error},
 };
 use ::time::OffsetDateTime;
 use serde_json::{Map, Value};
@@ -685,7 +685,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
         self.next_key += 1;
         let key = self.next_key;
-        let workspace = self.configured_workspaces(context.workspaces);
+        let workspace = self
+            .configured_workspaces(context.workspaces)
+            .with_base_sync_from(&self.workspaces);
         let path = workspace.path(&ticket);
         let (stop, mut cancellation) = watch::channel(false);
         let events = self.events.clone();
@@ -759,10 +761,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Err(_) => Outcome::Transient("before_run_hook_failed"),
                 },
                 Err(_) if *cancellation.borrow() => Outcome::Cancelled,
+                Err(error) if is_base_sync_error(&error) => Outcome::Transient(BASE_SYNC_FAILED),
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                     Outcome::Transient("after_create_hook_timeout")
                 }
-                Err(error) if crate::workspace::is_hook_error(&error) => {
+                Err(error) if is_hook_error(&error) => {
                     Outcome::Transient("after_create_hook_failed")
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
