@@ -65,11 +65,16 @@ authentifie l’agent.
    et une racine d’espaces de travail située hors du dépôt source.
 2. Charge un jeton GitHub limité à la lecture des Issues du dépôt dans
    `MELOETTA_GITHUB_TOKEN`. Applique l’étiquette de routage aux tickets voulus.
-3. Depuis la racine du clone, lance `meloetta`. Pour utiliser un autre fichier,
-   lance `meloetta --workflow /chemin/vers/WORKFLOW.md`. Une racine relative
-   est résolue depuis le dossier du fichier sélectionné. Une source relative est
-   résolue depuis le répertoire courant. Les deux chemins acceptent `~` en tête
-   et les références d’environnement `$VAR`.
+3. Depuis la racine du clone, lance `meloetta` pour charger `./WORKFLOW.md`.
+   Pour choisir un autre fichier, utilise `meloetta /chemin/vers/WORKFLOW.md`
+   ou `meloetta --workflow /chemin/vers/WORKFLOW.md`. Donne un seul chemin.
+   Tu peux placer `--port 8080` avant ou après le choix du fichier, par exemple
+   `meloetta config/WORKFLOW.md --port 8080`.
+
+Dans le workflow, une racine d’espaces de travail relative est résolue depuis
+le dossier du fichier sélectionné. Une source relative est résolue depuis le
+répertoire courant. Les deux chemins acceptent `~` en tête et les références
+d’environnement `$VAR`.
 
 ### Dépendances d’issues GitHub
 
