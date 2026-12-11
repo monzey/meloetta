@@ -543,3 +543,192 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
     let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
     assert!(!std::path::Path::new(socket.trim()).exists());
 }
+
+async fn fixture_with_bodies(
+    responses: Vec<String>,
+) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"\r\n\r\n") {
+                raw.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(raw).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 {
+                stream.read_exact(&mut body).await.unwrap();
+            }
+            requests.push((headers, String::from_utf8(body).unwrap()));
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn blocked_report_contract_labels_deduplicates_comments_and_respects_errors() {
+    use meloetta::{
+        adapters::github::publish::Publisher,
+        agent::BlockedReport,
+        tracker::Ticket,
+        workflow::{AgentKind, GitHubBlockedSettings},
+    };
+    use serde_json::{Value, json};
+
+    let ticket = Ticket {
+        id: "11".into(),
+        identifier: "GH-2".into(),
+        title: "fixture".into(),
+        state: "open".into(),
+        labels: vec!["meloetta".into()],
+        native_ref: Some(json!({"number": 2})),
+        ..Ticket::default()
+    };
+    let report = BlockedReport {
+        agent_kind: Some(AgentKind::Antigravity),
+        reason: "antigravity_permission_denied".into(),
+        excerpt: Some("Authorization: Bearer topsecret refused".into()),
+    };
+
+    // Unconfigured publisher emits zero HTTP requests.
+    let (url, requests) = fixture_with_bodies(vec![]).await;
+    let noop = Publisher::with_api(
+        &url,
+        "test/repo",
+        "main",
+        "publish-token".into(),
+        "read-token",
+    )
+    .unwrap();
+    noop.report_blocked(&ticket, &report).await.unwrap();
+    assert!(requests.await.unwrap().is_empty());
+
+    // First report adds the configured label and posts one sanitized comment; second report deduplicates both.
+    let existing_comment = json!([{
+        "id": 99,
+        "body": "<!-- meloetta:blocked reason=antigravity_permission_denied -->\ndéjà signalé"
+    }])
+    .to_string();
+    let labeled_issue = ISSUE.replace(
+        r#"[{"name":" MELOETTA "}]"#,
+        r#"[{"name":"meloetta"},{"name":"meloetta-blocked"}]"#,
+    );
+    let (url, requests) = fixture_with_bodies(vec![
+        response("200 OK", "", ISSUE),
+        response(
+            "200 OK",
+            "",
+            r#"[{"name":"meloetta"},{"name":"meloetta-blocked"}]"#,
+        ),
+        response("200 OK", "", "[]"),
+        response("201 Created", "", r#"{"id":99,"body":"ok"}"#),
+        response("200 OK", "", &labeled_issue),
+        response("200 OK", "", &existing_comment),
+    ])
+    .await;
+    let publisher = Publisher::with_api(
+        &url,
+        "test/repo",
+        "main",
+        "publish-token".into(),
+        "read-token",
+    )
+    .unwrap()
+    .with_blocked(GitHubBlockedSettings {
+        label: Some("meloetta-blocked".into()),
+        comment: true,
+    });
+
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[0].0.starts_with("GET /repos/test/repo/issues/2 "));
+    assert!(
+        requests[0]
+            .0
+            .to_ascii_lowercase()
+            .contains("authorization: bearer publish-token")
+    );
+    assert!(
+        requests[1]
+            .0
+            .starts_with("POST /repos/test/repo/issues/2/labels ")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].1).unwrap(),
+        json!({"labels": ["meloetta-blocked"]})
+    );
+    assert!(
+        requests[2]
+            .0
+            .starts_with("GET /repos/test/repo/issues/2/comments?per_page=100&page=1 ")
+    );
+    assert!(
+        requests[3]
+            .0
+            .starts_with("POST /repos/test/repo/issues/2/comments ")
+    );
+    let posted: Value = serde_json::from_str(&requests[3].1).unwrap();
+    let body = posted["body"].as_str().unwrap();
+    assert!(body.contains("<!-- meloetta:blocked reason=antigravity_permission_denied -->"));
+    assert!(body.contains("Antigravity (`antigravity`)"));
+    assert!(body.contains("Bearer [REDACTED]"));
+    assert!(!body.contains("topsecret"));
+    // Second call skips POST /labels and POST /comments.
+    assert!(requests[4].0.starts_with("GET /repos/test/repo/issues/2 "));
+    assert!(
+        requests[5]
+            .0
+            .starts_with("GET /repos/test/repo/issues/2/comments?per_page=100&page=1 ")
+    );
+
+    // HTTP 429 rate limit surfaces an error and blocks immediate retry.
+    let (url, requests) = fixture_with_bodies(vec![response(
+        "429 Too Many Requests",
+        "Retry-After: 30\r\n",
+        "{}",
+    )])
+    .await;
+    let limited = Publisher::with_api(
+        &url,
+        "test/repo",
+        "main",
+        "publish-token".into(),
+        "read-token",
+    )
+    .unwrap()
+    .with_blocked(GitHubBlockedSettings {
+        label: Some("meloetta-blocked".into()),
+        comment: true,
+    });
+    assert!(
+        limited
+            .report_blocked(&ticket, &report)
+            .await
+            .unwrap_err()
+            .contains("429")
+    );
+    assert!(
+        limited
+            .report_blocked(&ticket, &report)
+            .await
+            .unwrap_err()
+            .contains("rate limit")
+    );
+    assert_eq!(requests.await.unwrap().len(), 1);
+}

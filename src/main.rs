@@ -11,8 +11,8 @@ use meloetta::{
         publication::request_publication,
     },
     agent::{
-        Agent, MergeConflict, ReadyReview, ReviewCheck, ReviewOutcome, ReviewTarget, Run,
-        SessionEvent,
+        Agent, BlockedReport, MergeConflict, ReadyReview, ReviewCheck, ReviewOutcome, ReviewTarget,
+        Run, SessionEvent,
     },
     dashboard,
     orchestrator::Orchestrator,
@@ -186,6 +186,13 @@ impl Agent for WorkflowAgents {
         publisher.sync_review_base(cwd, conflict).await
     }
 
+    async fn report_blocked(&self, ticket: &Ticket, report: &BlockedReport) -> Result<(), String> {
+        match self.publisher.as_deref() {
+            Some(publisher) => publisher.report_blocked(ticket, report).await,
+            None => Ok(()),
+        }
+    }
+
     fn run(
         &self,
         run: Run,
@@ -244,6 +251,9 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
         if let Some(review) = &publication.review {
             publisher = publisher.with_review(review.clone());
+        }
+        if let Some(blocked) = &publication.blocked {
+            publisher = publisher.with_blocked(blocked.clone());
         }
         let publisher = Arc::new(publisher);
         antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));

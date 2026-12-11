@@ -883,7 +883,10 @@ fn append_page(
     }
 }
 
-fn matching_label<'a>(labels: &'a Value, label: &str) -> Result<Option<&'a str>, String> {
+pub(super) fn matching_label<'a>(
+    labels: &'a Value,
+    label: &str,
+) -> Result<Option<&'a str>, String> {
     let labels = labels
         .as_array()
         .ok_or("remove_label: invalid labels response")?;

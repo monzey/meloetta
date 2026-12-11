@@ -203,6 +203,91 @@ fn review_requires_a_routing_label_and_a_workflow_file() {
 }
 
 #[test]
+fn blocked_reporting_is_optional_validated_and_excludes_blocked_tickets() {
+    let parse = |extra: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!("github_publish:\n  base: main\n{extra}workspace:"),
+        ))
+    };
+
+    assert_eq!(
+        parse("").unwrap().settings.github_publish.unwrap().blocked,
+        None
+    );
+
+    let inactive = parse("  blocked: {}\n")
+        .unwrap()
+        .settings
+        .github_publish
+        .unwrap()
+        .blocked
+        .unwrap();
+    assert_eq!(inactive.label, None);
+    assert!(!inactive.comment);
+    assert!(!inactive.is_active());
+
+    let label_only = parse("  blocked:\n    label: ' meloetta-blocked '\n")
+        .unwrap()
+        .settings
+        .github_publish
+        .unwrap()
+        .blocked
+        .unwrap();
+    assert_eq!(label_only.label.as_deref(), Some("meloetta-blocked"));
+    assert!(!label_only.comment);
+    assert!(label_only.is_active());
+
+    let comment_only = parse("  blocked:\n    comment: true\n")
+        .unwrap()
+        .settings
+        .github_publish
+        .unwrap()
+        .blocked
+        .unwrap();
+    assert_eq!(comment_only.label, None);
+    assert!(comment_only.comment);
+    assert!(comment_only.is_active());
+
+    let workflow = parse("  blocked:\n    label: Meloetta-Blocked\n    comment: true\n").unwrap();
+    let blocked = workflow
+        .settings
+        .github_publish
+        .as_ref()
+        .unwrap()
+        .blocked
+        .as_ref()
+        .unwrap();
+    assert_eq!(blocked.label.as_deref(), Some("Meloetta-Blocked"));
+    assert!(blocked.comment);
+
+    let mut ticket = Ticket {
+        id: "1".into(),
+        identifier: "GH-70".into(),
+        title: "Blocked".into(),
+        state: "open".into(),
+        labels: vec!["meloetta".into()],
+        dispatchable: true,
+        ..Ticket::default()
+    };
+    assert!(workflow.eligible(&ticket));
+    ticket.labels.push("meloetta-blocked".into());
+    assert!(workflow.has_blocked_label(&ticket));
+    assert!(!workflow.eligible(&ticket));
+
+    for invalid in [
+        "  blocked:\n    label: ''\n",
+        "  blocked:\n    label: '   '\n",
+        "  blocked:\n    label: \"line1\\nline2\"\n",
+        "  blocked:\n    label: MELOETTA\n",
+        "  blocked:\n    comment: 'yes'\n",
+        "  blocked:\n    unknown: true\n",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn selects_agent_at_workflow_level() {
     use meloetta::workflow::AgentKind;
 
