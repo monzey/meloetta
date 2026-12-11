@@ -426,7 +426,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         else {
             return Err(Outcome::Cancelled);
         };
-        match run.tracker.refresh(&run.ticket).await {
+        let routing = self.workflow.settings.tracker.routing();
+        match run.tracker.refresh(&run.ticket, routing).await {
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
                 if (ticket.url != run.ticket.url || ticket.title != run.ticket.title)
                     && let Some(dashboard) = &mut self.dashboard
@@ -488,9 +489,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if !dispatch_allowed || !self.has_global_slot() {
             return;
         }
+        let routing = self.workflow.settings.tracker.routing();
         match self
             .tracker
-            .issues_by_states(&self.workflow.settings.tracker.active_states)
+            .issues_by_states(routing.active_states, routing)
             .await
         {
             Ok(tickets) => {
@@ -1079,9 +1081,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     async fn cleanup_terminal_workspaces(&mut self) {
+        let routing = self.workflow.settings.tracker.routing();
         match self
             .tracker
-            .issues_by_states(&self.workflow.settings.tracker.terminal_states)
+            .issues_by_states(routing.terminal_states, routing)
             .await
         {
             Ok(tickets) => {
@@ -1360,7 +1363,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let Some(mut retry) = id.and_then(|id| self.pending.remove(&id)) else {
             return;
         };
-        match self.tracker.refresh(&retry.ticket).await {
+        let routing = self.workflow.settings.tracker.routing();
+        match self.tracker.refresh(&retry.ticket, routing).await {
             Ok(Some(ticket)) if self.workflow.terminal(&ticket) => {
                 if let Some(dashboard) = &mut self.dashboard {
                     if let Some(review) = retry.review {

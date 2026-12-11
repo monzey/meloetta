@@ -1,4 +1,4 @@
-use crate::tracker::{Ticket, Tracker, normalized, parse_date};
+use crate::tracker::{Blocker, Routing, Ticket, Tracker, normalized, parse_date};
 use reqwest::{Client, Response, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +51,7 @@ fn rate_limit_delay(headers: &HeaderMap, limited: bool, fallback: Duration) -> O
 pub struct GitHub {
     client: Client,
     issues: Url,
+    repository: String,
     token: String,
     next_request: Mutex<Option<Instant>>,
 }
@@ -75,6 +76,45 @@ struct Label {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct Dependency {
+    id: u64,
+    number: u64,
+    state: String,
+    repository_url: Option<String>,
+}
+
+impl Dependency {
+    fn normalize(self, repository: &str) -> Result<Blocker, String> {
+        if self.id == 0 || self.number == 0 || self.state.trim().is_empty() {
+            return Err("GitHub returned an invalid dependency".into());
+        }
+        let mut identifier = format!("GH-{}", self.number);
+        if let Some(repository_url) = self.repository_url {
+            let url = Url::parse(&repository_url)
+                .map_err(|_| "GitHub returned an invalid dependency repository")?;
+            let mut segments = url.path().trim_end_matches('/').rsplit('/');
+            let (Some(name), Some(owner), Some("repos")) =
+                (segments.next(), segments.next(), segments.next())
+            else {
+                return Err("GitHub returned an invalid dependency repository".into());
+            };
+            if owner.is_empty() || name.is_empty() {
+                return Err("GitHub returned an invalid dependency repository".into());
+            }
+            let scope = format!("{owner}/{name}");
+            if !scope.eq_ignore_ascii_case(repository) {
+                identifier = format!("{scope}#{}", self.number);
+            }
+        }
+        Ok(Blocker {
+            id: Some(self.id.to_string()),
+            identifier: Some(identifier),
+            state: Some(self.state),
+        })
+    }
+}
+
 impl GitHub {
     pub fn new(repository: &str, token: String) -> Result<Self, String> {
         Self::with_api("https://api.github.com/", repository, token)
@@ -92,12 +132,13 @@ impl GitHub {
         Ok(Self {
             client,
             issues,
+            repository: repository.into(),
             token,
             next_request: Mutex::new(None),
         })
     }
 
-    async fn get(&self, url: Url) -> Result<Response, String> {
+    async fn get(&self, url: Url, allow_unsupported: bool) -> Result<Response, String> {
         if url.origin() != self.issues.origin()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -118,17 +159,80 @@ impl GitHub {
             .await
             .map_err(|_| "GitHub request failed")?;
         let status = response.status();
-        if let Some(delay) = rate_limit_delay(
+        let delay = rate_limit_delay(
             response.headers(),
             status == StatusCode::TOO_MANY_REQUESTS,
             Duration::from_secs(60),
-        ) {
+        );
+        if let Some(delay) = delay {
             *limit = Instant::now().checked_add(delay);
         }
-        if !status.is_success() {
-            return Err(format!("GitHub read failed with HTTP {status}"));
+        if status.is_success()
+            || (allow_unsupported && status == StatusCode::NOT_IMPLEMENTED && delay.is_none())
+        {
+            return Ok(response);
         }
-        Ok(response)
+        Err(format!("GitHub read failed with HTTP {status}"))
+    }
+
+    fn issue_url(&self, number: u64) -> Url {
+        let mut url = self.issues.clone();
+        url.path_segments_mut()
+            .expect("HTTP base URL")
+            .push(&number.to_string());
+        url
+    }
+
+    async fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, String> {
+        let mut first = self.issue_url(number);
+        first
+            .path_segments_mut()
+            .expect("HTTP base URL")
+            .extend(["dependencies", "blocked_by"]);
+        first.query_pairs_mut().append_pair("per_page", "100");
+        let mut next = Some(first);
+        let mut seen = HashSet::new();
+        let mut blockers = Vec::new();
+        while let Some(url) = next {
+            if !seen.insert(url.clone()) {
+                return Err("GitHub pagination loop".into());
+            }
+            // Only a 501 on the first page explicitly signals an unsupported endpoint.
+            let response = self.get(url.clone(), seen.len() == 1).await?;
+            if response.status() == StatusCode::NOT_IMPLEMENTED {
+                return Ok(Vec::new());
+            }
+            next = next_link(&response, &url)?;
+            let page: Vec<Dependency> = response
+                .json()
+                .await
+                .map_err(|_| "invalid GitHub dependency page")?;
+            for dependency in page {
+                blockers.push(dependency.normalize(&self.repository)?);
+            }
+        }
+        Ok(blockers)
+    }
+
+    async fn enrich(
+        &self,
+        mut ticket: Ticket,
+        number: u64,
+        routing: Routing<'_>,
+    ) -> Result<Ticket, String> {
+        if routing.matches(&ticket) {
+            ticket.blocked_by = self
+                .blocked_by(number)
+                .await
+                .map_err(|reason| format!("{} dependencies: {reason}", ticket.identifier))?;
+            ticket.dispatchable = ticket.blocked_by.iter().all(|blocker| {
+                blocker
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| routing.terminal(state))
+            });
+        }
+        Ok(ticket)
     }
 
     fn normalize(issue: Issue) -> Result<Option<Ticket>, String> {
@@ -166,7 +270,11 @@ impl GitHub {
 }
 
 impl Tracker for GitHub {
-    async fn issues_by_states(&self, states: &[String]) -> Result<Vec<Ticket>, String> {
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        routing: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
         let state = match states {
             [] => return Ok(Vec::new()),
             [state] => state.as_str(),
@@ -183,35 +291,36 @@ impl Tracker for GitHub {
             if !seen.insert(url.clone()) {
                 return Err("GitHub pagination loop".into());
             }
-            let response = self.get(url.clone()).await?;
+            let response = self.get(url.clone(), false).await?;
             next = next_link(&response, &url)?;
             let page: Vec<Issue> = response
                 .json()
                 .await
                 .map_err(|_| "invalid GitHub issue page")?;
             for issue in page {
+                let number = issue.number;
                 if let Some(ticket) = Self::normalize(issue)?
                     && states.contains(&normalized(&ticket.state))
                 {
-                    result.push(ticket);
+                    result.push(self.enrich(ticket, number, routing).await?);
                 }
             }
         }
         Ok(result)
     }
 
-    async fn refresh(&self, ticket: &Ticket) -> Result<Option<Ticket>, String> {
+    async fn refresh(
+        &self,
+        ticket: &Ticket,
+        routing: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
         let number = ticket
             .native_ref
             .as_ref()
             .and_then(|value| value["number"].as_u64())
             .ok_or("GitHub ticket number missing")?;
-        let mut url = self.issues.clone();
-        url.path_segments_mut()
-            .expect("HTTP base URL")
-            .push(&number.to_string());
         let issue: Issue = self
-            .get(url)
+            .get(self.issue_url(number), false)
             .await?
             .json()
             .await
@@ -219,7 +328,10 @@ impl Tracker for GitHub {
         if issue.id.to_string() != ticket.id || issue.number != number {
             return Err("GitHub returned a different ticket".into());
         }
-        Self::normalize(issue)
+        let Some(ticket) = Self::normalize(issue)? else {
+            return Ok(None);
+        };
+        self.enrich(ticket, number, routing).await.map(Some)
     }
 }
 
