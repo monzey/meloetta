@@ -352,6 +352,10 @@ Returned workflow object:
 - `config`: front matter root object (not nested under a `config` key).
 - `prompt_template`: trimmed Markdown body.
 
+Meloetta profile note: Meloetta requires a `---`-delimited YAML mapping front matter rather than
+accepting an absent front matter with an empty config map, because tracker scope, routing labels,
+and workspace paths are required workflow settings with no out-of-band defaults.
+
 ### 5.3 Front Matter Schema
 
 Top-level keys:
@@ -364,6 +368,10 @@ Top-level keys:
 - `codex`
 
 Unknown keys SHOULD be ignored for forward compatibility.
+
+Meloetta profile note: Meloetta ignores unknown top-level front matter keys (such as `worker` or
+future extensions) for forward compatibility while strictly rejecting unknown keys and invalid
+types inside known Meloetta-managed sections.
 
 Note:
 
@@ -399,6 +407,11 @@ Fields:
   - REQUIRED unless the selected adapter profile documents a default.
   - Values are provider-native state names compared case-insensitively by the scheduler.
 
+Meloetta profile note: Meloetta preserves unknown keys inside `tracker.provider` in the core config
+layer while the GitHub adapter strictly validates `repository` (`owner/repo`) and `token` (`$VAR`).
+As a Section 15.5 harness-hardening control, Meloetta requires `tracker.required_labels` to be
+non-empty so open repository issues are only dispatched when explicitly routed by label.
+
 #### 5.3.2 `polling` (object)
 
 Fields:
@@ -416,6 +429,12 @@ Fields:
   - `~` is expanded.
   - Relative paths are resolved relative to the directory containing `WORKFLOW.md`.
   - The effective workspace root is normalized to an absolute path before use.
+
+Meloetta profile note: Meloetta requires explicit `workspace.root` (no implicit
+`<system-temp>/symphony_workspaces` fallback) and `workspace.source` (local Git repository cloned
+per issue without modifying the source checkout). Both paths expand `~` and `$VAR`; relative
+`workspace.root` resolves from the directory containing `WORKFLOW.md` and relative
+`workspace.source` resolves from the current working directory.
 
 #### 5.3.4 `hooks` (object)
 
@@ -489,6 +508,19 @@ fields locally if they want stricter startup checks.
 - `stall_timeout_ms` (integer)
   - Default: `300000` (5 minutes)
   - If `<= 0`, stall detection is disabled.
+
+Meloetta profile note: Meloetta exposes `codex.approval_policy`, `codex.thread_sandbox`, and
+`codex.turn_sandbox_policy` as optional pass-through fields validated for basic Codex app-server
+schema shape (non-empty string or non-empty object for `approval_policy`, non-empty string for
+`thread_sandbox`, object with a non-empty string `type` for `turn_sandbox_policy`) and hot-reloaded
+for subsequent attempts (Sections 6.2–6.3). When omitted or `null`, Meloetta preserves its hardened
+defaults: `approvalPolicy: "never"` on `thread/start` and `turn/start`, `sandbox: "workspace-write"`
+on `thread/start`, and `sandboxPolicy` `workspaceWrite` on `turn/start` with `writableRoots`
+restricted to `<cwd>` (plus `<cwd>/.git` when `github_publish` is active), `networkAccess: false`,
+`excludeSlashTmp: true`, and `excludeTmpdirEnvVar: true`. When `codex.turn_sandbox_policy` is
+explicitly configured, it is passed through verbatim to `turn/start`. Because Meloetta runs
+headless, any server-initiated interactive approval request is declined immediately (`decline`) so
+runs never stall (Section 10.5).
 
 ### 5.4 Prompt Template Contract
 
@@ -1815,6 +1847,17 @@ Possible hardening measures include:
 The correct controls are deployment-specific, but implementations SHOULD document them clearly and
 treat harness hardening as part of the core safety model rather than an optional afterthought.
 
+Meloetta default hardening profile:
+
+- Requires an explicit `WORKFLOW.md` YAML front matter, explicit `workspace.root` and
+  `workspace.source` paths, and a non-empty `tracker.required_labels` list so unlabelled issues are
+  never dispatched automatically.
+- Defaults Codex sessions to `approvalPolicy: "never"`, `sandbox: "workspace-write"`, and a
+  `workspaceWrite` turn sandbox with `networkAccess: false`, `excludeSlashTmp: true`, and
+  `excludeTmpdirEnvVar: true`, scoped to `<cwd>` (plus `<cwd>/.git` only when `github_publish` is
+  active), while declining any server-initiated interactive approval request without stalling.
+- Keeps tracker and publication credentials host-side and removes them from child environments.
+
 ## 16. Reference Algorithms (Language-Agnostic)
 
 ### 16.1 Service Startup
@@ -2094,7 +2137,12 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Front matter non-map returns typed error
 - Config defaults apply when OPTIONAL values are missing
 - `tracker.kind` validation enforces an implementation-supported adapter
+- Unknown top-level front matter keys are ignored while known managed sections reject unknown keys
+  and invalid types
 - `tracker.provider` preserves adapter-owned keys and validates them through the selected adapter
+- Optional `codex.approval_policy`, `codex.thread_sandbox`, and `codex.turn_sandbox_policy`
+  pass-through settings apply hardened defaults when omitted, validate basic shapes, pass through
+  overrides to `thread/start` and `turn/start`, and hot-reload for subsequent attempts
 - `$VAR` resolution works for documented adapter secret keys and path values
 - `~` path expansion works
 - `codex.command` is preserved as a shell command string

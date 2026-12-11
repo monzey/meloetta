@@ -1,4 +1,5 @@
 use meloetta::{tracker::Ticket, workflow::Workflow};
+use serde_json::json;
 use std::{fs, os::unix::fs::symlink};
 
 const CONFIG: &str = "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [Meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\n---\n";
@@ -72,10 +73,192 @@ fn template_renders_ticket_and_rejects_unknown_variables() {
 fn missing_invalid_and_out_of_profile_workflows_fail() {
     assert!(Workflow::load(std::path::Path::new("/nonexistent/meloetta-test")).is_err());
     assert!(Workflow::parse("---\n- invalid\n---").is_err());
-    assert!(
-        Workflow::parse(&CONFIG.replace("workspace:", "unknown_section: {}\nworkspace:")).is_err()
-    );
+    assert!(Workflow::parse("no front matter").is_err());
     assert!(Workflow::parse(&CONFIG.replace("$TRACKER_TOKEN", "literal")).is_err());
+    for invalid in [
+        CONFIG.replace("kind: github\n", "kind: github\n  unknown_tracker: true\n"),
+        CONFIG.replace("source: /tmp/source\n", "source: /tmp/source\n  unknown_workspace: 1\n"),
+        CONFIG.replace("workspace:", "polling:\n  unknown_polling: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "agent:\n  unknown_agent: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "codex:\n  unknown_codex: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "antigravity:\n  unknown_agy: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "grok:\n  unknown_grok: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "server:\n  unknown_server: 1\nworkspace:"),
+        CONFIG.replace("workspace:", "github_publish:\n  base: main\n  unknown_pub: 1\nworkspace:"),
+    ] {
+        assert!(Workflow::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn ignores_unknown_top_level_keys_and_preserves_provider_extras() {
+    let extended = CONFIG
+        .replace(
+            "token: $TRACKER_TOKEN\n",
+            "token: $TRACKER_TOKEN\n    endpoint: https://api.github.example\n    retries: 3\n    strict_tls: true\n    tags: [alpha, beta]\n    nested:\n      mode: custom\n    optional: null\n",
+        )
+        .replace(
+            "workspace:",
+            "worker:\n  ssh_hosts: [build-1.internal]\n  max_concurrent_agents_per_host: 2\nfuture_extension: true\nunknown_section: {}\nempty_extension: null\ncustom_list: [1, 2]\nworkspace:",
+        );
+    let workflow = Workflow::parse(&extended).unwrap();
+    let provider = &workflow.settings.tracker.provider;
+    assert_eq!(provider.repository, "test/project");
+    assert_eq!(provider.token_name(), "TRACKER_TOKEN");
+    assert_eq!(
+        provider.extra.get("endpoint"),
+        Some(&json!("https://api.github.example"))
+    );
+    assert_eq!(provider.extra.get("retries"), Some(&json!(3)));
+    assert_eq!(provider.extra.get("strict_tls"), Some(&json!(true)));
+    assert_eq!(provider.extra.get("tags"), Some(&json!(["alpha", "beta"])));
+    assert_eq!(provider.extra.get("nested"), Some(&json!({"mode": "custom"})));
+    assert_eq!(provider.extra.get("optional"), Some(&json!(null)));
+
+    let base = Workflow::parse(CONFIG).unwrap();
+    assert!(base.settings.tracker.provider.extra.is_empty());
+    assert_ne!(workflow.settings.tracker.provider, base.settings.tracker.provider);
+
+    for invalid in [
+        extended.replace("repository: test/project", "repository: invalid-scope"),
+        extended.replace("token: $TRACKER_TOKEN", "token: raw-secret"),
+        extended.replace("    repository: test/project\n", ""),
+        extended.replace("    token: $TRACKER_TOKEN\n", ""),
+    ] {
+        assert!(Workflow::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn codex_policies_default_to_none_and_validate_pass_through_shapes() {
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+
+    for empty in [
+        "",
+        "codex: {}\n",
+        "codex:\n  approval_policy: null\n  thread_sandbox: null\n  turn_sandbox_policy: null\n",
+    ] {
+        let codex = parse(empty).unwrap().settings.codex;
+        assert_eq!(codex.approval_policy, None, "{empty}");
+        assert_eq!(codex.thread_sandbox, None, "{empty}");
+        assert_eq!(codex.turn_sandbox_policy, None, "{empty}");
+    }
+
+    for (raw, expected) in [
+        ("codex:\n  approval_policy: never\n", json!("never")),
+        ("codex:\n  approval_policy: on-request\n", json!("on-request")),
+        ("codex:\n  approval_policy: untrusted\n", json!("untrusted")),
+        (
+            "codex:\n  approval_policy: future-policy\n",
+            json!("future-policy"),
+        ),
+        (
+            "codex:\n  approval_policy:\n    granular:\n      sandbox_approval: true\n      rules: false\n      mcp_elicitations: false\n",
+            json!({
+                "granular": {
+                    "sandbox_approval": true,
+                    "rules": false,
+                    "mcp_elicitations": false
+                }
+            }),
+        ),
+        (
+            "codex:\n  approval_policy:\n    custom_rule:\n      allow: true\n",
+            json!({"custom_rule": {"allow": true}}),
+        ),
+    ] {
+        assert_eq!(
+            parse(raw).unwrap().settings.codex.approval_policy,
+            Some(expected),
+            "{raw}"
+        );
+    }
+
+    for mode in [
+        "workspace-write",
+        "read-only",
+        "danger-full-access",
+        "future-sandbox",
+    ] {
+        let codex = parse(&format!("codex:\n  thread_sandbox: {mode}\n"))
+            .unwrap()
+            .settings
+            .codex;
+        assert_eq!(codex.thread_sandbox.as_deref(), Some(mode));
+    }
+
+    for (raw, expected) in [
+        (
+            "codex:\n  turn_sandbox_policy:\n    type: readOnly\n    networkAccess: false\n",
+            json!({"type": "readOnly", "networkAccess": false}),
+        ),
+        (
+            "codex:\n  turn_sandbox_policy:\n    type: dangerFullAccess\n",
+            json!({"type": "dangerFullAccess"}),
+        ),
+        (
+            "codex:\n  turn_sandbox_policy:\n    type: externalSandbox\n    networkAccess: restricted\n",
+            json!({"type": "externalSandbox", "networkAccess": "restricted"}),
+        ),
+        (
+            "codex:\n  turn_sandbox_policy:\n    type: workspaceWrite\n    writableRoots: [/tmp/work]\n    networkAccess: true\n    excludeSlashTmp: false\n    excludeTmpdirEnvVar: false\n",
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": ["/tmp/work"],
+                "networkAccess": true,
+                "excludeSlashTmp": false,
+                "excludeTmpdirEnvVar": false
+            }),
+        ),
+        (
+            "codex:\n  turn_sandbox_policy:\n    type: futureSandbox\n    extraFlag: 42\n",
+            json!({"type": "futureSandbox", "extraFlag": 42}),
+        ),
+    ] {
+        assert_eq!(
+            parse(raw).unwrap().settings.codex.turn_sandbox_policy,
+            Some(expected),
+            "{raw}"
+        );
+    }
+
+    for invalid in [
+        "codex:\n  approval_policy: \"\"\n",
+        "codex:\n  approval_policy: \"   \"\n",
+        "codex:\n  approval_policy: \"line1\\nline2\"\n",
+        "codex:\n  approval_policy: 123\n",
+        "codex:\n  approval_policy: true\n",
+        "codex:\n  approval_policy: []\n",
+        "codex:\n  approval_policy: {}\n",
+        "codex:\n  approval_policy:\n    granular: null\n",
+        "codex:\n  approval_policy:\n    granular: {}\n",
+        "codex:\n  approval_policy:\n    granular: bad\n",
+        "codex:\n  thread_sandbox: \"\"\n",
+        "codex:\n  thread_sandbox: \"   \"\n",
+        "codex:\n  thread_sandbox: \"line1\\nline2\"\n",
+        "codex:\n  thread_sandbox: 123\n",
+        "codex:\n  thread_sandbox: true\n",
+        "codex:\n  thread_sandbox: []\n",
+        "codex:\n  thread_sandbox: {}\n",
+        "codex:\n  turn_sandbox_policy: workspaceWrite\n",
+        "codex:\n  turn_sandbox_policy: 123\n",
+        "codex:\n  turn_sandbox_policy: true\n",
+        "codex:\n  turn_sandbox_policy: []\n",
+        "codex:\n  turn_sandbox_policy: {}\n",
+        "codex:\n  turn_sandbox_policy:\n    networkAccess: false\n",
+        "codex:\n  turn_sandbox_policy:\n    type: \"\"\n",
+        "codex:\n  turn_sandbox_policy:\n    type: \"   \"\n",
+        "codex:\n  turn_sandbox_policy:\n    type: \"bad\\nvalue\"\n",
+        "codex:\n  turn_sandbox_policy:\n    type: 42\n",
+        "codex:\n  turn_sandbox_policy:\n    type: null\n",
+        "codex:\n  turn_sandbox_policy:\n    type: workspaceWrite\n    writableRoots: /tmp\n",
+        "codex:\n  turn_sandbox_policy:\n    type: workspaceWrite\n    writableRoots: [\"\"]\n",
+        "codex:\n  turn_sandbox_policy:\n    type: workspaceWrite\n    writableRoots: [123]\n",
+        "agent:\n  kind: antigravity\ncodex:\n  turn_sandbox_policy: {}\n",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[test]

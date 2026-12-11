@@ -1,7 +1,8 @@
 use crate::tracker::{Routing, Ticket, normalized};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     ffi::OsString,
     fs,
@@ -10,7 +11,6 @@ use std::{
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub tracker: TrackerSettings,
     pub workspace: WorkspaceSettings,
@@ -102,11 +102,12 @@ impl TrackerSettings {
     }
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Provider {
     pub repository: String,
     token: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl Provider {
@@ -316,24 +317,90 @@ impl Default for GrokSettings {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexSettings {
     pub command: String,
+    pub approval_policy: Option<Value>,
+    #[serde(deserialize_with = "optional_strict_string")]
+    pub thread_sandbox: Option<String>,
+    pub turn_sandbox_policy: Option<Value>,
     pub read_timeout_ms: u64,
     pub turn_timeout_ms: u64,
     pub stall_timeout_ms: i64,
+}
+
+fn optional_strict_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(serde::de::Error::custom("expected string")),
+    }
 }
 
 impl Default for CodexSettings {
     fn default() -> Self {
         Self {
             command: "codex app-server".into(),
+            approval_policy: None,
+            thread_sandbox: None,
+            turn_sandbox_policy: None,
             read_timeout_ms: 5_000,
             turn_timeout_ms: 3_600_000,
             stall_timeout_ms: 300_000,
         }
     }
+}
+
+fn valid_codex_text(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn validate_codex_policies(codex: &CodexSettings) -> Result<(), String> {
+    if let Some(policy) = &codex.approval_policy {
+        let valid = match policy {
+            Value::String(text) => valid_codex_text(text),
+            Value::Object(map) if !map.is_empty() => map
+                .get("granular")
+                .is_none_or(|granular| granular.as_object().is_some_and(|m| !m.is_empty())),
+            _ => false,
+        };
+        if !valid {
+            return Err(
+                "codex.approval_policy must be a nonempty string or a nonempty object".into(),
+            );
+        }
+    }
+    if codex
+        .thread_sandbox
+        .as_deref()
+        .is_some_and(|sandbox| !valid_codex_text(sandbox))
+    {
+        return Err("codex.thread_sandbox must be a nonempty single-line string".into());
+    }
+    if let Some(policy) = &codex.turn_sandbox_policy {
+        let valid = policy.as_object().is_some_and(|map| {
+            map.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(valid_codex_text)
+                && map.get("writableRoots").is_none_or(|roots| {
+                    roots.as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|item| item.as_str().is_some_and(valid_codex_text))
+                    })
+                })
+        });
+        if !valid {
+            return Err(
+                "codex.turn_sandbox_policy must be an object with a nonempty string type".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub struct Workflow {
@@ -552,6 +619,7 @@ impl Workflow {
                 _ => {}
             }
         }
+        validate_codex_policies(&settings.codex)?;
         if let Some(review) = settings
             .github_publish
             .as_mut()
