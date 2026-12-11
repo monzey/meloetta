@@ -4103,7 +4103,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     );
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(orchestrator.run(receiver));
-    let launch = launches.recv().await.unwrap();
+    let launch = wait_for_launch(&mut launches).await;
     launch
         .finish
         .send(Outcome::Permanent("antigravity_permission_denied"))
@@ -4149,8 +4149,8 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     );
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(orchestrator.run(receiver));
-    let a = launches.recv().await.unwrap();
-    let b = launches.recv().await.unwrap();
+    let a = wait_for_launch(&mut launches).await;
+    let b = wait_for_launch(&mut launches).await;
     let (first, second) = if a.run.ticket.identifier == "GH-1" {
         (a, b)
     } else {
@@ -4227,7 +4227,7 @@ async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
     );
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(orchestrator.run(receiver));
-    let first = launches.recv().await.unwrap();
+    let first = wait_for_launch(&mut launches).await;
     assert_eq!(first.run.ticket.identifier, "GH-1");
     first
         .finish
@@ -4235,7 +4235,8 @@ async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
         .unwrap();
 
     // Despite the blocked report error, GH-1 stays blocked and GH-2 is dispatched next.
-    let second = launches.recv().await.unwrap();
+    step(100).await;
+    let second = wait_for_launch(&mut launches).await;
     assert_eq!(second.run.ticket.identifier, "GH-2");
     second.finish.send(Outcome::HandedOff).unwrap();
     step(150).await;
@@ -4301,7 +4302,7 @@ async fn review_blocked_reports_and_hot_reload_of_blocked_preserves_ci_waiting()
     .unwrap();
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(orchestrator.run(receiver));
-    let launch = launches.recv().await.unwrap();
+    let launch = wait_for_launch(&mut launches).await;
     let target = ReviewTarget {
         number: 42,
         pull_url: "https://github.com/test/project/pull/42".into(),
@@ -4320,6 +4321,7 @@ async fn review_blocked_reports_and_hot_reload_of_blocked_preserves_ci_waiting()
         "  review:\n    label: meloetta\n    workflow: nix.yml\n  blocked:\n    label: meloetta-blocked\n    comment: true\n",
     );
     std::fs::write(&workflow_path, updated).unwrap();
+    step(100).await;
 
     // Advance past CI poll interval: ci_waiting must remain intact (not reset) and observe ReviewOutcome::Blocked.
     step(31_000).await;
