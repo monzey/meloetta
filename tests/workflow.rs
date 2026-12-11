@@ -99,6 +99,48 @@ fn max_turns_defaults_to_twenty_and_requires_a_positive_integer() {
 }
 
 #[test]
+fn max_consecutive_failures_is_optional_and_requires_a_positive_integer() {
+    let parse = |value: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!("agent:\n  max_consecutive_failures: {value}\nworkspace:"),
+        ))
+    };
+    assert_eq!(
+        Workflow::parse(CONFIG)
+            .unwrap()
+            .settings
+            .agent
+            .max_consecutive_failures,
+        None
+    );
+    assert_eq!(
+        parse("null")
+            .unwrap()
+            .settings
+            .agent
+            .max_consecutive_failures,
+        None
+    );
+    for (raw, expected) in [("1", 1), ("5", 5), ("18446744073709551615", u64::MAX)] {
+        assert_eq!(
+            parse(raw).unwrap().settings.agent.max_consecutive_failures,
+            Some(expected),
+            "{raw}"
+        );
+    }
+    assert!(
+        parse("0")
+            .err()
+            .unwrap()
+            .contains("agent.max_consecutive_failures")
+    );
+    for invalid in ["-1", "1.5", "five", "true"] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn concurrency_limits_accept_positive_global_and_ignore_invalid_state_entries() {
     let parse = |settings: &str| {
         Workflow::parse(&CONFIG.replace("workspace:", &format!("agent:\n{settings}workspace:")))

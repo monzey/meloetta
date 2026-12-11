@@ -27,12 +27,14 @@ use tokio::{
 const CI_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PR_MERGE_CONFLICT: &str = "pr_merge_conflict";
 const ATTEMPT_INTERRUPTED: &str = "attempt_interrupted";
+const MAX_FAILURES_REACHED: &str = "max_failures_reached";
 
 struct Running<T> {
     key: u64,
     agent_kind: AgentKind,
     ticket: Ticket,
     attempt: Option<u32>,
+    consecutive_failures: u64,
     path: PathBuf,
     workspaces: Workspaces,
     resume: Option<Resume>,
@@ -137,6 +139,7 @@ struct Retry {
     ticket: Ticket,
     context: RetryContext,
     attempt: u32,
+    consecutive_failures: u64,
     due: Instant,
     due_at: String,
     reason: String,
@@ -149,6 +152,7 @@ impl Retry {
         ticket: Ticket,
         context: RetryContext,
         attempt: u32,
+        consecutive_failures: u64,
         delay: Duration,
         reason: &str,
     ) -> Self {
@@ -156,6 +160,7 @@ impl Retry {
             ticket,
             context,
             attempt,
+            consecutive_failures,
             due: Instant::now() + delay,
             due_at: dashboard::deadline(OffsetDateTime::now_utc(), delay),
             reason: reason.into(),
@@ -184,6 +189,7 @@ impl<T> Running<T> {
                 review_recovery: self.review_recovery.clone(),
             },
             self.attempt.unwrap_or(0).saturating_add(1),
+            self.consecutive_failures,
             Duration::ZERO,
             ATTEMPT_INTERRUPTED,
         );
@@ -416,27 +422,36 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                                 retry.context.review_recovery,
                                 Some(ReviewRecovery::MergeConflict { .. })
                             );
-                            if review.is_none() && !resolving {
-                                continue;
-                            }
-                            if resolving {
-                                retry.context.review_recovery = None;
-                            }
-                            retry.reason = "review_configuration_changed".into();
-                            if let Some(dashboard) = &mut self.dashboard {
-                                if let Some(review) = review {
-                                    dashboard.observe(
+                            if review.is_some() || resolving {
+                                if resolving {
+                                    retry.context.review_recovery = None;
+                                }
+                                retry.reason = "review_configuration_changed".into();
+                                if let Some(dashboard) = &mut self.dashboard {
+                                    if let Some(review) = review {
+                                        dashboard.observe(
+                                            &retry.ticket,
+                                            review.target.observation(false, None),
+                                        );
+                                    }
+                                    dashboard.record(
                                         &retry.ticket,
-                                        review.target.observation(false, None),
+                                        "retry_scheduled",
+                                        Some(&retry.reason),
+                                        false,
                                     );
                                 }
-                                dashboard.record(
-                                    &retry.ticket,
-                                    "retry_scheduled",
-                                    Some(&retry.reason),
-                                    false,
-                                );
                             }
+                        }
+                        if retry.review.is_none()
+                            && workflow
+                                .settings
+                                .agent
+                                .max_consecutive_failures
+                                .is_some_and(|limit| retry.consecutive_failures >= limit)
+                        {
+                            retry.due = Instant::now();
+                            retry.due_at = dashboard::date(OffsetDateTime::now_utc());
                         }
                     }
                 }
@@ -656,7 +671,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         resume: None,
                         review_recovery: None,
                     };
-                    self.dispatch(ticket, 0, context).await;
+                    self.dispatch(ticket, 0, 0, context).await;
                     if !self.has_global_slot() {
                         break;
                     }
@@ -748,6 +763,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     review_recovery: None,
                 },
                 1,
+                0,
                 Duration::ZERO,
                 PR_MERGE_CONFLICT,
             );
@@ -826,7 +842,21 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .with_removed_env(self.workflow.settings.tracker.provider.token_name())
     }
 
-    async fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) {
+    fn failure_limit_reached(&self, consecutive_failures: u64) -> Option<u64> {
+        self.workflow
+            .settings
+            .agent
+            .max_consecutive_failures
+            .filter(|&limit| consecutive_failures >= limit)
+    }
+
+    async fn dispatch(
+        &mut self,
+        ticket: Ticket,
+        attempt: u32,
+        consecutive_failures: u64,
+        mut context: RetryContext,
+    ) {
         if self.running.values().any(|run| run.ticket.id == ticket.id)
             || self.pending.contains_key(&ticket.id)
             || self.blocked.contains_key(&ticket.id)
@@ -866,8 +896,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     publication_only,
                 });
             }
-            self.start(ticket, (attempt > 0).then_some(attempt), kind, context)
-                .await;
+            self.start(
+                ticket,
+                (attempt > 0).then_some(attempt),
+                consecutive_failures,
+                kind,
+                context,
+            )
+            .await;
             return;
         }
         if let Some((kind, quota)) = next {
@@ -875,6 +911,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 ticket,
                 context,
                 attempt,
+                consecutive_failures,
                 due: quota.due,
                 due_at: quota.due_at.clone(),
                 reason: "agent_quota_wait".into(),
@@ -905,6 +942,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         &mut self,
         ticket: Ticket,
         attempt: Option<u32>,
+        consecutive_failures: u64,
         agent_kind: AgentKind,
         context: RetryContext,
     ) {
@@ -994,6 +1032,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 agent_kind,
                 ticket: ticket.clone(),
                 attempt,
+                consecutive_failures,
                 path,
                 workspaces: workspace.clone(),
                 resume: context.resume,
@@ -1204,7 +1243,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Outcome::QuotaExhausted(reset) = outcome {
                     self.suspend_agent(run.agent_kind, reset, &run.ticket);
                 }
-                let outcome = match (&run.stop_reason, outcome) {
+                let mut outcome = match (&run.stop_reason, outcome) {
                     (Some(StopReason::Stalled), outcome)
                         if !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady) =>
                     {
@@ -1236,6 +1275,28 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     }),
                     (_, outcome) => outcome,
                 };
+                if same_scope
+                    && review_target.is_none()
+                    && !matches!(run.stop_reason, Some(StopReason::Withdrawn { .. }))
+                    && let Outcome::Transient(last_reason) = outcome
+                {
+                    let consecutive_failures = run.consecutive_failures.saturating_add(1);
+                    if let Some(limit) = self.failure_limit_reached(consecutive_failures) {
+                        tracing::error!(
+                            event = "attempt_blocked",
+                            issue_id = %run.ticket.id,
+                            issue_identifier = %run.ticket.identifier,
+                            attempt_key = key,
+                            session_id = run.session.as_deref(),
+                            agent_kind = ?run.agent_kind,
+                            consecutive_failures,
+                            limit,
+                            last_reason,
+                            reason = MAX_FAILURES_REACHED,
+                        );
+                        outcome = Outcome::Permanent(MAX_FAILURES_REACHED);
+                    }
+                }
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
                     session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome,
@@ -1313,7 +1374,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(target) = review_target {
                     context.review_recovery = None;
                     let delay = self.backoff(attempt).max(CI_POLL_INTERVAL);
-                    let mut retry = Retry::new(run.ticket, context, attempt, delay, "ci_waiting");
+                    let mut retry = Retry::new(
+                        run.ticket,
+                        context,
+                        attempt,
+                        run.consecutive_failures,
+                        delay,
+                        "ci_waiting",
+                    );
                     retry.review = Some(ReviewWait {
                         target: target.clone(),
                         errors: 0,
@@ -1327,6 +1395,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         run.ticket,
                         context,
                         attempt,
+                        run.consecutive_failures,
                         Duration::from_secs(1),
                         "continuation",
                         run.session.as_deref(),
@@ -1335,6 +1404,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         run.ticket,
                         context,
                         attempt,
+                        run.consecutive_failures.saturating_add(1),
                         self.backoff(attempt),
                         reason,
                         run.session.as_deref(),
@@ -1350,6 +1420,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             run.ticket,
                             context,
                             attempt,
+                            run.consecutive_failures,
                             Duration::ZERO,
                             reason,
                             run.session.as_deref(),
@@ -1366,6 +1437,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             run.ticket,
                             context,
                             attempt,
+                            run.consecutive_failures,
                             Duration::ZERO,
                             reason,
                             run.session.as_deref(),
@@ -1671,6 +1743,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 false
             };
             let retry = self.pending.get_mut(&id).expect("pending retry");
+            retry.consecutive_failures = 0;
             retry.due = Instant::now();
             retry.due_at = dashboard::date(OffsetDateTime::now_utc());
             let issue_id = retry.ticket.id.clone();
@@ -1741,6 +1814,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     review_recovery: None,
                 },
                 attempt,
+                0,
                 Duration::ZERO,
                 "operator_retry_requested",
             );
@@ -1813,6 +1887,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     review_recovery: None,
                 },
                 attempt,
+                0,
                 Duration::ZERO,
                 "operator_retry_requested",
             );
@@ -1853,6 +1928,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     review_recovery: None,
                 },
                 1,
+                0,
                 Duration::ZERO,
                 "operator_retry_requested",
             );
@@ -1904,17 +1980,26 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         self.quota.insert(kind, quota);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue(
         &mut self,
         ticket: Ticket,
         context: RetryContext,
         attempt: u32,
+        consecutive_failures: u64,
         delay: Duration,
         reason: &'static str,
         session_id: Option<&str>,
     ) {
         self.enqueue(
-            Retry::new(ticket, context, attempt, delay, reason),
+            Retry::new(
+                ticket,
+                context,
+                attempt,
+                consecutive_failures,
+                delay,
+                reason,
+            ),
             session_id,
         );
     }
@@ -1952,7 +2037,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 },
             )
         };
-        let mut next = Retry::new(retry.ticket, retry.context, retry.attempt, delay, reason);
+        let mut next = Retry::new(
+            retry.ticket,
+            retry.context,
+            retry.attempt,
+            retry.consecutive_failures,
+            delay,
+            reason,
+        );
         next.review = Some(review);
         self.enqueue(next, None);
     }
@@ -1999,31 +2091,37 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 retry.ticket,
                 retry.context,
                 retry.attempt,
+                retry.consecutive_failures,
                 self.backoff(retry.attempt),
                 "review_handoff_pending",
                 None,
             );
             return;
         };
+        let ci_run_url = check.ci.as_ref().and_then(|ci| ci.run_url.clone());
         let failure = if check.outcome == ReviewOutcome::Failed {
-            check
-                .ci
-                .as_ref()
-                .and_then(|ci| ci.run_url.clone())
-                .map(|run_url| ReviewRecovery::FailedCi {
-                    commit: target.commit.clone(),
-                    run_url,
-                })
+            ci_run_url.clone().map(|run_url| ReviewRecovery::FailedCi {
+                commit: target.commit.clone(),
+                run_url,
+            })
         } else {
             None
         };
-        let awaiting_review = matches!(
+        let next_failures = retry.consecutive_failures.saturating_add(1);
+        let failure_limit = matches!(
             check.outcome,
-            ReviewOutcome::Waiting
-                | ReviewOutcome::Failed
-                | ReviewOutcome::Unavailable
-                | ReviewOutcome::Conflicting(_)
-        );
+            ReviewOutcome::Failed | ReviewOutcome::Changed
+        )
+        .then(|| self.failure_limit_reached(next_failures))
+        .flatten();
+        let awaiting_review = failure_limit.is_none()
+            && matches!(
+                check.outcome,
+                ReviewOutcome::Waiting
+                    | ReviewOutcome::Failed
+                    | ReviewOutcome::Unavailable
+                    | ReviewOutcome::Conflicting(_)
+            );
         if let Some(dashboard) = &mut self.dashboard
             && (check.ci.is_some() || !awaiting_review)
         {
@@ -2084,6 +2182,33 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             ReviewOutcome::Changed => "review_publication_changed",
             ReviewOutcome::Failed => "ci_failed",
         };
+        if let Some(limit) = failure_limit {
+            tracing::error!(
+                event = "attempt_blocked",
+                issue_id = %retry.ticket.id,
+                issue_identifier = %retry.ticket.identifier,
+                consecutive_failures = next_failures,
+                limit,
+                last_reason = reason,
+                reason = MAX_FAILURES_REACHED,
+            );
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(&retry.ticket, "failed", Some(MAX_FAILURES_REACHED), true);
+            }
+            let excerpt = ci_run_url.as_deref().or(Some(target.pull_url.as_str()));
+            self.report_blocked(&retry.ticket, None, MAX_FAILURES_REACHED, excerpt)
+                .await;
+            let id = retry.ticket.id.clone();
+            self.blocked.insert(
+                id,
+                ParkedTicket {
+                    ticket: retry.ticket,
+                    workspaces: retry.context.workspaces,
+                    attempt: retry.attempt.max(1),
+                },
+            );
+            return;
+        }
         if let Some(dashboard) = &mut self.dashboard {
             dashboard.record(&retry.ticket, "retryable_failure", Some(reason), true);
         }
@@ -2095,6 +2220,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             retry.ticket,
             retry.context,
             retry.attempt,
+            next_failures,
             self.backoff(retry.attempt),
             reason,
             None,
@@ -2145,6 +2271,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     retry.ticket,
                     retry.context,
                     retry.attempt,
+                    retry.consecutive_failures,
                     self.backoff(retry.attempt),
                     PR_MERGE_CONFLICT,
                     None,
@@ -2259,16 +2386,47 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(review) = retry.review.take() {
                     retry.ticket = ticket;
                     self.follow_review(retry, review).await;
+                } else if let Some(limit) = self.failure_limit_reached(retry.consecutive_failures) {
+                    tracing::error!(
+                        event = "attempt_blocked",
+                        issue_id = %ticket.id,
+                        issue_identifier = %ticket.identifier,
+                        consecutive_failures = retry.consecutive_failures,
+                        limit,
+                        last_reason = %retry.reason,
+                        reason = MAX_FAILURES_REACHED,
+                    );
+                    if let Some(dashboard) = &mut self.dashboard {
+                        dashboard.record(&ticket, "failed", Some(MAX_FAILURES_REACHED), true);
+                    }
+                    self.report_blocked(&ticket, None, MAX_FAILURES_REACHED, None)
+                        .await;
+                    let id = ticket.id.clone();
+                    self.blocked.insert(
+                        id,
+                        ParkedTicket {
+                            ticket,
+                            workspaces: retry.context.workspaces,
+                            attempt: retry.attempt.max(1),
+                        },
+                    );
                 } else if self.has_slot(&ticket) {
                     if retry.context.resume.is_none() && retry.next_agent.is_none() {
                         retry.context.workspaces = self.workspaces.clone();
                     }
-                    self.dispatch(ticket, retry.attempt, retry.context).await;
+                    self.dispatch(
+                        ticket,
+                        retry.attempt,
+                        retry.consecutive_failures,
+                        retry.context,
+                    )
+                    .await;
                 } else {
                     self.queue(
                         ticket,
                         retry.context,
                         retry.attempt,
+                        retry.consecutive_failures,
                         self.backoff(retry.attempt),
                         "slot_unavailable",
                         None,
@@ -2286,6 +2444,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     retry.ticket,
                     retry.context,
                     retry.attempt,
+                    retry.consecutive_failures,
                     self.backoff(retry.attempt),
                     "issue_refresh_failed",
                     None,

@@ -197,6 +197,7 @@ pub struct AgentSettings {
     max_concurrent_agents_by_state: HashMap<String, u64>,
     pub max_turns: u64,
     pub max_retry_backoff_ms: u64,
+    pub max_consecutive_failures: Option<u64>,
 }
 
 impl Default for AgentSettings {
@@ -208,6 +209,7 @@ impl Default for AgentSettings {
             max_concurrent_agents_by_state: HashMap::new(),
             max_turns: 20,
             max_retry_backoff_ms: 300_000,
+            max_consecutive_failures: None,
         }
     }
 }
@@ -585,6 +587,9 @@ impl Workflow {
             return Err("hooks.timeout_ms must be positive".into());
         }
         settings.hooks.normalize();
+        if settings.agent.max_consecutive_failures == Some(0) {
+            return Err("agent.max_consecutive_failures must be positive".into());
+        }
         if settings.agent.max_concurrent_agents == 0
             || settings.agent.max_turns == 0
             || settings.agent.max_retry_backoff_ms == 0
