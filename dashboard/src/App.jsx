@@ -3,21 +3,11 @@ import { createStore, reconcile } from 'solid-js/store';
 import { connectDashboard, fetchIssueDetail } from './live.js';
 import Metrics from './Metrics.jsx';
 import TicketDetail from './TicketDetail.jsx';
+import { number } from './format.js';
+import { connectionLabels, labels, reason } from './labels.js';
 import {
-  activityKinds,
-  activityStatuses,
-  agents,
-  ciLabels,
-  connectionLabels,
-  date,
-  labels,
-  reason,
-  seconds,
-} from './labels.js';
-
-function Timestamp(props) {
-  return <time datetime={props.value}>{date.format(new Date(props.value))}</time>;
-}
+  AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus, Timestamp,
+} from './TicketStatus.jsx';
 
 function Ticket(props) {
   return (
@@ -49,102 +39,79 @@ function Ticket(props) {
   );
 }
 
-function CurrentActivity(props) {
+function EventDetails(props) {
+  const event = () => props.row.last_event;
   return (
-    <Show when={props.step}>
-      {(step) => (
-        <p class="current-activity" data-kind={step().kind} data-status={step().status ?? ''}>
-          <span class="activity-kind">{activityKinds[step().kind] ?? step().kind}</span>
-          {' · '}
-          <span class="activity-summary">{step().summary}</span>
-          <Show when={step().status}>
-            {(status) => (
-              <span class="activity-status" data-status={status()}>
-                {' · '}{activityStatuses[status()] ?? status()}
-              </span>
-            )}
-          </Show>
-        </p>
-      )}
-    </Show>
+    <footer class="ticket-footer">
+      <p class="status-row metadata">
+        <span>{labels[event().event] ?? event().event}</span>
+        <Timestamp value={event().at} now={props.now} />
+      </p>
+      <Show when={event().reason && !props.reasonAlreadyShown}>
+        <p class="metadata">{reason(event().reason)}</p>
+      </Show>
+      <CiStatus review={props.row.review} now={props.now} showLink />
+    </footer>
   );
 }
 
-function EventDetails(props) {
-  const event = () => props.row.last_event;
-  const ci = () => props.row.review?.ci;
-  const status = () => ci()?.status ?? 'unknown';
-
+function Summary(props) {
+  const results = () => props.snapshot.issues.map((row) => row.last_result?.event);
+  const counters = () => [
+    { label: 'Tentatives actives', value: props.snapshot.counts.running, tone: 'info' },
+    { label: 'Relances', value: props.snapshot.counts.retrying, tone: 'warning' },
+    { label: 'Tickets suivis', value: props.snapshot.issues.length },
+    { label: 'PR prêtes', value: results().filter((event) => event === 'review_ready').length, tone: 'success' },
+    { label: 'Échecs', value: results().filter((event) => event === 'failed' || event === 'retryable_failure').length, tone: 'failure' },
+  ];
   return (
-    <>
-      <p class="event">
-        {labels[event().event] ?? event().event} · <Timestamp value={event().at} />
-        <Show when={event().reason && !props.reasonAlreadyShown}> · {reason(event().reason)}</Show>
-      </p>
-      <p class="ci" data-ci={status()}>
-        {status() === 'pending' && !ci()?.run_url ? 'En attente du run CI' : ciLabels[status()]}
-        <Show when={ci()}> · <Timestamp value={ci().observed_at} /></Show>
-        <Show when={ci()?.run_url}> · <a href={ci().run_url}>Run GitHub Actions</a></Show>
-        <Show when={props.row.review?.awaiting_review}> · En attente de remise en revue</Show>
-      </p>
-    </>
+    <dl class="summary-metrics" aria-label="Synthèse des tickets">
+      <For each={counters()}>
+        {(counter) => (
+          <div class="summary-counter" data-tone={counter.tone}>
+            <dt>{counter.label}</dt>
+            <dd>{number.format(counter.value)}</dd>
+          </div>
+        )}
+      </For>
+    </dl>
   );
 }
 
 export function SnapshotView(props) {
   return (
     <>
+      <Summary snapshot={props.snapshot} />
       <Metrics snapshot={props.snapshot} now={props.now} live={props.live} />
 
       <div class="queues">
         <section aria-labelledby="running">
-          <h2 id="running">Tentatives actives <span>{props.snapshot.counts.running}</span></h2>
+          <h2 id="running">Tentatives actives <span class="section-count">{number.format(props.snapshot.counts.running)}</span></h2>
           <For each={props.snapshot.running} fallback={<p class="empty">Aucune tentative active.</p>}>
             {(row) => (
               <article>
                 <Ticket row={row} selected={props.selected} onSelect={props.onSelect} />
-                <p>
-                  {row.phase === 'stopping' ? 'Arrêt en cours' : row.phase === 'handing_off'
-                    ? 'Remise en revue' : 'En cours'}
-                  {' · '}{agents[row.agent_kind] ?? row.agent_kind}
-                  {' · '}{row.turn_count} tour(s)
-                </p>
-                <CurrentActivity step={row.current_activity} />
+                <AttemptStatus row={row} />
+                <CurrentActivity step={row.current_activity} now={props.now} />
                 <Metrics snapshot={props.snapshot} now={props.now} live={props.live} attempt={row} />
-                <Show when={row.resume_reason}>
-                  <p>
-                    {agents[row.resumed_from] ?? row.resumed_from} · {reason(row.resume_reason)}
-                    <Show when={row.quota_retry_at}>
-                      {' · Nouvelle vérification le '}<Timestamp value={row.quota_retry_at} />
-                    </Show>
-                  </p>
-                </Show>
-                <EventDetails row={row} />
+                <ResumeStatus row={row} now={props.now} />
+                <EventDetails row={row} now={props.now} />
               </article>
             )}
           </For>
         </section>
 
         <section aria-labelledby="retrying">
-          <h2 id="retrying">Relances <span>{props.snapshot.counts.retrying}</span></h2>
+          <h2 id="retrying">Relances <span class="section-count">{number.format(props.snapshot.counts.retrying)}</span></h2>
           <For each={props.snapshot.retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
-            {(row) => {
-              const checkingCi = () => row.reason === 'ci_waiting' || row.reason === 'ci_check_unavailable';
-              return (
-                <article>
-                  <Ticket row={row} selected={props.selected} onSelect={props.onSelect} />
-                  <p>
-                    {checkingCi() ? reason(row.reason) : `Tentative ${row.attempt}`}
-                    {' · Dans '}{seconds(Math.ceil((Date.parse(row.due_at) - props.now) / 1000))}
-                    {' · '}<Timestamp value={row.due_at} />
-                  </p>
-                  <Show when={!checkingCi()}>
-                    <p>{reason(row.reason)}<Show when={row.agent_kind}> · {agents[row.agent_kind] ?? row.agent_kind}</Show></p>
-                  </Show>
-                  <EventDetails row={row} reasonAlreadyShown={row.reason === row.last_event.reason} />
-                </article>
-              );
-            }}
+            {(row) => (
+              <article>
+                <Ticket row={row} selected={props.selected} onSelect={props.onSelect} />
+                <RetryStatus row={row} now={props.now} />
+                <CurrentActivity step={row.current_activity} now={props.now} />
+                <EventDetails row={row} now={props.now} reasonAlreadyShown={row.reason === row.last_event.reason} />
+              </article>
+            )}
           </For>
         </section>
       </div>
@@ -157,14 +124,10 @@ export function SnapshotView(props) {
               <article>
                 <Ticket row={row} selected={props.selected} onSelect={props.onSelect} />
                 <Show when={row.last_result} fallback={<p>Aucun résultat enregistré.</p>}>
-                  {(result) => (
-                    <p class="result" data-result={result().event}>
-                      {labels[result().event] ?? result().event} · <Timestamp value={result().at} />
-                      <Show when={result().reason}> · {reason(result().reason)}</Show>
-                    </p>
-                  )}
+                  {(result) => <ResultStatus result={result()} now={props.now} />}
                 </Show>
-                <EventDetails row={row} />
+                <CurrentActivity step={row.current_activity} now={props.now} />
+                <EventDetails row={row} now={props.now} />
                 <Show when={row.review}>
                   {(review) => (
                     <details>
@@ -190,6 +153,7 @@ export default function App() {
   const [detail, setDetail] = createSignal(null);
   const [detailStatus, setDetailStatus] = createSignal('idle');
 
+  let detailOverlay;
   let detailAbort = null;
   let detailSeq = 0;
 
@@ -229,6 +193,7 @@ export default function App() {
       return;
     }
     setSelected(identifier);
+    detailOverlay.showModal();
     void refreshDetail(identifier, { reset: true });
   }
 
@@ -240,6 +205,7 @@ export default function App() {
       setDetail(null);
       setDetailStatus('idle');
     });
+    detailOverlay.close();
   }
 
   onMount(() => {
@@ -256,16 +222,9 @@ export default function App() {
       },
       status: setConnection,
     });
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape' && selected()) {
-        closeDetail();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
     const timer = setInterval(() => setNow(Date.now()), 1000);
     onCleanup(() => {
       clearInterval(timer);
-      window.removeEventListener('keydown', onKeyDown);
       detailAbort?.abort();
       disconnect();
     });
@@ -278,7 +237,8 @@ export default function App() {
           <p class="product">MELOETTA</p>
           <h1>Tableau de bord</h1>
         </div>
-        <span class="connection" classList={{ live: connection() === 'live' }} role="status">
+        <span class="connection" data-connection={connection()} role="status">
+          <span class="connection-dot" aria-hidden="true" />
           {connectionLabels[connection()]}
         </span>
       </header>
@@ -297,9 +257,18 @@ export default function App() {
         )}
       </Show>
 
-      <Show when={selected()}>
-        {(identifier) => (
-          <div class="detail-overlay" onClick={(event) => { if (event.target === event.currentTarget) closeDetail(); }}>
+      <dialog
+        ref={detailOverlay}
+        class="detail-overlay"
+        aria-labelledby="ticket-detail-heading"
+        onCancel={(event) => {
+          event.preventDefault();
+          closeDetail();
+        }}
+        onClick={(event) => { if (event.target === event.currentTarget) closeDetail(); }}
+      >
+        <Show when={selected()}>
+          {(identifier) => (
             <TicketDetail
               identifier={identifier()}
               detail={detail()}
@@ -309,9 +278,9 @@ export default function App() {
               live={connection() === 'live'}
               onClose={closeDetail}
             />
-          </div>
-        )}
-      </Show>
+          )}
+        </Show>
+      </dialog>
     </main>
   );
 }

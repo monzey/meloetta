@@ -3,6 +3,10 @@ import test from 'node:test';
 import { createServer } from 'vite';
 import solid from 'vite-plugin-solid';
 
+function plainHtml(html) {
+  return html.replaceAll(/<!--.*?-->/g, '');
+}
+
 async function withSsr(run) {
   const server = await createServer({
     configFile: false,
@@ -49,7 +53,7 @@ test('renders ticket titles across all sections and live current_activity on act
           started_at: generated_at,
           seconds_running: 12,
           tokens: { input_tokens: 50, output_tokens: 10, total_tokens: 60 },
-          phase: 'running',
+          phase: 'handing_off',
         },
       ],
       retrying: [
@@ -77,7 +81,14 @@ test('renders ticket titles across all sections and live current_activity on act
           issue_url: null,
           last_event: { event: 'completed', at: generated_at, reason: null },
           last_result: { event: 'completed', at: generated_at, reason: null },
-          review: null,
+          review: {
+            pull_url: 'https://github.com/monzey/meloetta/pull/42',
+            ci: {
+              status: 'failed',
+              observed_at: generated_at,
+              run_url: 'https://github.com/monzey/meloetta/actions/runs/42',
+            },
+          },
           current_activity: null,
         },
       ],
@@ -87,17 +98,21 @@ test('renders ticket titles across all sections and live current_activity on act
       },
     };
 
-    const html = renderToString(() => createComponent(SnapshotView, {
+    const html = plainHtml(renderToString(() => createComponent(SnapshotView, {
       snapshot,
       now: Date.parse(generated_at) + 1000,
       live: true,
       selected: 'GH-40',
-    }));
+    })));
 
     assert.match(html, /GH-40.*Afficher le fil d’activité en direct/s);
-    assert.match(html, /Commande.*cargo test --locked.*En cours/s);
+    assert.match(html, /role="group"[^>]*>.*Commande.*En cours.*cargo test --locked/s);
+    assert.match(html, /data-agent="codex">Codex<.*1 tour/s);
+    assert.match(html, /<time\b[^>]*datetime="2026-12-10T12:00:00Z" title="[^"]+">à l’instant<\/time>/);
+    assert.match(html, /data-tone="accent">Remise en revue</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
+    assert.match(html, /data-tone="failure">CI en échec<.*href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42"/s);
     assert.match(html, /aria-expanded="true".*Détails/s);
   });
 });
@@ -113,7 +128,7 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
       issue_title: 'Fil d’activité et détail Git',
       issue_url: 'https://github.com/monzey/meloetta/issues/40',
       last_event: { event: 'agent_activity', at, reason: null },
-      last_result: { event: 'published', at, reason: null },
+      last_result: { event: 'review_ready', at, reason: null },
       review: {
         pull_url: 'https://github.com/monzey/meloetta/pull/50',
         commit: '0123456789abcdef0123456789abcdef01234567',
@@ -163,15 +178,13 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
         files: [
           { path: 'src/dashboard.rs', status: 'modified', additions: 42, deletions: 8 },
           { path: 'dashboard/src/TicketDetail.jsx', status: 'untracked', additions: null, deletions: null },
+          { path: 'README.md', status: 'modified', additions: null, deletions: 1 },
+          { path: 'empty.txt', status: 'modified', additions: 0, deletions: 0 },
         ],
         files_total: 52,
         dirty: true,
       },
     };
-
-function plainHtml(html) {
-  return html.replaceAll(/<!--.*?-->/g, '');
-}
 
     const fullHtml = plainHtml(renderToString(() => createComponent(TicketDetail, {
       identifier: 'GH-40',
@@ -184,14 +197,20 @@ function plainHtml(html) {
 
     assert.match(fullHtml, /GH-40.*Fil d’activité et détail Git/s);
     assert.match(fullHtml, /Ticket GitHub.*Pull Request.*Run GitHub Actions/s);
-    assert.match(fullHtml, /CI réussie/);
+    assert.match(fullHtml, /data-tone="success">CI réussie/);
+    assert.match(fullHtml, /data-tone="success">PR prête pour revue/);
+    assert.match(fullHtml, /aria-label="Activité courante" role="group".*github_publish/s);
     assert.match(fullHtml, /Implémentation terminée\.\nTous les tests passent\./);
     assert.match(fullHtml, /meloetta\/GH-40/);
     assert.match(fullHtml, /0123456.*feat\(dashboard\): live activity feed/s);
-    assert.match(fullHtml, /Affichage des 1 commits les plus récents sur 25/);
-    assert.match(fullHtml, /Modifié.*src\/dashboard\.rs.*\+42 \/ -8/s);
+    assert.match(fullHtml, /Affichage du commit le plus récent sur 25/);
+    assert.match(fullHtml, /Modifié.*src\/dashboard\.rs.*>\+42 \/ -8</s);
+    assert.match(fullHtml, /class="git-additions" style="width:84%/);
+    assert.match(fullHtml, /class="git-additions" style="width:0%/);
+    assert.match(fullHtml, /README.md.*>\+0 \/ -1</s);
+    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span>\+0 \/ -0<\/span><\/span>/);
     assert.match(fullHtml, /Non suivi.*dashboard\/src\/TicketDetail\.jsx/s);
-    assert.match(fullHtml, /Affichage de 2 fichiers sur 52/);
+    assert.match(fullHtml, /Affichage de 4 fichiers sur 52/);
     // Reverse-chronological order: latest step (github_publish) rendered before earlier step
     const toolIndex = fullHtml.indexOf('github_publish');
     const launchIndex = fullHtml.indexOf('Tentative lancée (Antigravity)');
@@ -216,13 +235,36 @@ function plainHtml(html) {
       },
       status: 'ready',
       snapshot: null,
-      now: Date.parse(at),
+      now: Date.parse(at) + 500,
       live: false,
     })));
 
     assert.match(emptyHtml, /Copie de travail indisponible/);
     assert.match(emptyHtml, /Aucun compte rendu de fin de tour enregistré/);
     assert.match(emptyHtml, /Aucune activité enregistrée/);
-    assert.match(emptyHtml, /Relance \(tentative 2\) · Conflit de fusion avec la branche de base/);
+    assert.match(emptyHtml, /Relance \(tentative 2\).*Conflit de fusion avec la branche de base/s);
+    assert.match(emptyHtml, /title="119,5 s">Dans 2 min 00 s/);
+
+    // Overdue retry keeps exact due date visible
+    const overdueHtml = plainHtml(renderToString(() => createComponent(TicketDetail, {
+      identifier: 'GH-40',
+      detail: {
+        ...detail,
+        running: null,
+        retry: {
+          attempt: 3,
+          due_at: '2026-12-10T11:59:00Z',
+          delay_ms: 0,
+          reason: 'ci_waiting',
+          agent_kind: 'codex',
+        },
+        git: null,
+      },
+      status: 'ready',
+      snapshot: null,
+      now: Date.parse(at),
+      live: false,
+    })));
+    assert.match(overdueHtml, /title="0 s">Échéance atteinte<\/strong><time\b[^>]*datetime="2026-12-10T11:59:00Z"/);
   });
 });

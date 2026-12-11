@@ -29,11 +29,22 @@ test('renders global, per-agent and active metrics with live durations', async (
     const props = { snapshot, now: Date.parse(generated_at) + 1000, live: true };
     const totals = renderToString(() => createComponent(Metrics, props));
     assert.match(totals, /Métriques globales.*>29<.*>3<.*>15<.*>6 s</s);
+    assert.match(totals, /class="token-input" style="width:90.625%/);
+    assert.match(totals, /Part du total de tokens.*class="share-fill" style="width:100%/s);
+    assert.match(totals, /Antigravity.*Part du total de tokens.*class="share-fill" style="width:0%/s);
     assert.match(totals, /Métriques par agent.*Codex.*>12<.*>3<.*>15<.*>2 s</s);
     assert.match(totals, /Antigravity.*>17<.*>0<.*>0<.*>4 s</s);
 
     const active = renderToString(() => createComponent(Metrics, { ...props, attempt }));
-    assert.match(active, /Durée de la tentative.*>4 s<.*>17<.*>0<.*>—</s);
+    assert.match(active, /Durée de la tentative.*title="4 s">4 s<.*>17<.*>0<.*>—</s);
+    const compact = renderToString(() => createComponent(Metrics, {
+      ...props, attempt: {
+        ...attempt, seconds_running: 3842, tokens: { input_tokens: 12393, output_tokens: 0, total_tokens: 1248930 },
+      }, live: false,
+    }));
+    assert.match(compact, /title="3\u202f842 s">1 h 04 min/);
+    assert.match(compact, /title="12\u202f393">12,4 k/);
+    assert.match(compact, /title="1\u202f248\u202f930">1,25 M/);
     const noUsage = renderToString(() => createComponent(Metrics, {
       ...props, attempt: { ...attempt, tokens: null }, live: false,
     }));
@@ -41,11 +52,15 @@ test('renders global, per-agent and active metrics with live durations', async (
 
     const idleTotals = renderToString(() => createComponent(Metrics, {
       ...props,
-      snapshot: { ...snapshot, running: [], metrics_by_agent: {} },
+      snapshot: {
+        ...snapshot, running: [], metrics_by_agent: {},
+        agent_totals: { input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 5 },
+      },
       live: false,
     }));
     assert.match(idleTotals, /Métriques globales.*>5 s</s);
     assert.doesNotMatch(idleTotals, /Métriques par agent/);
+    assert.doesNotMatch(idleTotals, /class="token-input"|class="token-output"/);
   } finally {
     await server.close();
   }
@@ -109,6 +124,18 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
           last_result: { event: 'failed', at: generated_at, reason: 'grok_authentication_required' },
           review: null,
         },
+        {
+          issue_id: '46',
+          issue_identifier: 'GH-46',
+          last_event: { event: 'review_ready', at: generated_at },
+          last_result: { event: 'review_ready', at: generated_at },
+        },
+        {
+          issue_id: '47',
+          issue_identifier: 'GH-47',
+          last_event: { event: 'retry_scheduled', at: generated_at },
+          last_result: { event: 'retryable_failure', at: generated_at },
+        },
       ],
       agent_totals: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
       metrics_by_agent: {
@@ -121,9 +148,11 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
       live: true,
     }));
     assert.match(html, /Métriques par agent.*Grok.*>100<.*>7<.*>107<.*>5 s</s);
-    assert.match(html, /Tentatives actives.*GH-43.*En cours.*Grok.*1.*tour\(s\)/s);
+    assert.match(html, /Synthèse des tickets.*Tentatives actives<\/dt><dd>1.*Relances<\/dt><dd>1.*Tickets suivis<\/dt><dd>3.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
+    assert.match(html, /Tentatives actives.*GH-43.*En cours.*Grok.*1 tour/s);
+    assert.match(html, /title="59 s">Dans 59 s/);
     assert.match(html, /Antigravity.*Quota épuisé/s);
-    assert.match(html, /Relances.*GH-44.*Délai de la tentative Grok dépassé.*Grok/s);
+    assert.match(html, /Relances.*GH-44.*Grok.*Délai de la tentative Grok dépassé/s);
     assert.match(html, /Authentification Grok requise/);
     assert.match(html, /Action refusée par Grok/);
     assert.match(html, /Activité de l’agent/);
