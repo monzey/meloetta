@@ -42,6 +42,27 @@ pub struct ServerSettings {
 pub struct GitHubPublishSettings {
     pub base: String,
     pub review: Option<GitHubReviewSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<GitHubBlockedSettings>,
+}
+
+impl GitHubPublishSettings {
+    pub fn same_review_target(&self, other: &Self) -> bool {
+        self.base == other.base && self.review == other.review
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitHubBlockedSettings {
+    pub label: Option<String>,
+    pub comment: bool,
+}
+
+impl GitHubBlockedSettings {
+    pub fn is_active(&self) -> bool {
+        self.label.is_some() || self.comment
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -545,6 +566,21 @@ impl Workflow {
                 return Err("GitHub review requires a routing label and a CI workflow file".into());
             }
         }
+        if let Some(blocked) = settings
+            .github_publish
+            .as_mut()
+            .and_then(|publication| publication.blocked.as_mut())
+            && let Some(label) = blocked.label.as_mut()
+        {
+            let trimmed = label.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err("github_publish.blocked.label must be nonempty and single-line".into());
+            }
+            if tracker.required_labels.contains(&normalized(trimmed)) {
+                return Err("github_publish.blocked.label must not match a routing label".into());
+            }
+            *label = trimmed.to_owned();
+        }
         if settings.hooks.timeout_ms == 0 {
             return Err("hooks.timeout_ms must be positive".into());
         }
@@ -595,7 +631,27 @@ impl Workflow {
         self.settings.tracker.routing().terminal(&ticket.state)
     }
 
+    pub fn has_blocked_label(&self, ticket: &Ticket) -> bool {
+        let Some(target) = self
+            .settings
+            .github_publish
+            .as_ref()
+            .and_then(|publication| publication.blocked.as_ref())
+            .and_then(|blocked| blocked.label.as_deref())
+            .map(normalized)
+        else {
+            return false;
+        };
+        ticket
+            .labels
+            .iter()
+            .any(|label| normalized(label) == target)
+    }
+
     pub fn eligible(&self, ticket: &Ticket) -> bool {
-        ticket.valid() && ticket.dispatchable && self.settings.tracker.routing().matches(ticket)
+        ticket.valid()
+            && ticket.dispatchable
+            && !self.has_blocked_label(ticket)
+            && self.settings.tracker.routing().matches(ticket)
     }
 }

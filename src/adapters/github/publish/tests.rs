@@ -2253,3 +2253,302 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
             .contains(request["body"].as_str().unwrap())
     );
 }
+
+#[derive(Default)]
+struct BlockedApiState {
+    issue_state: String,
+    labels: Vec<String>,
+    comments: Vec<String>,
+    label_posts: Vec<Value>,
+    comment_posts: Vec<String>,
+    comment_reads: usize,
+    requests: usize,
+    fail_on: Option<(Method, &'static str)>,
+}
+
+struct BlockedFakeApi {
+    state: Mutex<BlockedApiState>,
+}
+
+impl Api for BlockedFakeApi {
+    fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.requests += 1;
+            if state
+                .fail_on
+                .as_ref()
+                .is_some_and(|(m, suffix)| *m == method && url.path().ends_with(suffix))
+            {
+                return Err("GitHub returned HTTP 500".into());
+            }
+            match (method.as_str(), url.path()) {
+                ("GET", "/repos/test/project/issues/12") => Ok(json!({
+                    "id": 321,
+                    "number": 12,
+                    "state": state.issue_state,
+                    "labels": state.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                })),
+                ("POST", "/repos/test/project/issues/12/labels") => {
+                    let payload = payload.unwrap();
+                    state.label_posts.push(payload.clone());
+                    for label in payload["labels"].as_array().unwrap() {
+                        state.labels.push(label.as_str().unwrap().into());
+                    }
+                    Ok(json!(
+                        state
+                            .labels
+                            .iter()
+                            .map(|name| json!({"name": name}))
+                            .collect::<Vec<_>>()
+                    ))
+                }
+                ("GET", "/repos/test/project/issues/12/comments") => {
+                    state.comment_reads += 1;
+                    let page: usize = url
+                        .query_pairs()
+                        .find_map(|(k, v)| (k == "page").then(|| v.parse().unwrap()))
+                        .unwrap_or(1);
+                    let start = (page - 1) * 100;
+                    let end = (start + 100).min(state.comments.len());
+                    let slice = if start < state.comments.len() {
+                        &state.comments[start..end]
+                    } else {
+                        &[]
+                    };
+                    Ok(json!(
+                        slice
+                            .iter()
+                            .enumerate()
+                            .map(|(i, body)| json!({"id": start + i + 1, "body": body}))
+                            .collect::<Vec<_>>()
+                    ))
+                }
+                ("POST", "/repos/test/project/issues/12/comments") => {
+                    let body = payload.unwrap()["body"].as_str().unwrap().to_owned();
+                    state.comment_posts.push(body.clone());
+                    state.comments.push(body.clone());
+                    Ok(json!({"id": state.comments.len() as u64, "body": body}))
+                }
+                _ => panic!("unexpected GitHub request: {method} {url}"),
+            }
+        })
+    }
+}
+
+fn blocked_publisher(
+    blocked: Option<crate::workflow::GitHubBlockedSettings>,
+    state: BlockedApiState,
+) -> (Publisher, Arc<BlockedFakeApi>) {
+    let api = Arc::new(BlockedFakeApi {
+        state: Mutex::new(state),
+    });
+    let mut publisher =
+        Publisher::new("test/project", "main", WRITE_TOKEN.into(), READ_TOKEN).unwrap();
+    publisher.api = api.clone();
+    if let Some(blocked) = blocked {
+        publisher = publisher.with_blocked(blocked);
+    }
+    (publisher, api)
+}
+
+#[tokio::test]
+async fn report_blocked_is_noop_when_not_configured_or_inactive() {
+    use crate::agent::BlockedReport;
+    use crate::workflow::{AgentKind, GitHubBlockedSettings};
+
+    for config in [None, Some(GitHubBlockedSettings::default())] {
+        let (publisher, api) = blocked_publisher(
+            config,
+            BlockedApiState {
+                issue_state: "open".into(),
+                labels: vec!["meloetta".into()],
+                ..Default::default()
+            },
+        );
+        let report = BlockedReport {
+            agent_kind: Some(AgentKind::Antigravity),
+            reason: "antigravity_permission_denied".into(),
+            excerpt: Some("refused".into()),
+        };
+        publisher
+            .report_blocked(&review_ticket(true), &report)
+            .await
+            .unwrap();
+        assert_eq!(api.state.lock().unwrap().requests, 0);
+    }
+}
+
+#[tokio::test]
+async fn report_blocked_adds_label_and_deduplicates_sanitized_comments_across_pages() {
+    use crate::agent::BlockedReport;
+    use crate::workflow::{AgentKind, GitHubBlockedSettings};
+
+    let (publisher, api) = blocked_publisher(
+        Some(GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+        BlockedApiState {
+            issue_state: "open".into(),
+            labels: vec!["meloetta".into()],
+            comments: vec!["unrelated comment".into(); 100],
+            ..Default::default()
+        },
+    );
+    let ticket = review_ticket(true);
+    let permission = BlockedReport {
+        agent_kind: Some(AgentKind::Antigravity),
+        reason: "antigravity_permission_denied".into(),
+        excerpt: Some(
+            "<!-- spoof --> Authorization: Bearer secret123 MELOETTA_GITHUB_PUBLISH_TOKEN=ghp_1234567890abcdef"
+                .into(),
+        ),
+    };
+
+    // First report adds the label (preserving routing label) and posts one sanitized comment.
+    publisher
+        .report_blocked(&ticket, &permission)
+        .await
+        .unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(
+            state.label_posts,
+            vec![json!({"labels": ["meloetta-blocked"]})]
+        );
+        assert!(state.labels.contains(&"meloetta".to_string()));
+        assert!(state.labels.contains(&"meloetta-blocked".to_string()));
+        assert_eq!(state.comment_posts.len(), 1);
+        let body = &state.comment_posts[0];
+        assert!(body.contains("<!-- meloetta:blocked reason=antigravity_permission_denied -->"));
+        assert!(body.contains("Antigravity (`antigravity`)"));
+        assert!(body.contains("Action refusée par Antigravity (`antigravity_permission_denied`)"));
+        assert!(body.contains("&lt;!-- spoof -->"));
+        assert!(!body.contains("secret123"));
+        assert!(!body.contains("ghp_1234567890abcdef"));
+    }
+
+    // Second report with the same reason sees the existing label and deduplicates across page 2.
+    publisher
+        .report_blocked(&ticket, &permission)
+        .await
+        .unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.label_posts.len(), 1);
+        assert_eq!(state.comment_posts.len(), 1);
+        assert!(state.comment_reads >= 3);
+    }
+
+    // A different reason posts a new comment without re-adding the label.
+    let other = BlockedReport {
+        agent_kind: None,
+        reason: "review_pull_blocked".into(),
+        excerpt: None,
+    };
+    publisher.report_blocked(&ticket, &other).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.label_posts.len(), 1);
+        assert_eq!(state.comment_posts.len(), 2);
+        let body = &state.comment_posts[1];
+        assert!(body.contains("<!-- meloetta:blocked reason=review_pull_blocked -->"));
+        assert!(body.contains("Meloetta (orchestrateur)"));
+        assert!(body.contains("PR indisponible pour la revue (`review_pull_blocked`)"));
+        assert!(!body.contains("Extrait :"));
+    }
+}
+
+#[tokio::test]
+async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfaces_api_errors() {
+    use crate::agent::BlockedReport;
+    use crate::workflow::{AgentKind, GitHubBlockedSettings};
+
+    let ticket = review_ticket(true);
+    let report = BlockedReport {
+        agent_kind: Some(AgentKind::Grok),
+        reason: "grok_permission_denied".into(),
+        excerpt: Some("tool refused".into()),
+    };
+
+    // Label only: never reads or posts comments.
+    let (publisher, api) = blocked_publisher(
+        Some(GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: false,
+        }),
+        BlockedApiState {
+            issue_state: "open".into(),
+            labels: vec!["meloetta".into()],
+            ..Default::default()
+        },
+    );
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.label_posts.len(), 1);
+        assert_eq!(state.comment_reads, 0);
+        assert!(state.comment_posts.is_empty());
+    }
+
+    // Comment only: never posts labels.
+    let (publisher, api) = blocked_publisher(
+        Some(GitHubBlockedSettings {
+            label: None,
+            comment: true,
+        }),
+        BlockedApiState {
+            issue_state: "open".into(),
+            labels: vec!["meloetta".into()],
+            ..Default::default()
+        },
+    );
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert!(state.label_posts.is_empty());
+        assert_eq!(state.comment_posts.len(), 1);
+    }
+
+    // Closed issue: never adds label or comment.
+    let (publisher, api) = blocked_publisher(
+        Some(GitHubBlockedSettings {
+            label: Some("meloetta-blocked".into()),
+            comment: true,
+        }),
+        BlockedApiState {
+            issue_state: "closed".into(),
+            labels: vec!["meloetta".into()],
+            ..Default::default()
+        },
+    );
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert!(state.label_posts.is_empty());
+        assert!(state.comment_posts.is_empty());
+        assert_eq!(state.comment_reads, 0);
+    }
+
+    // API failure on label or comment returns an explicit error.
+    for (method, suffix) in [
+        (Method::POST, "/labels"),
+        (Method::GET, "/comments"),
+        (Method::POST, "/comments"),
+    ] {
+        let (publisher, _) = blocked_publisher(
+            Some(GitHubBlockedSettings {
+                label: Some("meloetta-blocked".into()),
+                comment: true,
+            }),
+            BlockedApiState {
+                issue_state: "open".into(),
+                labels: vec!["meloetta".into()],
+                fail_on: Some((method, suffix)),
+                ..Default::default()
+            },
+        );
+        assert!(publisher.report_blocked(&ticket, &report).await.is_err());
+    }
+}

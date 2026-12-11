@@ -2,7 +2,7 @@ use super::{http_client, rate_limit_delay};
 use crate::{
     agent::MergeConflict,
     tracker::Ticket,
-    workflow::GitHubReviewSettings,
+    workflow::{GitHubBlockedSettings, GitHubReviewSettings},
     workspace::{WORKSPACE_BASE_REF, WorkspaceBaseSync},
 };
 use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
@@ -27,6 +27,7 @@ const REVIEW_END: &str = "<!-- /meloetta:review -->";
 const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
 const GIT_CREDENTIAL_HELPER: &str = "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' \"$MELOETTA_GIT_PUSH_CREDENTIAL\"; fi; }; f";
 
+mod blocked;
 mod review;
 mod session;
 pub(crate) use session::PublicationSession;
@@ -39,6 +40,7 @@ pub struct Publisher {
     token: Arc<str>,
     api: Arc<dyn Api>,
     review: Option<GitHubReviewSettings>,
+    blocked: Option<GitHubBlockedSettings>,
 }
 
 type ApiResult<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -188,6 +190,22 @@ impl Publisher {
         token: String,
         tracker_token: &str,
     ) -> Result<Self, String> {
+        Self::with_api(
+            "https://api.github.com/",
+            repository,
+            base,
+            token,
+            tracker_token,
+        )
+    }
+
+    pub fn with_api(
+        api: &str,
+        repository: &str,
+        base: &str,
+        token: String,
+        tracker_token: &str,
+    ) -> Result<Self, String> {
         if token.is_empty()
             || token == tracker_token
             || !token.bytes().all(|b| b.is_ascii_graphic())
@@ -217,10 +235,10 @@ impl Publisher {
         {
             return Err("invalid GitHub publication base branch".into());
         }
-        let mut api_repo = Url::parse("https://api.github.com/").expect("fixed GitHub API URL");
+        let mut api_repo = Url::parse(api).map_err(|_| "invalid GitHub API URL")?;
         api_repo
             .path_segments_mut()
-            .expect("HTTP base URL")
+            .map_err(|_| "invalid GitHub API URL")?
             .pop_if_empty()
             .extend(["repos", owner, name]);
         let token: Arc<str> = token.into();
@@ -237,11 +255,17 @@ impl Publisher {
             token,
             api,
             review: None,
+            blocked: None,
         })
     }
 
     pub fn with_review(mut self, review: GitHubReviewSettings) -> Self {
         self.review = Some(review);
+        self
+    }
+
+    pub fn with_blocked(mut self, blocked: GitHubBlockedSettings) -> Self {
+        self.blocked = Some(blocked);
         self
     }
 
