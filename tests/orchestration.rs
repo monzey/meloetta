@@ -56,6 +56,16 @@ enum Withdrawal {
 struct FakeTracker(Arc<Mutex<State>>);
 
 impl Tracker for FakeTracker {
+    fn can_refresh(&self, ticket: &Ticket) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|current| current.id == ticket.id)
+            .is_none_or(|current| current.native_ref == ticket.native_ref)
+    }
+
     async fn issues_by_states(
         &self,
         states: &[String],
@@ -418,6 +428,48 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn recovery_file(&self) -> PathBuf {
+        self._temp.path().join("workspaces/.meloetta-recovery.json")
+    }
+
+    async fn reboot(
+        self,
+        configure: impl FnOnce(&mut Workflow),
+        review: Option<FakeReview>,
+    ) -> (Self, Router) {
+        let Self {
+            _temp,
+            workspaces,
+            tracker,
+            shutdown,
+            task,
+            ..
+        } = self;
+        let _ = shutdown.send(true);
+        match timeout(Duration::from_secs(2), task).await.unwrap() {
+            Ok(()) => {}
+            Err(error) => assert!(error.is_cancelled(), "{error}"),
+        }
+        let mut workflow = Workflow::load(&_temp.path().join("WORKFLOW.md")).unwrap();
+        configure(&mut workflow);
+        let (sender, launches) = mpsc::unbounded_channel();
+        let mut runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: sender,
+                announce_session: false,
+                review,
+            },
+        );
+        let dashboard = runner.enable_dashboard().router();
+        (
+            Self::spawn(_temp, workspaces, tracker, launches, runner),
+            dashboard,
+        )
     }
 }
 
@@ -2982,10 +3034,12 @@ async fn workspace_base_failure_retries_after_backoff_without_starting_hooks_or_
             .unwrap()
             .contains("fake-sensitive-fetch-error")
     );
-    assert_eq!(
-        std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
-        0
-    );
+    let remaining = std::fs::read_dir(copy.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(remaining, [fixture.recovery_file()]);
     assert!(!marker.exists());
     assert!(fixture.launches.try_recv().is_err());
     assert_eq!(base.0.load(Ordering::SeqCst), 1);
@@ -3335,5 +3389,409 @@ async fn reloading_workflow_reapplies_hooks_and_keeps_last_good_on_invalid_timeo
         .unwrap();
     assert_eq!(std::fs::read_to_string(&trace).unwrap(), "v1\nv2\n");
     third.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+fn edit_recovery(fixture: &Fixture, edit: impl FnOnce(&mut Value)) {
+    let path = fixture.recovery_file();
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut snapshot);
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_keeps_future_retry_and_dispatches_expired_retry_once() {
+    let mut fixture = Fixture::new(vec![ticket("future", 1), ticket("expired", 2)]);
+    let future = fixture.launch().await;
+    assert_eq!(future.run.ticket.id, "future");
+    future
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(100).await;
+    let expired = fixture.launch().await;
+    assert_eq!(expired.run.ticket.id, "expired");
+    expired
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(0).await;
+    edit_recovery(&fixture, |state| {
+        let retries = state["retries"].as_array_mut().unwrap();
+        assert_eq!(retries.len(), 2);
+        let expired = retries
+            .iter_mut()
+            .find(|row| row["ticket"]["id"] == "expired")
+            .unwrap();
+        expired["due_at"] = json!("2020-01-01T00:00:00Z");
+    });
+    let (mut fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.ticket.id, "expired");
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["attempt"], 1);
+    assert_eq!(state["retrying"].as_array().unwrap().len(), 1);
+    assert_eq!(state["retrying"][0]["issue_id"], "future");
+    assert_eq!(state["retrying"][0]["reason"], "fixture_retry");
+    resumed.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(9_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1_100).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.ticket.id, "future");
+    resumed.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_keeps_due_order_for_overdue_retries() {
+    let mut fixture = Fixture::new(vec![ticket("later", 1), ticket("earlier", 2)]);
+    for id in ["later", "earlier"] {
+        let launch = fixture.launch().await;
+        assert_eq!(launch.run.ticket.id, id);
+        launch
+            .finish
+            .send(Outcome::Transient("fixture_retry"))
+            .unwrap();
+        step(100).await;
+    }
+    edit_recovery(&fixture, |state| {
+        let retries = state["retries"].as_array_mut().unwrap();
+        retries.sort_by_key(|row| row["ticket"]["id"] != "later");
+        retries[0]["due_at"] = json!("2020-01-02T00:00:00Z");
+        retries[1]["due_at"] = json!("2020-01-01T00:00:00Z");
+    });
+    let (mut fixture, _) = fixture.reboot(|_| {}, None).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.ticket.id, "earlier");
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_restores_quota_before_launching_a_new_ticket() {
+    let mut fixture = Fixture::new(vec![ticket("quota", 1)]);
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
+        )))
+        .unwrap();
+    step(0).await;
+    fixture.tracker.0.lock().unwrap().tickets = vec![ticket("new", 1)];
+    let (mut fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    step(0).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"].as_array().unwrap().len(), 1);
+    assert_eq!(state["retrying"][0]["issue_id"], "new");
+    assert_eq!(state["retrying"][0]["reason"], "agent_quota_wait");
+    assert!(fixture.launches.try_recv().is_err());
+    step(59_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    step(1_100).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.agent_kind, AgentKind::Codex);
+    assert_eq!(launch.run.ticket.id, "new");
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_revalidates_future_retries_for_closed_and_unrouted_tickets() {
+    let mut fixture = Fixture::new(vec![ticket("closed", 1), ticket("unrouted", 2)]);
+    let closed = fixture.launch().await;
+    let closed_copy = closed.run.cwd;
+    closed
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(100).await;
+    let unrouted = fixture.launch().await;
+    let unrouted_copy = unrouted.run.cwd;
+    unrouted
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(0).await;
+    {
+        let mut tracker = fixture.tracker.0.lock().unwrap();
+        tracker.tickets[0].state = "closed".into();
+        tracker.tickets[1].labels.clear();
+        // Force terminal cleanup to come from revalidating the saved retry.
+        tracker.terminal_read_error = Some("fixture list unavailable");
+    }
+    let (fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    for _ in 0..2000 {
+        if !closed_copy.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    assert!(!closed_copy.exists());
+    assert!(unrouted_copy.exists());
+    step(10_100).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert!(state["retrying"].as_array().unwrap().is_empty());
+    assert!(fixture.launches.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_discards_retry_from_another_tracker_scope() {
+    let capture = capture_logs();
+    let mut fixture = Fixture::new(vec![ticket("same", 1)]);
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::Transient("old_scope"))
+        .unwrap();
+    step(0).await;
+    let (mut fixture, dashboard) = fixture
+        .reboot(
+            |workflow| {
+                workflow.settings.tracker.provider.repository = "other/project".into();
+            },
+            None,
+        )
+        .await;
+    let launch = fixture.launch().await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["attempt"], 0);
+    assert_eq!(fixture.tracker.0.lock().unwrap().refreshes, 0);
+    assert!(String::from_utf8_lossy(&capture.0.lock().unwrap()).contains("tracker_scope_changed"));
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_revalidates_saved_retry_against_current_dependencies() {
+    let mut fixture = Fixture::new(vec![ticket("dependent", 1)]);
+    let launch = fixture.launch().await;
+    let copy = launch.run.cwd;
+    launch
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(0).await;
+
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        let ticket = &mut state.tickets[0];
+        ticket.blocked_by.push(Blocker {
+            id: Some("901".into()),
+            identifier: Some("GH-5".into()),
+            state: Some("open".into()),
+        });
+        ticket.dispatchable = false;
+        state.refreshes = 0;
+    }
+
+    let (mut fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    step(100).await;
+    assert_eq!(fixture.tracker.0.lock().unwrap().refreshes, 1);
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert!(state["retrying"].as_array().unwrap().is_empty());
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(copy.exists());
+
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        state.tickets[0].blocked_by[0].state = Some("closed".into());
+        state.tickets[0].dispatchable = true;
+    }
+    step(100).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.cwd, copy);
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["attempt"], 0);
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_valid_entry_despite_partial_state_and_refresh_error() {
+    let capture = capture_logs();
+    let mut second = ticket("second", 2);
+    second.native_ref = Some(json!(1));
+    let mut fixture = Fixture::new(vec![ticket("first", 1), second]);
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(100).await;
+    let invalid = fixture.launch().await;
+    assert_eq!(invalid.run.ticket.id, "second");
+    invalid
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(0).await;
+    edit_recovery(&fixture, |state| {
+        let retries = state["retries"].as_array_mut().unwrap();
+        let first = retries
+            .iter_mut()
+            .find(|row| row["ticket"]["id"] == "first")
+            .unwrap();
+        first["due_at"] = json!("2020-01-01T00:00:00Z");
+        let second = retries
+            .iter_mut()
+            .find(|row| row["ticket"]["id"] == "second")
+            .unwrap();
+        second["ticket"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native_ref");
+        retries.insert(0, json!({"ticket": {"id": "incomplete"}}));
+        state.as_object_mut().unwrap().remove("quotas");
+    });
+    fixture.tracker.0.lock().unwrap().fail_refresh_for = Some("first".into());
+    let (mut fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    let fresh = fixture.launch().await;
+    assert_eq!(fresh.run.ticket.id, "second");
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["attempt"], 0);
+    fresh.finish.send(Outcome::Permanent("fixture")).unwrap();
+    step(0).await;
+    assert!(fixture.launches.is_empty());
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["issue_id"], "first");
+    step(100).await;
+    assert!(fixture.launches.is_empty());
+    fixture.tracker.0.lock().unwrap().fail_refresh_for = None;
+    step(10_000).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.ticket.id, "first");
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("invalid_record"));
+    assert!(logs.contains("invalid_tracker_reference"));
+    assert!(logs.contains("recovery_refresh_failed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_interrupted_attempt_from_its_copy() {
+    let mut fixture = Fixture::new(vec![ticket("first", 1)]);
+    let interrupted = fixture.launch().await;
+    let copy = interrupted.run.cwd;
+    std::fs::write(copy.join("sample.txt"), "interrupted work").unwrap();
+    fixture.task.abort();
+    interrupted.finish.send(Outcome::Cancelled).unwrap();
+    let (mut fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    let launch = fixture.launch().await;
+    assert_eq!(launch.run.cwd, copy);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sample.txt")).unwrap(),
+        "interrupted work"
+    );
+    assert!(
+        launch
+            .run
+            .prompt
+            .contains("Reprends la tentative à partir de la copie existante.")
+    );
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"].as_array().unwrap().len(), 1);
+    assert_eq!(state["running"][0]["attempt"], 1);
+    assert_eq!(state["running"][0]["resume_reason"], "attempt_interrupted");
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
+    fixture.stop().await;
+}
+
+async fn queue_review_before_restart() -> (Fixture, meloetta::workflow::GitHubPublishSettings) {
+    let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    let publication = meloetta::workflow::GitHubPublishSettings {
+        base: "main".into(),
+        review: Some(meloetta::workflow::GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+    };
+    workflow.settings.github_publish = Some(publication.clone());
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    let active = fixture.launch().await;
+    active
+        .events
+        .send(SessionEvent::TrackReview {
+            key: active.run.key,
+            target: review_target(),
+        })
+        .unwrap();
+    active.finish.send(Outcome::Completed).unwrap();
+    step(0).await;
+    (fixture, publication)
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_resumes_review_of_the_same_publication() {
+    let (fixture, publication) = queue_review_before_restart().await;
+    let tracker = fixture.tracker.clone();
+    let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
+        outcome: ReviewOutcome::Ready,
+        ci: None,
+    }])));
+    let (fixture, dashboard) = fixture
+        .reboot(
+            |workflow| workflow.settings.github_publish = Some(publication),
+            Some(FakeReview {
+                tracker,
+                checks: checks.clone(),
+                base_syncs: Arc::new(Mutex::new(0)),
+            }),
+        )
+        .await;
+    step(0).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "ci_waiting");
+    step(29_000).await;
+    assert_eq!(checks.lock().unwrap().len(), 1);
+    step(1_100).await;
+    assert!(checks.lock().unwrap().is_empty());
+    assert!(fixture.launches.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_discards_publication_context_when_review_configuration_changes() {
+    let (fixture, mut publication) = queue_review_before_restart().await;
+    edit_recovery(&fixture, |state| {
+        state["retries"][0]["due_at"] = json!("2020-01-01T00:00:00Z");
+    });
+    publication.review.as_mut().unwrap().workflow = "other.yml".into();
+    let (mut fixture, dashboard) = fixture
+        .reboot(
+            |workflow| workflow.settings.github_publish = Some(publication),
+            None,
+        )
+        .await;
+    let launch = fixture.launch().await;
+    assert!(
+        launch
+            .run
+            .prompt
+            .contains("Reprends la tentative à partir de la copie existante.")
+    );
+    assert!(
+        !launch
+            .run
+            .prompt
+            .contains("appelle github_handoff directement")
+    );
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(
+        state["running"][0]["resume_reason"],
+        "review_configuration_changed"
+    );
+    launch.finish.send(Outcome::Permanent("fixture")).unwrap();
     fixture.stop().await;
 }

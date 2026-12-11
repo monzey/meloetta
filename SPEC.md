@@ -808,6 +808,17 @@ suspended, use the earliest announced reset or scheduled recheck. The
 orchestrator refreshes the issue before starting the replacement. Ordinary
 failure retries continue to use the backoff formula above.
 
+Meloetta saves retry deadlines, interrupted attempts, review context, and
+per-agent quota deadlines as absolute times and recovery records in a private
+file associated with the workflow path and workspace root. At startup it
+restores unexpired quotas before dispatch and refreshes saved tickets in the
+current tracker scope before rearming their retries. A transient refresh error
+keeps the ticket claimed until revalidation. Future retries retain their
+deadline. Overdue retries follow the regular scheduler. A new attempt uses the
+existing workspace and adapter rules. A compatible review check resumes with
+its saved pull request and commit. Workers from the previous process occupy no
+running slots. Recovery logs identify restored and ignored records.
+
 Retry handling behavior:
 
 1. Refresh the specific issue with `fetch_issues_by_ids([issue_id])`.
@@ -2142,6 +2153,9 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Retry queue entries include attempt, due time, identifier, and error
 - Explicit agent quota exhaustion switches to an available agent in the same workspace or waits
   for the next compatible agent. Publication recovery preserves the existing pull request and CI gate.
+- Restart recovery preserves future and overdue retries and restores agent quota deadlines before
+  dispatch. It revalidates the tracker scope, routing, and review context, and recovers valid records
+  from an incomplete snapshot.
 - Stall detection kills stalled sessions and schedules retry
 - Slot exhaustion requeues retries with explicit error reason
 - If a snapshot API is implemented, it returns running rows, retry rows, token totals, and rate
@@ -2246,7 +2260,8 @@ Use the same validation profiles as Section 17:
   exposes the baseline endpoints/error semantics in Section 13.7 if shipped.
 - Provider-native agent tools, when shipped, execute through the app-server session using
   host-side configured adapter auth without passing tracker secrets to the child.
-- TODO: Persist retry queue and session metadata across process restarts.
+- Meloetta persists retry deadlines, quota suspensions, and attempt recovery context across process
+  restarts as described in Section 8.4.
 - TODO: Make observability settings configurable in workflow front matter without prescribing UI
   implementation details.
 - TODO: Extract common semantic helper tools only after multiple adapters demonstrate real

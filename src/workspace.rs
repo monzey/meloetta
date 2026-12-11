@@ -535,6 +535,10 @@ impl Workspaces {
             .await;
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn path(&self, ticket: &Ticket) -> PathBuf {
         self.root.join(key(&ticket.identifier))
     }

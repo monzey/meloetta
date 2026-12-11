@@ -1,6 +1,6 @@
 use crate::tracker::Ticket;
 use crate::workflow::AgentKind;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -84,7 +84,7 @@ pub struct ReviewObservation {
     pub ci: Option<CiObservation>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReviewTarget {
     pub number: u64,
     pub pull_url: String,

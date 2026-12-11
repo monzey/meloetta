@@ -37,14 +37,14 @@ pub struct ServerSettings {
     pub port: Option<u16>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubPublishSettings {
     pub base: String,
     pub review: Option<GitHubReviewSettings>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubReviewSettings {
     pub label: String,

@@ -270,6 +270,10 @@ impl GitHub {
 }
 
 impl Tracker for GitHub {
+    fn can_refresh(&self, ticket: &Ticket) -> bool {
+        publish::ticket_number(ticket).is_ok()
+    }
+
     async fn issues_by_states(
         &self,
         states: &[String],

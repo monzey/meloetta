@@ -81,15 +81,15 @@ impl Totals {
 struct Stamp {
     event: &'static str,
     at: String,
-    reason: Option<&'static str>,
+    reason: Option<String>,
 }
 
 impl Stamp {
-    fn new(event: &'static str, reason: Option<&'static str>) -> Self {
+    fn new(event: &'static str, reason: Option<&str>) -> Self {
         Self {
             event,
             at: date(OffsetDateTime::now_utc()),
-            reason,
+            reason: reason.map(str::to_owned),
         }
     }
 }
@@ -151,7 +151,7 @@ pub(crate) struct Active {
     pub issue_id: String,
     pub agent_kind: AgentKind,
     pub resumed_from: Option<AgentKind>,
-    pub resume_reason: Option<&'static str>,
+    pub resume_reason: Option<String>,
     pub quota_retry_at: Option<String>,
     pub attempt: u32,
     pub turn_count: u64,
@@ -168,7 +168,7 @@ pub(crate) struct Retry {
     pub attempt: u32,
     pub due: Instant,
     pub due_at: String,
-    pub reason: &'static str,
+    pub reason: String,
     pub agent_kind: Option<AgentKind>,
 }
 
@@ -196,7 +196,7 @@ struct RetryRow<'a> {
     attempt: u32,
     due_at: &'a str,
     delay_ms: u64,
-    reason: &'static str,
+    reason: &'a str,
     agent_kind: Option<AgentKind>,
 }
 
@@ -258,7 +258,7 @@ impl Dashboard {
         &mut self,
         ticket: &Ticket,
         event: &'static str,
-        reason: Option<&'static str>,
+        reason: Option<&str>,
         result: bool,
     ) {
         let step = lifecycle_step(event, reason);
@@ -269,7 +269,7 @@ impl Dashboard {
         &mut self,
         ticket: &Ticket,
         event: &'static str,
-        reason: Option<&'static str>,
+        reason: Option<&str>,
         result: bool,
         step: Option<ActivityStep>,
     ) {
@@ -414,7 +414,7 @@ fn agent_label(kind: AgentKind) -> &'static str {
     }
 }
 
-fn lifecycle_step(event: &'static str, reason: Option<&'static str>) -> Option<ActivityStep> {
+fn lifecycle_step(event: &'static str, reason: Option<&str>) -> Option<ActivityStep> {
     let (base, status) = match event {
         "attempt_launched" => ("Tentative lancée", ActivityStatus::Running),
         "turn_started" => ("Tour démarré", ActivityStatus::Running),
@@ -498,7 +498,7 @@ impl Projection {
             attempt: retry.attempt,
             due_at: &retry.due_at,
             delay_ms: retry.due.saturating_duration_since(now).as_millis() as u64,
-            reason: retry.reason,
+            reason: &retry.reason,
             agent_kind: retry.agent_kind,
         }
     }
