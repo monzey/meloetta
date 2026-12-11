@@ -377,7 +377,8 @@ impl Workflow {
     }
 
     pub(crate) fn read(path: &Path) -> Result<String, String> {
-        fs::read_to_string(path).map_err(|error| format!("cannot read workflow: {error}"))
+        fs::read_to_string(path)
+            .map_err(|error| format!("cannot read workflow '{}': {error}", path.display()))
     }
 
     pub(crate) fn parse_at(path: &Path, content: &str) -> Result<Self, String> {

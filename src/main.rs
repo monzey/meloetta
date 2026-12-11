@@ -34,6 +34,8 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
+const USAGE: &str = "Usage: meloetta [<workflow-path> | --workflow <path>] [--port <0..65535>]";
+
 struct Args {
     workflow: PathBuf,
     port: Option<u16>,
@@ -42,14 +44,10 @@ struct Args {
 fn args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
     let mut workflow = None;
     let mut port = None;
-    while let Some(flag) = args.next() {
-        match flag.to_str() {
+    while let Some(argument) = args.next() {
+        let (path, positional) = match argument.to_str() {
             Some("--help" | "-h") => return Ok(None),
-            Some("--workflow") if workflow.is_none() => {
-                workflow = Some(PathBuf::from(
-                    args.next().ok_or("expected --workflow <path>")?,
-                ));
-            }
+            Some("--workflow") => (args.next().ok_or("expected --workflow <path>")?, false),
             Some("--port") if port.is_none() => {
                 port = Some(
                     args.next()
@@ -58,12 +56,22 @@ fn args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String
                         .and_then(|value| value.parse::<u16>().ok())
                         .ok_or("expected --port <0..65535>")?,
                 );
+                continue;
             }
-            _ => return Err("Usage: meloetta [--workflow <path>] [--port <0..65535>]".into()),
+            _ if !argument.as_encoded_bytes().starts_with(b"-") => (argument, true),
+            _ => return Err(USAGE.into()),
+        };
+        if let Some((_, previous_positional)) = workflow {
+            return Err(if positional == previous_positional {
+                "multiple workflow paths provided".into()
+            } else {
+                "cannot combine a positional workflow path with --workflow".into()
+            });
         }
+        workflow = Some((PathBuf::from(path), positional));
     }
     Ok(Some(Args {
-        workflow: workflow.unwrap_or_else(|| "WORKFLOW.md".into()),
+        workflow: workflow.map_or_else(|| "WORKFLOW.md".into(), |(path, _)| path),
         port,
     }))
 }
@@ -305,7 +313,10 @@ async fn run() -> Result<(), String> {
         };
     }
     let Some(args) = args(command_line)? else {
-        println!("Usage: meloetta [--workflow <path>] [--port <0..65535>]");
+        println!(
+            "{USAGE}\n\nWithout a workflow path, meloetta uses ./WORKFLOW.md.\n\
+             --port may appear before or after either form."
+        );
         return Ok(());
     };
     let mut orchestrator = Orchestrator::from_workflow(args.workflow, configure)?;
@@ -354,15 +365,14 @@ mod tests {
 
     #[test]
     fn ephemeral_cli_port_overrides_workflow_port() {
-        let parsed = args(
-            ["--port", "0", "--workflow", "alternate.md"]
-                .map(OsString::from)
-                .into_iter(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(parsed.workflow, PathBuf::from("alternate.md"));
-        assert_eq!(parsed.port.or(Some(4321)), Some(0));
+        for arguments in [
+            &["--port", "0", "--workflow", "alternate.md"][..],
+            &["alternate.md", "--port", "0"][..],
+        ] {
+            let parsed = args(arguments.iter().map(OsString::from)).unwrap().unwrap();
+            assert_eq!(parsed.workflow, PathBuf::from("alternate.md"));
+            assert_eq!(parsed.port.or(Some(4321)), Some(0));
+        }
         for port in ["-1", "65536", "bad"] {
             assert!(args(["--port", port].map(OsString::from).into_iter()).is_err());
         }
