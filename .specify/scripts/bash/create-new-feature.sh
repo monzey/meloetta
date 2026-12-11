@@ -7,6 +7,7 @@ DRY_RUN=false
 ALLOW_EXISTING=false
 SHORT_NAME=""
 BRANCH_NUMBER=""
+ISSUE=""
 USE_TIMESTAMP=false
 NUMBER_EXPLICIT=false
 ARGS=()
@@ -53,17 +54,26 @@ while [ $i -le $# ]; do
                 NUMBER_EXPLICIT=true
             fi
             ;;
+        --issue)
+            i=$((i + 1))
+            if [ "$i" -gt "$#" ] || [[ -z "${!i}" || "${!i}" == --* ]]; then
+                echo 'Error: --issue requires an identifier such as GH-49' >&2
+                exit 1
+            fi
+            ISSUE="${!i}"
+            ;;
         --timestamp)
             USE_TIMESTAMP=true
             ;;
         --help|-h)
-            echo "Usage: $0 [--json] [--dry-run] [--allow-existing-branch] [--short-name <name>] [--number N] [--timestamp] <feature_description>"
+            echo "Usage: $0 [--json] [--dry-run] [--allow-existing-branch] [--short-name <name>] [--issue GH-N | --number N | --timestamp] <feature_description>"
             echo ""
             echo "Options:"
             echo "  --json              Output in JSON format"
             echo "  --dry-run           Compute feature name and paths without creating directories or files"
             echo "  --allow-existing-branch  Reuse an existing feature directory if it already exists"
             echo "  --short-name <name> Provide a custom short name (2-4 words) for the feature"
+            echo "  --issue GH-N        Create or reuse specs/GH-N-<name> (defaults to the Meloetta branch's issue)"
             echo "  --number N          Prefer a feature number (auto-corrected if its specs prefix exists)"
             echo "  --timestamp         Use timestamp prefix (YYYYMMDD-HHMMSS) instead of sequential numbering"
             echo "  --help, -h          Show this help message"
@@ -83,7 +93,7 @@ done
 
 FEATURE_DESCRIPTION="${ARGS[*]}"
 if [ -z "$FEATURE_DESCRIPTION" ]; then
-    echo "Usage: $0 [--json] [--dry-run] [--allow-existing-branch] [--short-name <name>] [--number N] [--timestamp] <feature_description>" >&2
+    echo "Usage: $0 [--json] [--dry-run] [--allow-existing-branch] [--short-name <name>] [--issue GH-N | --number N | --timestamp] <feature_description>" >&2
     exit 1
 fi
 
@@ -144,6 +154,32 @@ spec_prefix_exists() {
     return 1
 }
 
+SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/common.sh"
+
+REPO_ROOT=$(get_repo_root) || exit 1
+cd "$REPO_ROOT"
+SPECS_DIR="$REPO_ROOT/specs"
+
+BRANCH_ISSUE=$(get_meloetta_issue "$REPO_ROOT")
+ISSUE="${ISSUE:-$BRANCH_ISSUE}"
+FEATURE_DIR=""
+if [ -n "$ISSUE" ]; then
+    if ! is_github_issue "$ISSUE"; then
+        echo "Error: --issue expects a GitHub identifier such as GH-49, got '$ISSUE'" >&2
+        exit 1
+    fi
+    if [[ -n "$BRANCH_ISSUE" && "$ISSUE" != "$BRANCH_ISSUE" ]]; then
+        echo "Error: --issue $ISSUE does not match branch meloetta/$BRANCH_ISSUE" >&2
+        exit 1
+    fi
+    if [[ "$NUMBER_EXPLICIT" == true || "$USE_TIMESTAMP" == true ]]; then
+        echo "Error: --issue cannot be combined with --number or --timestamp" >&2
+        exit 1
+    fi
+    FEATURE_DIR=$(find_issue_feature_dir "$REPO_ROOT" "$ISSUE") || exit 1
+fi
+
 # Function to clean and format a branch name
 #
 # Three details keep this consistent with the Python and PowerShell twins:
@@ -169,7 +205,7 @@ done
 
 if [ -z "$UNICODE_LOCALE" ]; then
     UNICODE_LOCALE=C
-    if printf '%s' "${SHORT_NAME:-$FEATURE_DESCRIPTION}" | contains_non_ascii; then
+    if [ -z "$FEATURE_DIR" ] && printf '%s' "${SHORT_NAME:-$FEATURE_DESCRIPTION}" | contains_non_ascii; then
         if [ -n "${LC_ALL:-}" ]; then
             echo "Error: A UTF-8 locale is required to create a Unicode feature name; LC_ALL=$LC_ALL is not usable" >&2
         else
@@ -268,19 +304,6 @@ shell_quote() {
     fi
 }
 
-# Resolve repository root using common.sh functions which prioritize .specify
-SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/common.sh"
-
-REPO_ROOT=$(get_repo_root) || exit 1
-
-cd "$REPO_ROOT"
-
-SPECS_DIR="$REPO_ROOT/specs"
-if [ "$DRY_RUN" != true ]; then
-    mkdir -p "$SPECS_DIR"
-fi
-
 # Function to generate branch name with stop word filtering and length filtering
 generate_branch_name() {
     local description="$1"
@@ -333,17 +356,21 @@ generate_branch_name() {
     fi
 }
 
-# Generate branch name
-if [ -n "$SHORT_NAME" ]; then
-    # Use provided short name, just clean it up
-    BRANCH_SUFFIX=$(clean_branch_name "$SHORT_NAME")
-else
-    # Generate from description with smart filtering
-    BRANCH_SUFFIX=$(generate_branch_name "$FEATURE_DESCRIPTION")
-fi
+# A ticket's existing directory is independent of the requested slug.
+if [ -z "$FEATURE_DIR" ]; then
+    if [ -n "$SHORT_NAME" ]; then
+        BRANCH_SUFFIX=$(clean_branch_name "$SHORT_NAME")
+    else
+        BRANCH_SUFFIX=$(generate_branch_name "$FEATURE_DESCRIPTION")
+    fi
 
-if [ -z "$BRANCH_SUFFIX" ]; then
-    echo "[specify] Warning: Feature name is empty after removing unsupported characters. Use --short-name with letters or digits (for example, user-auth)." >&2
+    if [ -z "$BRANCH_SUFFIX" ]; then
+        if [ -n "$ISSUE" ]; then
+            echo "Error: Use --short-name with letters or digits to name the feature directory for $ISSUE" >&2
+            exit 1
+        fi
+        echo "[specify] Warning: Feature name is empty after removing unsupported characters. Use --short-name with letters or digits (for example, user-auth)." >&2
+    fi
 fi
 
 # Warn if --number and --timestamp are both specified
@@ -352,10 +379,11 @@ if [ "$USE_TIMESTAMP" = true ] && [ -n "$BRANCH_NUMBER" ]; then
     BRANCH_NUMBER=""
 fi
 
-# Determine branch prefix
-if [ "$USE_TIMESTAMP" = true ]; then
+# Determine the feature number and directory prefix.
+if [ -n "$ISSUE" ]; then
+    FEATURE_NUM="${ISSUE#GH-}"
+elif [ "$USE_TIMESTAMP" = true ]; then
     FEATURE_NUM=$(date +%Y%m%d-%H%M%S)
-    BRANCH_NAME="${FEATURE_NUM}-${BRANCH_SUFFIX}"
 else
     if [ -n "$BRANCH_NUMBER" ] && [[ ! "$BRANCH_NUMBER" =~ ^[0-9]+$ ]]; then
         echo "Error: --number must be an unsigned integer, got '$BRANCH_NUMBER'" >&2
@@ -410,21 +438,25 @@ else
 
 fi
 
-# GitHub enforces a 244-byte limit on branch names
-# Validate and truncate if necessary
-ORIGINAL_BRANCH_NAME="${FEATURE_NUM}-${BRANCH_SUFFIX}"
-BRANCH_NAME=$(fit_branch_name "$FEATURE_NUM" "$BRANCH_SUFFIX")
-if [ "$BRANCH_NAME" != "$ORIGINAL_BRANCH_NAME" ]; then
-    >&2 echo "[specify] Warning: Branch name exceeded GitHub's 244-byte limit"
-    >&2 echo "[specify] Original: $ORIGINAL_BRANCH_NAME ($(branch_byte_count "$ORIGINAL_BRANCH_NAME") bytes)"
-    >&2 echo "[specify] Truncated to: $BRANCH_NAME ($(branch_byte_count "$BRANCH_NAME") bytes)"
+# Keep the existing name on resume. Fit new names to the existing byte limit.
+if [ -n "$FEATURE_DIR" ]; then
+    BRANCH_NAME="${FEATURE_DIR##*/}"
+else
+    FEATURE_PREFIX="${ISSUE:-$FEATURE_NUM}"
+    ORIGINAL_BRANCH_NAME="${FEATURE_PREFIX}-${BRANCH_SUFFIX}"
+    BRANCH_NAME=$(fit_branch_name "$FEATURE_PREFIX" "$BRANCH_SUFFIX")
+    if [ "$BRANCH_NAME" != "$ORIGINAL_BRANCH_NAME" ]; then
+        >&2 echo "[specify] Warning: Branch name exceeded GitHub's 244-byte limit"
+        >&2 echo "[specify] Original: $ORIGINAL_BRANCH_NAME ($(branch_byte_count "$ORIGINAL_BRANCH_NAME") bytes)"
+        >&2 echo "[specify] Truncated to: $BRANCH_NAME ($(branch_byte_count "$BRANCH_NAME") bytes)"
+    fi
 fi
 
 FEATURE_DIR="$SPECS_DIR/$BRANCH_NAME"
 SPEC_FILE="$FEATURE_DIR/spec.md"
 
 if [ "$DRY_RUN" != true ]; then
-    if [ -d "$FEATURE_DIR" ] && [ "$ALLOW_EXISTING" != true ]; then
+    if [[ -z "$ISSUE" && -d "$FEATURE_DIR" && "$ALLOW_EXISTING" != true ]]; then
         if [ "$USE_TIMESTAMP" = true ]; then
             >&2 echo "Error: Feature directory '$FEATURE_DIR' already exists. Rerun to get a new timestamp or use a different --short-name."
         else
@@ -445,6 +477,10 @@ if [ "$DRY_RUN" != true ]; then
             resolve_status=$?
             if [ "$resolve_status" -ne 1 ]; then
                 exit "$resolve_status"
+            fi
+            if [ -n "$ISSUE" ]; then
+                echo "Error: Spec template not found for $ISSUE" >&2
+                exit 1
             fi
         fi
     fi
