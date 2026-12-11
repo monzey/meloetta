@@ -2,7 +2,10 @@ use super::{
     BRANCH_NAMESPACE, Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha,
 };
 use crate::{
-    agent::{CiObservation, CiStatus, ReviewCheck, ReviewObservation, ReviewOutcome, ReviewTarget},
+    agent::{
+        CiObservation, CiStatus, MergeConflict, ReviewCheck, ReviewObservation, ReviewOutcome,
+        ReviewTarget,
+    },
     tracker::{Ticket, normalized},
 };
 use reqwest::{Method, Url};
@@ -99,11 +102,14 @@ impl Publisher {
             pull_url: self.pull_url(number),
             commit: commit.into(),
         };
-        self.published_pull(&target, &branch)
+        let pull = self
+            .published_pull(&target, &branch)
             .await
             .map_err(|(_, reason)| reason)?;
         observe(target.observation(true, None));
         track(target.clone());
+        self.check_mergeability(&pull)
+            .map_err(|(_, reason)| reason)?;
         self.advance_review(ticket, issue, &branch, &target, |ci| {
             observe(target.observation(true, Some(ci)));
         })
@@ -135,7 +141,8 @@ impl Publisher {
                 return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
             }
             let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
-            self.published_pull(target, &branch).await?;
+            let pull = self.published_pull(target, &branch).await?;
+            self.check_mergeability(&pull)?;
             self.advance_review(ticket, issue, &branch, target, |observation| {
                 ci = Some(observation);
             })
@@ -145,13 +152,43 @@ impl Publisher {
         let outcome = match result {
             Ok(()) => ReviewOutcome::Ready,
             Err((outcome, reason)) => {
-                if outcome != ReviewOutcome::Waiting {
+                if !matches!(
+                    outcome,
+                    ReviewOutcome::Waiting | ReviewOutcome::Conflicting(_)
+                ) {
                     tracing::warn!(event = "review_follow_up", issue_id = %ticket.id, commit = %target.commit, ?outcome, %reason);
                 }
                 outcome
             }
         };
         ReviewCheck { ci, outcome }
+    }
+
+    fn check_mergeability(&self, pull: &Value) -> Result<(), ReviewError> {
+        let state = pull["mergeable_state"].as_str();
+        if pull["mergeable"].is_null() || state == Some("unknown") {
+            return Err((
+                ReviewOutcome::Waiting,
+                "read_pr: GitHub is still computing mergeability".into(),
+            ));
+        }
+        if pull["mergeable"] == false || state == Some("dirty") {
+            let base_sha = pull["base"]["sha"]
+                .as_str()
+                .filter(|sha| valid_sha(sha))
+                .ok_or((
+                    ReviewOutcome::Unavailable,
+                    "read_pr: missing or invalid pull request base SHA".into(),
+                ))?;
+            return Err((
+                ReviewOutcome::Conflicting(MergeConflict {
+                    base: self.base.clone(),
+                    base_sha: base_sha.into(),
+                }),
+                format!("read_pr: merge conflict with {} ({base_sha})", self.base),
+            ));
+        }
+        Ok(())
     }
 
     async fn advance_review(

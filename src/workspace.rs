@@ -494,6 +494,10 @@ impl Workspaces {
         Ok(())
     }
 
+    pub(crate) fn verify_owner(&self, ticket: &Ticket) -> io::Result<()> {
+        self.ownership(&self.path(ticket), ticket)
+    }
+
     pub(crate) fn locally_handed_off(&self, ticket: &Ticket) -> io::Result<bool> {
         let path = self.path(ticket);
         let marker = path.join(LOCAL_HANDOFF);

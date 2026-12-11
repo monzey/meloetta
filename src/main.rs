@@ -10,7 +10,7 @@ use meloetta::{
         grok::Grok,
         publication::request_publication,
     },
-    agent::{Agent, ReviewCheck, ReviewTarget, Run, SessionEvent},
+    agent::{Agent, MergeConflict, ReviewCheck, ReviewTarget, Run, SessionEvent},
     dashboard,
     orchestrator::Orchestrator,
     tracker::Ticket,
@@ -119,6 +119,19 @@ impl Agent for WorkflowAgents {
             .as_deref()
             .filter(|publisher| publisher.review_enabled())?;
         Some(publisher.follow_review(ticket, cwd, target).await)
+    }
+
+    async fn sync_review_base(
+        &self,
+        cwd: &Path,
+        conflict: &MergeConflict,
+    ) -> Result<String, String> {
+        let publisher = self
+            .publisher
+            .as_deref()
+            .filter(|publisher| publisher.review_enabled())
+            .ok_or("base synchronization is unavailable")?;
+        publisher.sync_review_base(cwd, conflict).await
     }
 
     fn run(

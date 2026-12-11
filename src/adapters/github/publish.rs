@@ -1,5 +1,5 @@
 use super::{http_client, rate_limit_delay};
-use crate::{tracker::Ticket, workflow::GitHubReviewSettings};
+use crate::{agent::MergeConflict, tracker::Ticket, workflow::GitHubReviewSettings};
 use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -571,23 +571,10 @@ impl Publisher {
     }
 
     async fn push(&self, cwd: &Path, commit: &str, branch: &str) -> Result<(), String> {
-        let staging =
-            tempfile::tempdir().map_err(|_| "workspace: cannot create isolated Git directory")?;
-        let dir = staging
-            .path()
-            .canonicalize()
-            .map_err(|_| "workspace: cannot resolve isolated Git directory")?;
-        if dir.starts_with(cwd) {
-            return Err("workspace: isolated Git directory is inside the ticket copy".into());
-        }
-        // Only the isolated repository can see the push credential.
+        let staging = isolated_git(cwd).await?;
+        let dir = staging.path();
         git_status(
-            git(&dir).args(["init", "--bare", "--template="]),
-            "workspace: cannot initialize isolated Git directory",
-        )
-        .await?;
-        git_status(
-            git(&dir)
+            git(dir)
                 .args([
                     "fetch",
                     "--no-tags",
@@ -600,7 +587,73 @@ impl Publisher {
             "workspace: cannot copy the validated commit into the isolated repository",
         )
         .await?;
-        let mut command = git(&dir);
+        git_status(
+            self.authenticated_git(dir)
+                .args(["push", "--no-verify", "--no-follow-tags", "--"])
+                .arg(&self.remote)
+                .arg(format!("{commit}:refs/heads/{branch}")),
+            "push: Git rejected the update or the transport failed",
+        )
+        .await
+    }
+
+    pub async fn sync_review_base(
+        &self,
+        cwd: &Path,
+        conflict: &MergeConflict,
+    ) -> Result<String, String> {
+        if conflict.base != self.base || !valid_sha(&conflict.base_sha) {
+            return Err("fetch_base: invalid pull request base".into());
+        }
+        let staging = isolated_git(cwd).await?;
+        let dir = staging.path();
+        let base = format!("refs/heads/{}", self.base);
+        git_status(
+            self.authenticated_git(dir)
+                .args([
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-auto-gc",
+                    "--",
+                ])
+                .arg(&self.remote)
+                .arg(format!("{base}:{base}")),
+            "fetch_base: Git could not retrieve the remote base branch",
+        )
+        .await?;
+        git_status(
+            git(dir).args(["merge-base", "--is-ancestor", &conflict.base_sha, &base]),
+            "fetch_base: remote base no longer contains the observed commit",
+        )
+        .await?;
+
+        require_git_directory(cwd)?;
+        let local = format!("refs/remotes/meloetta/{}", self.base);
+        // The ticket repository only participates in the local, unauthenticated transfer.
+        git_status(
+            git(cwd)
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args([
+                    "--git-dir=.git",
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-auto-gc",
+                    "--refmap=",
+                    "--",
+                ])
+                .arg(dir)
+                .arg(format!("+{base}:{local}")),
+            "fetch_base: cannot import the base branch into the ticket copy",
+        )
+        .await?;
+        Ok(local)
+    }
+
+    fn authenticated_git(&self, dir: &Path) -> Command {
+        let mut command = git(dir);
         command
             .args([
                 "-c",
@@ -611,20 +664,27 @@ impl Publisher {
                 "http.lowSpeedTime=10",
                 "-c",
                 GIT_CREDENTIAL_HELPER,
-                "push",
-                "--no-verify",
-                "--no-follow-tags",
-                "--",
             ])
-            .arg(&self.remote)
-            .arg(format!("{commit}:refs/heads/{branch}"))
             .env(GIT_CREDENTIAL_ENV, &*self.token);
-        git_status(
-            &mut command,
-            "push: Git rejected the update or the transport failed",
-        )
-        .await
+        command
     }
+}
+
+async fn isolated_git(cwd: &Path) -> Result<tempfile::TempDir, String> {
+    let parent = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|_| "workspace: cannot resolve isolated Git directory")?;
+    let staging = tempfile::tempdir_in(parent)
+        .map_err(|_| "workspace: cannot create isolated Git directory")?;
+    if staging.path().starts_with(cwd) {
+        return Err("workspace: isolated Git directory is inside the ticket copy".into());
+    }
+    git_status(
+        git(staging.path()).args(["init", "--bare", "--template="]),
+        "workspace: cannot initialize isolated Git directory",
+    )
+    .await?;
+    Ok(staging)
 }
 
 fn ticket_number(ticket: &Ticket) -> Result<u64, String> {
@@ -664,11 +724,16 @@ fn git(cwd: &Path) -> Command {
     command
 }
 
-async fn git_head(cwd: &Path) -> Result<String, String> {
-    let mut command = git(cwd);
+fn require_git_directory(cwd: &Path) -> Result<(), String> {
     if !std::fs::symlink_metadata(cwd.join(".git")).is_ok_and(|meta| meta.is_dir()) {
         return Err("workspace: expected the ticket Git directory".into());
     }
+    Ok(())
+}
+
+async fn git_head(cwd: &Path) -> Result<String, String> {
+    require_git_directory(cwd)?;
+    let mut command = git(cwd);
     let output = timeout(
         Duration::from_secs(10),
         command

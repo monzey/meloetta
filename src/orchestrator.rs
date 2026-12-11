@@ -1,5 +1,7 @@
 use crate::{
-    agent::{Agent, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage},
+    agent::{
+        Agent, MergeConflict, Outcome, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
+    },
     dashboard::{self, Dashboard, DashboardState, Totals},
     tracker::{Ticket, Tracker},
     workflow::{AgentKind, GitHubPublishSettings, Workflow},
@@ -19,6 +21,7 @@ use tokio::{
 };
 
 const CI_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const PR_MERGE_CONFLICT: &str = "pr_merge_conflict";
 
 struct Running<T> {
     key: u64,
@@ -28,7 +31,7 @@ struct Running<T> {
     path: PathBuf,
     workspaces: Workspaces,
     resume: Option<Resume>,
-    ci_failure: Option<CiFailure>,
+    review_recovery: Option<ReviewRecovery>,
     publication_started: bool,
     publication_settings: Option<GitHubPublishSettings>,
     review_target: Option<ReviewTarget>,
@@ -89,12 +92,12 @@ struct Resume {
 struct RetryContext {
     workspaces: Workspaces,
     resume: Option<Resume>,
-    ci_failure: Option<CiFailure>,
+    review_recovery: Option<ReviewRecovery>,
 }
 
-struct CiFailure {
-    commit: String,
-    run_url: String,
+enum ReviewRecovery {
+    FailedCi { commit: String, run_url: String },
+    MergeConflict { base_ref: String },
 }
 
 struct ReviewWait {
@@ -289,11 +292,26 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         if retry.reason == "agent_quota_wait" {
                             retry.due = Instant::now();
                         }
-                        if publication_changed && let Some(review) = retry.review.take() {
+                        if publication_changed {
+                            let review = retry.review.take();
+                            let resolving = matches!(
+                                retry.context.review_recovery,
+                                Some(ReviewRecovery::MergeConflict { .. })
+                            );
+                            if review.is_none() && !resolving {
+                                continue;
+                            }
+                            if resolving {
+                                retry.context.review_recovery = None;
+                            }
                             retry.reason = "review_configuration_changed";
                             if let Some(dashboard) = &mut self.dashboard {
-                                dashboard
-                                    .observe(&retry.ticket, review.target.observation(false, None));
+                                if let Some(review) = review {
+                                    dashboard.observe(
+                                        &retry.ticket,
+                                        review.target.observation(false, None),
+                                    );
+                                }
                                 dashboard.record(
                                     &retry.ticket,
                                     "retry_scheduled",
@@ -486,7 +504,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     let context = RetryContext {
                         workspaces: self.workspaces.clone(),
                         resume: None,
-                        ci_failure: None,
+                        review_recovery: None,
                     };
                     if self.dispatch(ticket, 0, context).await {
                         break;
@@ -626,11 +644,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 ?agent_kind, reason = resume.reason,
                 quota_retry_at = self.quota.get(&resume.from).map(|quota| quota.due_at.as_str()));
         }
-        if let Some(failure) = &context.ci_failure {
-            prompt.push_str(&format!(
-                "\n\nLa CI a échoué pour le SHA {}. Run GitHub Actions : {}. Reproduis les vérifications disponibles et corrige la cause avant de publier ou de demander la remise en revue.",
-                failure.commit, failure.run_url
-            ));
+        match &context.review_recovery {
+            Some(ReviewRecovery::FailedCi { commit, run_url }) => prompt.push_str(&format!(
+                "\n\nLa CI a échoué pour le SHA {commit}. Run GitHub Actions : {run_url}. Reproduis les vérifications disponibles et corrige la cause avant de publier ou de demander la remise en revue."
+            )),
+            Some(ReviewRecovery::MergeConflict { base_ref }) => prompt.push_str(&format!(
+                "\n\nLa PR est en conflit avec sa branche de base. Si la fusion reste à faire, fusionne la référence locale `{base_ref}` dans cette copie avec `git merge`, sans rebase. Résous les conflits en préservant les évolutions des deux côtés et termine le commit de fusion pour permettre un push en fast-forward. Exécute les vérifications du workflow, puis republie sur la même PR avec github_publish et appelle github_handoff."
+            )),
+            None => {}
         }
         self.next_key += 1;
         let key = self.next_key;
@@ -669,7 +690,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             path,
             workspaces: workspace.clone(),
             resume: context.resume,
-            ci_failure: context.ci_failure,
+            review_recovery: context.review_recovery,
             publication_started: false,
             publication_settings: self.workflow.settings.github_publish.clone(),
             review_target: None,
@@ -927,8 +948,16 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 let mut context = RetryContext {
                     workspaces: run.workspaces,
                     resume: run.resume,
-                    ci_failure: run.ci_failure,
+                    review_recovery: run.review_recovery,
                 };
+                if run.publication_settings != self.workflow.settings.github_publish
+                    && matches!(
+                        context.review_recovery,
+                        Some(ReviewRecovery::MergeConflict { .. })
+                    )
+                {
+                    context.review_recovery = None;
+                }
                 if run.publication_started {
                     context
                         .resume
@@ -940,7 +969,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         .publication_only = true;
                 }
                 if let Some(target) = review_target {
-                    context.ci_failure = None;
+                    context.review_recovery = None;
                     let delay = self.backoff(attempt).max(CI_POLL_INTERVAL);
                     let mut retry = Retry::new(run.ticket, context, attempt, delay, "ci_waiting");
                     retry.review = Some(ReviewWait {
@@ -1124,13 +1153,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         self.running.is_none() || retry.reason != "agent_quota_wait"
     }
 
-    fn requeue_review(&mut self, retry: Retry, mut review: ReviewWait, unavailable: bool) {
-        let (delay, reason) = if unavailable {
+    fn requeue_review(
+        &mut self,
+        retry: Retry,
+        mut review: ReviewWait,
+        failure: Option<&'static str>,
+    ) {
+        let (delay, reason) = if let Some(reason) = failure {
             review.errors = review.errors.saturating_add(1);
-            (
-                self.backoff(review.errors).max(CI_POLL_INTERVAL),
-                "ci_check_unavailable",
-            )
+            (self.backoff(review.errors).max(CI_POLL_INTERVAL), reason)
         } else {
             review.errors = 0;
             (CI_POLL_INTERVAL, "ci_waiting")
@@ -1159,7 +1190,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 .ci
                 .as_ref()
                 .and_then(|ci| ci.run_url.clone())
-                .map(|run_url| CiFailure {
+                .map(|run_url| ReviewRecovery::FailedCi {
                     commit: target.commit.clone(),
                     run_url,
                 })
@@ -1168,7 +1199,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         let awaiting_review = matches!(
             check.outcome,
-            ReviewOutcome::Waiting | ReviewOutcome::Failed | ReviewOutcome::Unavailable
+            ReviewOutcome::Waiting
+                | ReviewOutcome::Failed
+                | ReviewOutcome::Unavailable
+                | ReviewOutcome::Conflicting(_)
         );
         if let Some(dashboard) = &mut self.dashboard
             && (check.ci.is_some() || !awaiting_review)
@@ -1177,7 +1211,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
         let reason = match check.outcome {
             ReviewOutcome::Waiting | ReviewOutcome::Unavailable => {
-                self.requeue_review(retry, review, check.outcome == ReviewOutcome::Unavailable);
+                let failure =
+                    (check.outcome == ReviewOutcome::Unavailable).then_some("ci_check_unavailable");
+                self.requeue_review(retry, review, failure);
+                return;
+            }
+            ReviewOutcome::Conflicting(conflict) => {
+                self.recover_merge_conflict(retry, review, &path, &conflict)
+                    .await;
                 return;
             }
             ReviewOutcome::Ready => {
@@ -1211,7 +1252,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if let Some(dashboard) = &mut self.dashboard {
             dashboard.record(&retry.ticket, "retryable_failure", Some(reason), true);
         }
-        retry.context.ci_failure = failure;
+        retry.context.review_recovery = failure;
         if let Some(resume) = &mut retry.context.resume {
             resume.reason = reason;
         }
@@ -1223,6 +1264,48 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             reason,
             None,
         );
+    }
+
+    async fn recover_merge_conflict(
+        &mut self,
+        mut retry: Retry,
+        review: ReviewWait,
+        path: &std::path::Path,
+        conflict: &MergeConflict,
+    ) {
+        tracing::warn!(event = PR_MERGE_CONFLICT, issue_id = %retry.ticket.id,
+            issue_identifier = %retry.ticket.identifier, commit = %review.target.commit,
+            base = %conflict.base, base_sha = %conflict.base_sha);
+        if retry.reason != PR_MERGE_CONFLICT
+            && let Some(dashboard) = &mut self.dashboard
+        {
+            dashboard.record(&retry.ticket, PR_MERGE_CONFLICT, None, true);
+        }
+        let synced = match retry.context.workspaces.verify_owner(&retry.ticket) {
+            Ok(()) => self.agent.sync_review_base(path, conflict).await,
+            Err(error) => Err(format!("workspace: {error}")),
+        };
+        match synced {
+            Ok(base_ref) => {
+                retry.context.review_recovery = Some(ReviewRecovery::MergeConflict { base_ref });
+                if let Some(resume) = &mut retry.context.resume {
+                    resume.reason = PR_MERGE_CONFLICT;
+                    resume.publication_only = false;
+                }
+                self.queue(
+                    retry.ticket,
+                    retry.context,
+                    retry.attempt,
+                    self.backoff(retry.attempt),
+                    PR_MERGE_CONFLICT,
+                    None,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(event = "review_base_sync_failed", issue_id = %retry.ticket.id, %error);
+                self.requeue_review(retry, review, Some(PR_MERGE_CONFLICT));
+            }
+        }
     }
 
     async fn retry_due(&mut self) {
@@ -1296,7 +1379,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Err(reason) => {
                 tracing::warn!(event = "refresh_failed", issue_id = %retry.ticket.id, %reason);
                 if let Some(review) = retry.review.take() {
-                    self.requeue_review(retry, review, true);
+                    self.requeue_review(retry, review, Some("ci_check_unavailable"));
                     return;
                 }
                 self.queue(
