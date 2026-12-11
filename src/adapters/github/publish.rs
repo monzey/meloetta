@@ -733,7 +733,7 @@ async fn isolated_git_in(parent: &Path) -> Result<tempfile::TempDir, String> {
     Ok(staging)
 }
 
-fn ticket_number(ticket: &Ticket) -> Result<u64, String> {
+pub(super) fn ticket_number(ticket: &Ticket) -> Result<u64, String> {
     ticket
         .native_ref
         .as_ref()

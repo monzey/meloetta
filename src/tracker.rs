@@ -51,6 +51,11 @@ pub fn normalized(value: &str) -> String {
 }
 
 pub trait Tracker {
+    /// Validate the local identity needed to refresh a ticket restored from disk.
+    fn can_refresh(&self, _ticket: &Ticket) -> bool {
+        true
+    }
+
     fn issues_by_states(
         &self,
         states: &[String],

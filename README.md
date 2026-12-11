@@ -235,6 +235,26 @@ Avec la publication activée, chaque agent configuré peut reprendre la PR à
 l’aide des outils du workflow, sous réserve de la politique headless
 d’Antigravity ou de Grok. La CI exigée s’applique au SHA publié avant la remise en revue.
 
+## Reprendre après un redémarrage
+
+Meloetta conserve les relances, les tentatives interrompues, le suivi de CI et
+les suspensions de quota dans un fichier privé `.meloetta-recovery-*.json`
+sous `workspace.root`. Pour retrouver cet état, redémarre avec la même racine
+et le même chemin de workflow. Une seule instance utilise ce fichier.
+
+Au démarrage, Meloetta rétablit les suspensions avant tout lancement et vérifie
+les tickets enregistrés auprès du suivi courant. Une relance attend son
+échéance ou redevient éligible si elle est échue. La reprise utilise la copie
+existante pour lancer une nouvelle tentative via l’adaptateur. Lorsque la
+configuration de publication s’applique toujours, le suivi vérifie la même PR
+et le même commit.
+
+Les journaux `retry_restored` et `quota_restored` indiquent les échéances
+récupérées. `recovery_entry_ignored`, `recovery_review_discarded` et
+`recovery_refresh_failed` expliquent les entrées écartées et les validations
+reportées. Les erreurs de lecture ou d’écriture sont signalées par
+`recovery_read_failed` et `recovery_write_failed`.
+
 ## Consulter le tableau de bord local
 
 Lance `meloetta --port 8080` et ouvre `http://127.0.0.1:8080`. Tu peux aussi
