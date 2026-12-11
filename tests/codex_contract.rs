@@ -1,9 +1,18 @@
 use meloetta::{
-    adapters::codex::Codex,
+    adapters::{codex::Codex, github::publish::Publisher},
     agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    orchestrator::Orchestrator,
+    tracker::{Routing, Ticket, Tracker},
     workflow::CodexSettings,
+    workspace::Workspaces,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::{mpsc, watch};
 
 #[tokio::test]
@@ -267,4 +276,398 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
         summaries,
         vec!["Implémentation terminée avec succès.\nTests verts."]
     );
+}
+
+fn read_json_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn run_recorded_codex(
+    settings: CodexSettings,
+    cwd: &Path,
+    max_turns: u64,
+    with_publisher: bool,
+) -> (Outcome, Vec<Value>, Vec<Value>) {
+    let logs = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let mut agent = Codex::new(
+        CodexSettings {
+            command: format!("bash '{script}' record '{}'", logs.path().display()),
+            ..settings
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    );
+    if with_publisher {
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let publisher =
+            Publisher::new("test/project", "main", "write-token".into(), "read-token").unwrap();
+        agent = agent.with_publisher(publisher);
+    }
+    let (_stop, receiver) = watch::channel(false);
+    let (events, mut received) = mpsc::unbounded_channel();
+    let attempt = agent.run(
+        Run {
+            agent_kind: meloetta::workflow::AgentKind::Codex,
+            key: 1,
+            ticket: Default::default(),
+            cwd: cwd.to_path_buf(),
+            prompt: "fixture prompt".into(),
+            max_turns,
+        },
+        receiver,
+        events,
+    );
+    let (result, ()) = tokio::join!(attempt, async {
+        while let Some(event) = received.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    let thread_requests = read_json_lines(&logs.path().join("fixture-thread-requests"));
+    let turn_requests = read_json_lines(&logs.path().join("fixture-turn-requests"));
+    (result, thread_requests, turn_requests)
+}
+
+#[tokio::test]
+async fn default_and_overridden_codex_policies_are_sent_to_app_server() {
+    // Default hardened posture without github_publish.
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let (outcome, threads, turns) =
+        run_recorded_codex(CodexSettings::default(), &cwd, 1, false).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(threads.len(), 1);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(threads[0]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(threads[0]["params"]["sandbox"], json!("workspace-write"));
+    assert!(threads[0]["params"].get("dynamicTools").is_none());
+    assert_eq!(turns[0]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [cwd],
+            "networkAccess": false,
+            "excludeSlashTmp": true,
+            "excludeTmpdirEnvVar": true
+        })
+    );
+
+    // Default posture with github_publish preserves <cwd>/.git in writableRoots.
+    let pub_dir = tempfile::tempdir().unwrap();
+    let pub_cwd = pub_dir.path().canonicalize().unwrap();
+    let (outcome, threads, turns) =
+        run_recorded_codex(CodexSettings::default(), &pub_cwd, 1, true).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert!(threads[0]["params"]["dynamicTools"].is_array());
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [pub_cwd, pub_cwd.join(".git")],
+            "networkAccess": false,
+            "excludeSlashTmp": true,
+            "excludeTmpdirEnvVar": true
+        })
+    );
+
+    // Full pass-through override across multiple continuation turns.
+    let override_dir = tempfile::tempdir().unwrap();
+    let override_cwd = override_dir.path().canonicalize().unwrap();
+    let granular = json!({
+        "granular": {
+            "sandbox_approval": true,
+            "rules": false,
+            "mcp_elicitations": false
+        }
+    });
+    let readonly_policy = json!({"type": "readOnly", "networkAccess": false});
+    let (outcome, threads, turns) = run_recorded_codex(
+        CodexSettings {
+            approval_policy: Some(granular.clone()),
+            thread_sandbox: Some("read-only".into()),
+            turn_sandbox_policy: Some(readonly_policy.clone()),
+            ..CodexSettings::default()
+        },
+        &override_cwd,
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(threads.len(), 1);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(threads[0]["params"]["approvalPolicy"], granular);
+    assert_eq!(threads[0]["params"]["sandbox"], json!("read-only"));
+    for turn in &turns {
+        assert_eq!(turn["params"]["approvalPolicy"], granular);
+        assert_eq!(turn["params"]["sandboxPolicy"], readonly_policy);
+    }
+
+    // Partial override with github_publish keeps default sandboxPolicy including <cwd>/.git.
+    let partial_dir = tempfile::tempdir().unwrap();
+    let partial_cwd = partial_dir.path().canonicalize().unwrap();
+    let (outcome, threads, turns) = run_recorded_codex(
+        CodexSettings {
+            approval_policy: Some(json!("on-request")),
+            ..CodexSettings::default()
+        },
+        &partial_cwd,
+        1,
+        true,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(threads[0]["params"]["approvalPolicy"], json!("on-request"));
+    assert_eq!(threads[0]["params"]["sandbox"], json!("workspace-write"));
+    assert_eq!(turns[0]["params"]["approvalPolicy"], json!("on-request"));
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [partial_cwd, partial_cwd.join(".git")],
+            "networkAccess": false,
+            "excludeSlashTmp": true,
+            "excludeTmpdirEnvVar": true
+        })
+    );
+
+    // Explicit turn_sandbox_policy override with github_publish is sent verbatim.
+    let custom_pub_dir = tempfile::tempdir().unwrap();
+    let custom_pub_cwd = custom_pub_dir.path().canonicalize().unwrap();
+    let custom_policy = json!({"type": "dangerFullAccess"});
+    let (outcome, _, turns) = run_recorded_codex(
+        CodexSettings {
+            turn_sandbox_policy: Some(custom_policy.clone()),
+            ..CodexSettings::default()
+        },
+        &custom_pub_cwd,
+        1,
+        true,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(turns[0]["params"]["sandboxPolicy"], custom_policy);
+}
+
+#[derive(Clone, Default)]
+struct MemoryTracker(Arc<Mutex<Vec<Ticket>>>);
+
+impl Tracker for MemoryTracker {
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        _routing: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ticket| states.iter().any(|state| state == &ticket.state))
+            .cloned()
+            .collect())
+    }
+
+    async fn refresh(
+        &self,
+        ticket: &Ticket,
+        _routing: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.id == ticket.id)
+            .cloned())
+    }
+}
+
+fn init_git_source(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main", "--template="][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+    std::fs::write(path.join("README.md"), "fixture\n").unwrap();
+    for args in [
+        &["add", "README.md"][..],
+        &["commit", "-qm", "initial"][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+}
+
+fn sample_ticket(id: &str, identifier: &str) -> Ticket {
+    Ticket {
+        id: id.into(),
+        identifier: identifier.into(),
+        title: format!("Ticket {identifier}"),
+        state: "open".into(),
+        labels: vec!["meloetta".into()],
+        dispatchable: true,
+        ..Ticket::default()
+    }
+}
+
+async fn wait_for_recorded_count(path: &Path, expected: usize) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let lines = read_json_lines(path);
+        if lines.len() >= expected {
+            return lines;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} recorded requests in {}, got {}",
+            path.display(),
+            lines.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn hot_reloads_codex_policies_and_preserves_last_valid_config_on_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("source");
+    let workspaces_root = base.join("workspaces");
+    let logs = base.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    init_git_source(&source);
+
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let command = format!("bash '{script}' record '{}'", logs.display());
+    let workflow_path = base.join("WORKFLOW.md");
+
+    let render_workflow = |extra_top: &str, extra_provider: &str, extra_codex: &str| {
+        format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_TEST_SECRET\n{extra_provider}  required_labels: [meloetta]\npolling:\n  interval_ms: 40\nworkspace:\n  root: {}\n  source: {}\nagent:\n  kind: codex\n  max_turns: 1\ncodex:\n  command: \"{command}\"\n{extra_codex}{extra_top}---\nWork on {{{{ issue.identifier }}}}\n",
+            workspaces_root.display(),
+            source.display()
+        )
+    };
+
+    std::fs::write(&workflow_path, render_workflow("", "", "")).unwrap();
+    let tracker = MemoryTracker(Arc::new(Mutex::new(vec![sample_ticket("1", "GH-1")])));
+    let tracker_for_config = tracker.clone();
+    let runner = Orchestrator::from_workflow(workflow_path.clone(), move |workflow| {
+        let settings = &workflow.settings;
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| format!("invalid workspace: {error}"))?;
+        let agent = Codex::new(
+            settings.codex.clone(),
+            settings.tracker.provider.token_name().into(),
+        );
+        Ok((workspaces, tracker_for_config.clone(), agent))
+    })
+    .unwrap();
+
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+
+    let thread_log = logs.join("fixture-thread-requests");
+    let turn_log = logs.join("fixture-turn-requests");
+
+    // Attempt 1: hardened defaults.
+    let threads = wait_for_recorded_count(&thread_log, 1).await;
+    let turns = wait_for_recorded_count(&turn_log, 1).await;
+    assert_eq!(threads[0]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(threads[0]["params"]["sandbox"], json!("workspace-write"));
+    assert_eq!(turns[0]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"]["type"],
+        json!("workspaceWrite")
+    );
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"]["networkAccess"],
+        json!(false)
+    );
+
+    // Withdraw ticket 1 cleanly and hot-reload with unknown top-level key, provider extra, and Codex overrides.
+    tracker.0.lock().unwrap()[0].state = "closed".into();
+    let updated = render_workflow(
+        "worker:\n  ssh_hosts: [build-1.internal]\n",
+        "    endpoint: https://api.github.example\n",
+        "  approval_policy: on-request\n  thread_sandbox: read-only\n  turn_sandbox_policy:\n    type: readOnly\n    networkAccess: false\n",
+    );
+    std::fs::write(&workflow_path, updated).unwrap();
+    tracker.0.lock().unwrap().push(sample_ticket("2", "GH-2"));
+
+    let threads = wait_for_recorded_count(&thread_log, 2).await;
+    let turns = wait_for_recorded_count(&turn_log, 2).await;
+    assert_eq!(threads[1]["params"]["approvalPolicy"], json!("on-request"));
+    assert_eq!(threads[1]["params"]["sandbox"], json!("read-only"));
+    assert_eq!(turns[1]["params"]["approvalPolicy"], json!("on-request"));
+    assert_eq!(
+        turns[1]["params"]["sandboxPolicy"],
+        json!({"type": "readOnly", "networkAccess": false})
+    );
+
+    // Invalid reload must not crash and must block new dispatches until fixed.
+    tracker.0.lock().unwrap()[1].state = "closed".into();
+    let invalid = render_workflow("", "", "  turn_sandbox_policy: {}\n");
+    std::fs::write(&workflow_path, invalid).unwrap();
+    tracker.0.lock().unwrap().push(sample_ticket("3", "GH-3"));
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(read_json_lines(&thread_log).len(), 2);
+
+    // Valid reload resetting overrides to null restores hardened defaults for ticket 3.
+    let reset = render_workflow(
+        "",
+        "",
+        "  approval_policy: null\n  thread_sandbox: null\n  turn_sandbox_policy: null\n",
+    );
+    std::fs::write(&workflow_path, reset).unwrap();
+
+    let threads = wait_for_recorded_count(&thread_log, 3).await;
+    let turns = wait_for_recorded_count(&turn_log, 3).await;
+    assert_eq!(threads[2]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(threads[2]["params"]["sandbox"], json!("workspace-write"));
+    assert_eq!(turns[2]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(
+        turns[2]["params"]["sandboxPolicy"]["type"],
+        json!("workspaceWrite")
+    );
+    assert_eq!(
+        turns[2]["params"]["sandboxPolicy"]["networkAccess"],
+        json!(false)
+    );
+
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

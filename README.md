@@ -189,6 +189,75 @@ de processus complet et journalise l’échec avec une sortie tronquée. Les
 modifications valides de `hooks` dans `WORKFLOW.md` s’appliquent à chaud aux
 exécutions suivantes.
 
+## Configurer Codex et le profil `WORKFLOW.md`
+
+Codex est l’agent par défaut (`agent.kind: codex`). La section optionnelle
+`codex` de `WORKFLOW.md` accepte les champs pass-through définis par Symphony
+(`SPEC.md` §5.3.6 et §6.4) :
+
+```yaml
+codex:
+  command: codex app-server
+  # Champs optionnels pass-through (défauts durcis Meloetta si omis ou null) :
+  # approval_policy: never              # chaîne ou objet Codex AskForApproval (ex. { granular: { ... } })
+  # thread_sandbox: workspace-write     # chaîne Codex SandboxMode (ex. read-only, workspace-write, danger-full-access)
+  # turn_sandbox_policy:                # objet Codex SandboxPolicy portant un champ type non vide
+  #   type: workspaceWrite
+  #   writableRoots: [/chemin/vers/workspace]
+  #   networkAccess: false
+  #   excludeSlashTmp: true
+  #   excludeTmpdirEnvVar: true
+  read_timeout_ms: 5000
+  turn_timeout_ms: 3600000
+  stall_timeout_ms: 300000
+```
+
+- **Défauts durcis** : lorsqu’un de ces champs est omis ou vaut `null`, Meloetta
+  applique sa posture durcie historique : `approvalPolicy: "never"` sur
+  `thread/start` et `turn/start`, `sandbox: "workspace-write"` sur
+  `thread/start`, et `sandboxPolicy` `workspaceWrite` sur `turn/start` limité à
+  `<cwd>` avec `networkAccess: false`, `excludeSlashTmp: true` et
+  `excludeTmpdirEnvVar: true`.
+- **Interaction avec `github_publish`** : avec la politique de tour par défaut,
+  Meloetta ajoute automatiquement `<cwd>/.git` à `writableRoots` afin de
+  permettre les commits locaux. Lorsque `codex.turn_sandbox_policy` est défini
+  explicitement, l’objet configuré est transmis tel quel dans `turn/start`.
+- **Validation et rechargement à chaud** : la forme de base de chaque champ
+  (`approval_policy` chaîne ou objet non vide, `thread_sandbox` chaîne non vide,
+  `turn_sandbox_policy` objet avec `type` chaîne non vide) est vérifiée au
+  chargement et au rechargement sans figer une énumération fermée. Les
+  modifications valides s’appliquent à chaud aux tentatives suivantes (`SPEC.md`
+  §6.2–6.3) ; une édition invalide est rejetée en conservant la dernière
+  configuration active.
+- **Posture headless** : si une politique d’approbation personnalisée amène
+  `codex app-server` à envoyer une demande d’approbation interactive, Meloetta
+  répond immédiatement `decline` pour ne jamais bloquer une session autonome
+  (`SPEC.md` §10.5).
+
+### Compatibilité Symphony et restrictions volontaires du profil Meloetta
+
+- **Compatibilité ascendante (`SPEC.md` §5.3 & §5.3.1)** : les clés inconnues
+  de premier niveau dans le front matter YAML de `WORKFLOW.md` (par exemple
+  `worker` ou une future extension Symphony) sont ignorées. Les clés
+  supplémentaires dans `tracker.provider` sont préservées par la couche de
+  configuration cœur tout en conservant la validation stricte de `repository` et
+  `token` (`$VAR`). En revanche, les sections gérées par Meloetta (`tracker`,
+  `workspace`, `hooks`, `polling`, `agent`, `codex`, `antigravity`, `grok`,
+  `github_publish`, `server`) rejettent explicitement les clés inconnues et les
+  valeurs invalides ou mal typées.
+- **Choix d’implémentation et durcissements conservés (`SPEC.md` §5.2, §5.3.1, §5.3.3, §15.5)** :
+  - le front matter YAML délimité par `---` est obligatoire (pas de démarrage sur
+    une configuration vide) ;
+  - `tracker.required_labels` doit être non vide : mesure de durcissement
+    (`SPEC.md` §15.5) empêchant le traitement automatique de toutes les issues
+    ouvertes d’un dépôt GitHub sans étiquette de routage explicite ;
+  - `workspace.root` est obligatoire (sans défaut implicite
+    `<tmp>/symphony_workspaces`) afin d’imposer le choix explicite d’une racine
+    isolée hors du dépôt source ;
+  - `workspace.source` est obligatoire : profil Git de Meloetta qui clone le
+    dépôt source local dans chaque copie de ticket sans modifier le clone
+    d’origine.
+
 ## Utiliser Google Antigravity CLI
 
 Installe `agy` et authentifie-le une première fois en mode interactif avec le

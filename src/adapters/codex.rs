@@ -346,8 +346,19 @@ impl Session<'_> {
             .cwd
             .to_str()
             .ok_or(Outcome::Permanent("invalid_session_directory"))?;
+        let approval_policy = settings
+            .approval_policy
+            .clone()
+            .unwrap_or_else(|| json!("never"));
+        let thread_sandbox = settings
+            .thread_sandbox
+            .as_deref()
+            .unwrap_or("workspace-write");
         let mut thread_params = json!({
-            "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write", "ephemeral": true
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "sandbox": thread_sandbox,
+            "ephemeral": true
         });
         let mut writable_roots = vec![run.cwd.clone()];
         if let Some(publisher) = publisher {
@@ -358,6 +369,15 @@ impl Session<'_> {
             thread_params["dynamicTools"] = json!(tools);
             writable_roots.push(run.cwd.join(".git"));
         }
+        let sandbox_policy = settings.turn_sandbox_policy.clone().unwrap_or_else(|| {
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": writable_roots,
+                "networkAccess": false,
+                "excludeSlashTmp": true,
+                "excludeTmpdirEnvVar": true
+            })
+        });
         let thread = self
             .request(json!(2), "thread/start", thread_params, read)
             .await?;
@@ -378,14 +398,8 @@ impl Session<'_> {
                     json!({
                         "cwd": cwd,
                         "threadId": thread,
-                        "approvalPolicy": "never",
-                        "sandboxPolicy": {
-                            "type": "workspaceWrite",
-                            "writableRoots": writable_roots,
-                            "networkAccess": false,
-                            "excludeSlashTmp": true,
-                            "excludeTmpdirEnvVar": true
-                        },
+                        "approvalPolicy": approval_policy,
+                        "sandboxPolicy": sandbox_policy,
                         "input": [{"type": "text", "text": prompt, "text_elements": []}]
                     }),
                     read,

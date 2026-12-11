@@ -10,12 +10,21 @@ printf '%s\n' '{"id":1,"result":{}}'
 IFS= read -r message
 case "$message" in *'"method":"initialized"'*) ;; *) exit 2 ;; esac
 IFS= read -r message
-case "$message" in *'"method":"thread/start"'*'"sandbox":"workspace-write"'*) ;; *) exit 2 ;; esac
+if [ "${1:-}" = record ]; then
+    printf '%s\n' "$message" >> "$log_dir/fixture-thread-requests"
+    case "$message" in *'"method":"thread/start"'*) ;; *) exit 2 ;; esac
+else
+    case "$message" in *'"method":"thread/start"'*'"sandbox":"workspace-write"'*) ;; *) exit 2 ;; esac
+fi
 printf '%s\n' '{"id":2,"result":{"thread":{"id":"fixture-thread"}}}'
 IFS= read -r message
 printf '%s\n' "$message" >> "$log_dir/fixture-turn-requests"
 case "$message" in *'"id":"turn-1"'*) ;; *) exit 2 ;; esac
-case "$message" in *'"method":"turn/start"'*'"text":"fixture prompt"'*) ;; *) exit 2 ;; esac
+if [ "${1:-}" = record ]; then
+    case "$message" in *'"method":"turn/start"'*) ;; *) exit 2 ;; esac
+else
+    case "$message" in *'"method":"turn/start"'*'"text":"fixture prompt"'*) ;; *) exit 2 ;; esac
+fi
 case "${1:-}" in
     usageLimitExceeded|request_quota|unauthorized|rateLimitExceeded|serverOverloaded)
         if [[ "$1" == request_quota ]]; then
