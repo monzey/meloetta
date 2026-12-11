@@ -3619,10 +3619,12 @@ async fn restart_keeps_future_retry_and_dispatches_expired_retry_once() {
     assert_eq!(state["retrying"].as_array().unwrap().len(), 1);
     assert_eq!(state["retrying"][0]["issue_id"], "future");
     assert_eq!(state["retrying"][0]["reason"], "fixture_retry");
+    let delay_ms = state["retrying"][0]["delay_ms"].as_u64().unwrap();
+    assert!(delay_ms > 500 && delay_ms <= 10_000, "delay_ms={delay_ms}");
     resumed.finish.send(Outcome::Permanent("fixture")).unwrap();
-    step(9_000).await;
+    step(delay_ms - 500).await;
     assert!(fixture.launches.try_recv().is_err());
-    step(1_100).await;
+    step(1_000).await;
     let resumed = fixture.launch().await;
     assert_eq!(resumed.run.ticket.id, "future");
     resumed.finish.send(Outcome::Permanent("fixture")).unwrap();
@@ -3675,10 +3677,12 @@ async fn restart_restores_quota_before_launching_a_new_ticket() {
     assert_eq!(state["retrying"].as_array().unwrap().len(), 1);
     assert_eq!(state["retrying"][0]["issue_id"], "new");
     assert_eq!(state["retrying"][0]["reason"], "agent_quota_wait");
+    let delay_ms = state["retrying"][0]["delay_ms"].as_u64().unwrap();
+    assert!(delay_ms > 500 && delay_ms <= 60_000, "delay_ms={delay_ms}");
     assert!(fixture.launches.try_recv().is_err());
-    step(59_000).await;
+    step(delay_ms - 500).await;
     assert!(fixture.launches.try_recv().is_err());
-    step(1_100).await;
+    step(1_000).await;
     let launch = fixture.launch().await;
     assert_eq!(launch.run.agent_kind, AgentKind::Codex);
     assert_eq!(launch.run.ticket.id, "new");
@@ -3941,9 +3945,11 @@ async fn restart_resumes_review_of_the_same_publication() {
     step(0).await;
     let state = dashboard_json(&dashboard, "/api/v1/state").await;
     assert_eq!(state["retrying"][0]["reason"], "ci_waiting");
-    step(29_000).await;
+    let delay_ms = state["retrying"][0]["delay_ms"].as_u64().unwrap();
+    assert!(delay_ms > 500 && delay_ms <= 30_000, "delay_ms={delay_ms}");
+    step(delay_ms - 500).await;
     assert_eq!(checks.lock().unwrap().len(), 1);
-    step(1_100).await;
+    step(1_000).await;
     assert!(checks.lock().unwrap().is_empty());
     assert!(fixture.launches.is_empty());
     fixture.stop().await;
@@ -3982,6 +3988,317 @@ async fn restart_discards_publication_context_when_review_configuration_changes(
     );
     launch.finish.send(Outcome::Permanent("fixture")).unwrap();
     fixture.stop().await;
+}
+
+async fn post_retry(router: &Router, path: &str, body: &str) -> (axum::http::StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(axum::http::header::HOST, "127.0.0.1:8080")
+                .header(axum::http::header::ORIGIN, "http://127.0.0.1:8080")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn launch_two(fixture: &mut Fixture, first_id: &str, second_id: &str) -> (Launch, Launch) {
+    let a = fixture.launch().await;
+    let b = fixture.launch().await;
+    if a.run.ticket.identifier == first_id {
+        assert_eq!(b.run.ticket.identifier, second_id);
+        (a, b)
+    } else {
+        assert_eq!(a.run.ticket.identifier, second_id);
+        assert_eq!(b.run.ticket.identifier, first_id);
+        (b, a)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_retry_unblocks_permanent_failure_without_interrupting_active_run_or_metrics() {
+    let capture = capture_logs();
+    let (mut fixture, dashboard) = Fixture::concurrent(
+        vec![ticket("GH-1", 1), ticket("GH-2", 2)],
+        "  max_concurrent_agents: 2",
+    );
+    let (first, second) = launch_two(&mut fixture, "GH-1", "GH-2").await;
+
+    let _ = first.events.send(SessionEvent::Metrics {
+        key: first.run.key,
+        usage: TokenUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(30),
+            total_tokens: Some(150),
+        },
+        rate_limits: None,
+    });
+    step(50).await;
+    first
+        .finish
+        .send(Outcome::Permanent("antigravity_permission_denied"))
+        .unwrap();
+    step(10).await;
+
+    let detail_blocked = dashboard_json(&dashboard, "/api/v1/GH-1").await;
+    assert_eq!(detail_blocked["retryable"], true);
+    assert_eq!(detail_blocked["last_result"]["event"], "failed");
+    let detail_running = dashboard_json(&dashboard, "/api/v1/GH-2").await;
+    assert_eq!(detail_running["retryable"], false);
+
+    // Retrying an active ticket returns 409 Conflict without interrupting it
+    let (status, conflict) = post_retry(&dashboard, "/api/v1/GH-2/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "issue_already_running");
+    assert!(!*second.stop.borrow());
+
+    // Retrying an unknown ticket returns 404 Not Found
+    let (status, missing) = post_retry(&dashboard, "/api/v1/GH-404/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "issue_not_found");
+
+    // Retrying the permanently blocked ticket succeeds and relaunches immediately
+    let (status, accepted) = post_retry(&dashboard, "/api/v1/GH-1/retry", "{}").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(accepted["queued"], true);
+    assert_eq!(accepted["issue_identifier"], "GH-1");
+    assert_eq!(accepted["previous_state"], "blocked");
+    assert_eq!(accepted["cleared_local_handoff"], false);
+
+    let relaunched = fixture.launch().await;
+    assert_eq!(relaunched.run.ticket.identifier, "GH-1");
+    assert!(!*second.stop.borrow());
+
+    let snapshot = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(snapshot["counts"]["running"], 2);
+    assert_eq!(snapshot["agent_totals"]["total_tokens"], 150);
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+            entry["fields"]["event"] == "operator_retry_requested"
+                && entry["fields"]["issue_identifier"] == "GH-1"
+                && entry["fields"]["previous_state"] == "blocked"
+        })
+    }));
+
+    relaunched.finish.send(Outcome::Permanent("done")).unwrap();
+    second.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_retry_advances_scheduled_retry_clears_local_handoff_and_rejects_published() {
+    let (mut fixture, dashboard) = Fixture::concurrent(
+        vec![ticket("GH-10", 1), ticket("GH-11", 2)],
+        "  max_concurrent_agents: 2",
+    );
+    let (first, published) = launch_two(&mut fixture, "GH-10", "GH-11").await;
+
+    // Published (HandedOff) ticket is not retryable -> 409 issue_not_retryable
+    published.finish.send(Outcome::HandedOff).unwrap();
+    // Transient failure schedules retry in 10s
+    first
+        .finish
+        .send(Outcome::Transient("agent_turn_failed"))
+        .unwrap();
+    step(10).await;
+
+    let pub_detail = dashboard_json(&dashboard, "/api/v1/GH-11").await;
+    assert_eq!(pub_detail["retryable"], false);
+    let (status, body) = post_retry(&dashboard, "/api/v1/GH-11/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "issue_not_retryable");
+
+    // Scheduled retry is advanced immediately (well before 10s backoff)
+    let retry_detail = dashboard_json(&dashboard, "/api/v1/GH-10").await;
+    assert_eq!(retry_detail["retryable"], true);
+    let (status, accepted) = post_retry(&dashboard, "/api/v1/GH-10/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(accepted["previous_state"], "retrying");
+
+    let second = fixture.launch().await;
+    assert_eq!(second.run.ticket.identifier, "GH-10");
+
+    // Finish with local handoff -> marker written on disk
+    second.finish.send(Outcome::LocalHandoff).unwrap();
+    step(10).await;
+    let marker = second.run.cwd.join(".git/meloetta-local-handoff");
+    assert!(marker.is_file());
+    let handoff_detail = dashboard_json(&dashboard, "/api/v1/GH-10").await;
+    assert_eq!(handoff_detail["retryable"], true);
+    assert_eq!(handoff_detail["last_result"]["event"], "local_handoff");
+
+    // Opting out of clearing marker keeps it blocked with 409
+    let (status, kept) = post_retry(
+        &dashboard,
+        "/api/v1/GH-10/retry",
+        r#"{"clear_local_handoff":false}"#,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(kept["error"]["code"], "issue_not_retryable");
+    assert!(marker.is_file());
+
+    // Default operator retry removes marker safely and relaunches
+    let (status, cleared) = post_retry(&dashboard, "/api/v1/GH-10/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(cleared["previous_state"], "local_handoff");
+    assert_eq!(cleared["cleared_local_handoff"], true);
+    assert!(!marker.exists());
+
+    let third = fixture.launch().await;
+    assert_eq!(third.run.ticket.identifier, "GH-10");
+    third.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_retry_respects_eligibility_blocked_by_concurrency_and_quotas() {
+    // 1. Ineligible (blocked_by / dispatchable=false) and terminal tickets are not dispatched
+    let (mut fixture, dashboard) = Fixture::concurrent(
+        vec![ticket("GH-20", 1), ticket("GH-21", 2)],
+        "  max_concurrent_agents: 2",
+    );
+    let (t20, t21) = launch_two(&mut fixture, "GH-20", "GH-21").await;
+    let t21_cwd = t21.run.cwd.clone();
+    t20.finish.send(Outcome::Permanent("perm")).unwrap();
+    t21.finish.send(Outcome::Permanent("perm")).unwrap();
+    step(10).await;
+
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        // GH-20 now has an active blocker (dispatchable = false)
+        state.tickets[0].dispatchable = false;
+        state.tickets[0].blocked_by = vec![Blocker {
+            id: Some("999".into()),
+            identifier: Some("GH-999".into()),
+            state: Some("open".into()),
+        }];
+        // GH-21 is closed (terminal)
+        state.tickets[1].state = "closed".into();
+    }
+
+    let (status, _) = post_retry(&dashboard, "/api/v1/GH-20/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    let (status, _) = post_retry(&dashboard, "/api/v1/GH-21/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    step(50).await;
+    assert!(fixture.launches.try_recv().is_err());
+    assert!(!t21_cwd.exists());
+    let detail_20 = dashboard_json(&dashboard, "/api/v1/GH-20").await;
+    assert_eq!(detail_20["retryable"], false);
+    assert_eq!(detail_20["last_event"]["event"], "retry_withdrawn");
+    fixture.stop().await;
+
+    // 2. Concurrency limit is respected without interrupting the active attempt
+    let (mut fixture, dashboard) = Fixture::concurrent(
+        vec![ticket("GH-30", 1), ticket("GH-31", 2)],
+        "  max_concurrent_agents: 1",
+    );
+    let t30 = fixture.launch().await;
+    assert_eq!(t30.run.ticket.identifier, "GH-30");
+    t30.finish.send(Outcome::Permanent("perm")).unwrap();
+    step(110).await;
+    let t31 = fixture.launch().await;
+    assert_eq!(t31.run.ticket.identifier, "GH-31");
+
+    let (status, _) = post_retry(&dashboard, "/api/v1/GH-30/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    step(50).await;
+    assert!(!*t31.stop.borrow());
+    assert!(fixture.launches.try_recv().is_err());
+    let detail_30 = dashboard_json(&dashboard, "/api/v1/GH-30").await;
+    assert_eq!(detail_30["retry"]["reason"], "slot_unavailable");
+    assert_eq!(detail_30["retryable"], true);
+
+    t31.finish.send(Outcome::Permanent("done")).unwrap();
+    step(10).await;
+    let (status, _) = post_retry(&dashboard, "/api/v1/GH-30/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    let t30_again = fixture.launch().await;
+    assert_eq!(t30_again.run.ticket.identifier, "GH-30");
+    t30_again.finish.send(Outcome::Permanent("done")).unwrap();
+    fixture.stop().await;
+
+    // 3. Agent quota cooldown is respected even when operator requests retry
+    let (mut fixture, dashboard) =
+        Fixture::concurrent(vec![ticket("GH-40", 1)], "  max_concurrent_agents: 1");
+    let t40 = fixture.launch().await;
+    t40.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    step(20).await;
+    let detail_40 = dashboard_json(&dashboard, "/api/v1/GH-40").await;
+    assert_eq!(detail_40["retry"]["reason"], "agent_quota_wait");
+
+    let (status, _) = post_retry(&dashboard, "/api/v1/GH-40/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    step(100).await;
+    // Still blocked by 10s quota cooldown
+    assert!(fixture.launches.try_recv().is_err());
+    let detail_40_still_waiting = dashboard_json(&dashboard, "/api/v1/GH-40").await;
+    assert_eq!(
+        detail_40_still_waiting["retry"]["reason"],
+        "agent_quota_wait"
+    );
+
+    // Once quota expires, ticket launches cleanly
+    step(10_100).await;
+    let t40_after_quota = fixture.launch().await;
+    assert_eq!(t40_after_quota.run.ticket.identifier, "GH-40");
+    t40_after_quota
+        .finish
+        .send(Outcome::Permanent("done"))
+        .unwrap();
+    fixture.stop().await;
+
+    // 4. Fixing a broken WORKFLOW.md prompt template and clicking retry reloads and launches immediately
+    let (temp, workspaces, _) = workspace_fixture(60_000, 1);
+    let workflow_path = temp.path().join("WORKFLOW.md");
+    let original = std::fs::read_to_string(&workflow_path).unwrap();
+    let broken = original.replace("{{ issue.description }}", "{{ unknown_var }}");
+    std::fs::write(&workflow_path, &broken).unwrap();
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("GH-50", 1)];
+    let (launch_tx, mut launches) = mpsc::unbounded_channel();
+    let ws = workspaces.clone();
+    let tr = tracker.clone();
+    let mut runner = Orchestrator::from_workflow(workflow_path.clone(), move |_| {
+        Ok((
+            ws.clone(),
+            tr.clone(),
+            FakeAgent {
+                launches: launch_tx.clone(),
+                announce_session: false,
+                review: None,
+            },
+        ))
+    })
+    .unwrap();
+    let dashboard = runner.enable_dashboard().router();
+    let (shutdown, stop) = watch::channel(false);
+    let task = tokio::spawn(runner.run(stop));
+    step(10).await;
+    let detail_50 = dashboard_json(&dashboard, "/api/v1/GH-50").await;
+    assert_eq!(detail_50["last_result"]["reason"], "prompt_render_failed");
+    assert_eq!(detail_50["retryable"], true);
+
+    std::fs::write(&workflow_path, &original).unwrap();
+    let (status, accepted) = post_retry(&dashboard, "/api/v1/GH-50/retry", "").await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(accepted["previous_state"], "blocked");
+    let recovered = wait_for_launch(&mut launches).await;
+    assert_eq!(recovered.run.ticket.identifier, "GH-50");
+    recovered.finish.send(Outcome::Permanent("done")).unwrap();
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
 }
 
 #[derive(Clone, Default)]

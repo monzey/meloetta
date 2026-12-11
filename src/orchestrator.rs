@@ -5,7 +5,7 @@ use crate::{
         ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, ReadyReview, ReviewOutcome,
         ReviewTarget, Run, SessionEvent, TokenUsage, sanitize_blocked_excerpt,
     },
-    dashboard::{self, Dashboard, DashboardState, Totals},
+    dashboard::{self, Dashboard, DashboardState, OperatorCommand, RetryCommandResult, Totals},
     tracker::{Routing, Ticket, Tracker, normalized},
     workflow::{AgentKind, GitHubBlockedSettings, GitHubPublishSettings, Workflow},
     workspace::{BASE_SYNC_FAILED, Workspaces, is_base_sync_error, is_hook_error},
@@ -121,6 +121,17 @@ struct Cooldown {
     due_at: String,
 }
 
+struct ParkedTicket {
+    ticket: Ticket,
+    workspaces: Workspaces,
+    attempt: u32,
+}
+
+struct CleanupPending {
+    ticket: Ticket,
+    workspaces: Workspaces,
+}
+
 #[derive(Clone)]
 struct Retry {
     ticket: Ticket,
@@ -210,16 +221,21 @@ pub struct Orchestrator<T, A> {
     quota: HashMap<AgentKind, Cooldown>,
     recovery_path: PathBuf,
     recovery_dirty: bool,
-    blocked: HashSet<String>,
-    cleanup_pending: HashMap<String, Workspaces>,
+    blocked: HashMap<String, ParkedTicket>,
+    handed_off: HashSet<String>,
+    local_handoffs: HashMap<String, ParkedTicket>,
+    cleanup_pending: HashMap<String, CleanupPending>,
     next_key: u64,
     events: mpsc::UnboundedSender<SessionEvent>,
     receiver: mpsc::UnboundedReceiver<SessionEvent>,
+    command_sender: mpsc::Sender<OperatorCommand>,
+    commands: mpsc::Receiver<OperatorCommand>,
 }
 
 impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     pub fn new(workflow: Workflow, workspaces: Workspaces, tracker: T, agent: A) -> Self {
         let (events, receiver) = mpsc::unbounded_channel();
+        let (command_sender, commands) = mpsc::channel(64);
         let recovery_path = recovery::path(workspaces.root(), None);
         Self {
             source: None,
@@ -235,11 +251,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             quota: HashMap::new(),
             recovery_path,
             recovery_dirty: false,
-            blocked: HashSet::new(),
+            blocked: HashMap::new(),
+            handed_off: HashSet::new(),
+            local_handoffs: HashMap::new(),
             cleanup_pending: HashMap::new(),
             next_key: 0,
             events,
             receiver,
+            command_sender,
+            commands,
         }
     }
 
@@ -268,7 +288,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     pub fn enable_dashboard(&mut self) -> DashboardState {
-        let (dashboard, state) = Dashboard::new();
+        let (dashboard, state) = Dashboard::with_commands(Some(self.command_sender.clone()));
         self.dashboard = Some(dashboard);
         state
     }
@@ -290,6 +310,20 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             })
             .collect();
         retrying.sort_unstable_by(|a, b| (a.due, &a.issue_id).cmp(&(b.due, &b.issue_id)));
+        let running_ids: HashSet<&str> = self
+            .running
+            .values()
+            .map(|run| run.ticket.id.as_str())
+            .collect();
+        let retryable: HashSet<String> = self
+            .pending
+            .keys()
+            .chain(self.blocked.keys())
+            .chain(self.local_handoffs.keys())
+            .chain(self.cleanup_pending.keys())
+            .filter(|id| !running_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
         dashboard.publish(
             self.running
                 .values()
@@ -318,6 +352,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 })
                 .collect(),
             retrying,
+            retryable,
             self.metrics.by_agent.clone(),
         );
     }
@@ -342,6 +377,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 let previous = &self.workflow.settings.tracker;
                 if !settings.matches_scope(previous.scope()) {
                     self.pending.clear();
+                    self.blocked.clear();
+                    self.handed_off.clear();
+                    self.local_handoffs.clear();
+                    self.cleanup_pending.clear();
                     if let Some(dashboard) = &mut self.dashboard {
                         dashboard.retain_active(|id| {
                             self.running.values().any(|run| run.ticket.id == id)
@@ -470,6 +509,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             dispatch_allowed = self.reload_workflow();
                         }
                         self.event(event, false).await;
+                    }
+                },
+                Some(command) = self.commands.recv() => {
+                    if self.handle_operator_command(command) {
+                        dispatch_allowed = self.reload_workflow();
                     }
                 },
                 _ = wait_until(due) => {
@@ -676,7 +720,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 || ticket.labels.contains(&label)
                 || self.running.values().any(|run| run.ticket.id == ticket.id)
                 || self.pending.contains_key(&ticket.id)
-                || self.blocked.contains(&ticket.id)
+                || self.blocked.contains_key(&ticket.id)
+                || self.handed_off.contains(&ticket.id)
                 || self.cleanup_pending.contains_key(&ticket.id)
                 || !Self::owns_review_workspace(&self.workspaces, &ticket)
             {
@@ -784,7 +829,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     async fn dispatch(&mut self, ticket: Ticket, attempt: u32, mut context: RetryContext) {
         if self.running.values().any(|run| run.ticket.id == ticket.id)
             || self.pending.contains_key(&ticket.id)
-            || self.blocked.contains(&ticket.id)
+            || self.blocked.contains_key(&ticket.id)
+            || self.handed_off.contains(&ticket.id)
             || !self.can_start(&ticket, &context.workspaces).await
         {
             return;
@@ -842,8 +888,16 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             if let Some(dashboard) = &mut self.dashboard {
                 dashboard.record(&ticket, "failed", Some(reason), true);
             }
-            self.blocked.insert(ticket.id.clone());
+            let id = ticket.id.clone();
             self.report_blocked(&ticket, None, reason, None).await;
+            self.blocked.insert(
+                id,
+                ParkedTicket {
+                    ticket,
+                    workspaces: context.workspaces,
+                    attempt: attempt.max(1),
+                },
+            );
         }
     }
 
@@ -861,12 +915,22 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(dashboard) = &mut self.dashboard {
                     dashboard.record(&ticket, "failed", Some("prompt_render_failed"), true);
                 }
-                self.blocked.insert(ticket.id.clone());
+                let id = ticket.id.clone();
                 self.report_blocked(&ticket, Some(agent_kind), "prompt_render_failed", None)
                     .await;
+                self.blocked.insert(
+                    id,
+                    ParkedTicket {
+                        ticket,
+                        workspaces: context.workspaces,
+                        attempt: attempt.unwrap_or(0).saturating_add(1),
+                    },
+                );
                 return;
             }
         };
+        self.blocked.remove(&ticket.id);
+        self.local_handoffs.remove(&ticket.id);
         if let Some(resume) = &context.resume {
             if resume.publication_only
                 && let Some(publication) = &self.workflow.settings.github_publish
@@ -1308,10 +1372,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         );
                     }
                     Outcome::HandedOff => {
-                        self.blocked.insert(run.ticket.id);
+                        self.handed_off.insert(run.ticket.id);
                     }
                     Outcome::Permanent(reason) => {
-                        self.blocked.insert(run.ticket.id.clone());
                         if !shutting_down {
                             self.report_blocked(
                                 &run.ticket,
@@ -1321,9 +1384,32 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             )
                             .await;
                         }
+                        let id = run.ticket.id.clone();
+                        self.blocked.insert(
+                            id,
+                            ParkedTicket {
+                                ticket: run.ticket,
+                                workspaces: context.workspaces,
+                                attempt,
+                            },
+                        );
                     }
-                    Outcome::LocalHandoff | Outcome::ReviewReady => {
+                    Outcome::LocalHandoff => {
                         self.pending.remove(&run.ticket.id);
+                        let id = run.ticket.id.clone();
+                        self.local_handoffs.insert(
+                            id,
+                            ParkedTicket {
+                                ticket: run.ticket,
+                                workspaces: context.workspaces,
+                                attempt,
+                            },
+                        );
+                    }
+                    Outcome::ReviewReady => {
+                        self.pending.remove(&run.ticket.id);
+                        self.blocked.remove(&run.ticket.id);
+                        self.local_handoffs.remove(&run.ticket.id);
                     }
                     Outcome::PublicationPending => unreachable!("publication outcome normalized"),
                     Outcome::Cancelled => {}
@@ -1474,7 +1560,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 
     async fn can_start(&mut self, ticket: &Ticket, workspaces: &Workspaces) -> bool {
         let ready = match self.cleanup_pending.remove(&ticket.id) {
-            Some(workspaces) => self.cleanup(ticket, workspaces).await,
+            Some(entry) => self.cleanup(ticket, entry.workspaces).await,
             None => true,
         };
         if !ready {
@@ -1484,14 +1570,43 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             return false;
         }
         match workspaces.locally_handed_off(ticket) {
-            Ok(handed_off) => !handed_off,
+            Ok(true) => {
+                if !self.local_handoffs.contains_key(&ticket.id) {
+                    self.local_handoffs.insert(
+                        ticket.id.clone(),
+                        ParkedTicket {
+                            ticket: ticket.clone(),
+                            workspaces: workspaces.clone(),
+                            attempt: 1,
+                        },
+                    );
+                    if let Some(dashboard) = &mut self.dashboard
+                        && !dashboard.has_identifier(&ticket.identifier)
+                    {
+                        dashboard.record(ticket, "local_handoff", None, true);
+                        dashboard.attach_workspace(ticket, workspaces.clone());
+                    }
+                }
+                false
+            }
+            Ok(false) => {
+                self.local_handoffs.remove(&ticket.id);
+                true
+            }
             Err(error) => {
                 tracing::error!(event = "local_handoff_unreadable", issue_id = %ticket.id,
                     path = %workspaces.path(ticket).display(), %error);
                 if let Some(dashboard) = &mut self.dashboard {
                     dashboard.record(ticket, "failed", Some("workspace_handoff_failed"), true);
                 }
-                self.blocked.insert(ticket.id.clone());
+                self.blocked.insert(
+                    ticket.id.clone(),
+                    ParkedTicket {
+                        ticket: ticket.clone(),
+                        workspaces: workspaces.clone(),
+                        attempt: 1,
+                    },
+                );
                 self.report_blocked(ticket, None, "workspace_handoff_failed", None)
                     .await;
                 false
@@ -1504,13 +1619,264 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if let Err(error) = workspaces.cleanup(ticket).await {
             tracing::warn!(event = "cleanup_failed", issue_id = %ticket.id,
                 path = %workspaces.path(ticket).display(), %error);
-            self.cleanup_pending.insert(ticket.id.clone(), workspaces);
+            self.cleanup_pending.insert(
+                ticket.id.clone(),
+                CleanupPending {
+                    ticket: ticket.clone(),
+                    workspaces,
+                },
+            );
             false
         } else {
             self.cleanup_pending.remove(&ticket.id);
+            self.local_handoffs.remove(&ticket.id);
             tracing::info!(event = "workspace_cleaned", issue_id = %ticket.id);
             true
         }
+    }
+
+    fn handle_operator_command(&mut self, command: OperatorCommand) -> bool {
+        let OperatorCommand::Retry {
+            identifier,
+            clear_local_handoff,
+            reply,
+        } = command;
+
+        if self
+            .running
+            .values()
+            .any(|run| run.ticket.identifier == identifier)
+        {
+            let _ = reply.send(RetryCommandResult::AlreadyRunning);
+            return false;
+        }
+
+        if let Some(id) = self
+            .pending
+            .iter()
+            .find_map(|(id, retry)| (retry.ticket.identifier == identifier).then(|| id.clone()))
+        {
+            let cleared_local_handoff = if clear_local_handoff {
+                let retry = self.pending.get(&id).expect("pending retry");
+                match retry.context.workspaces.clear_local_handoff(&retry.ticket) {
+                    Ok(cleared) => cleared,
+                    Err(error) => {
+                        let _ = reply.send(RetryCommandResult::Failed(format!(
+                            "failed to clear local handoff marker: {error}"
+                        )));
+                        return false;
+                    }
+                }
+            } else {
+                false
+            };
+            let retry = self.pending.get_mut(&id).expect("pending retry");
+            retry.due = Instant::now();
+            retry.due_at = dashboard::date(OffsetDateTime::now_utc());
+            let issue_id = retry.ticket.id.clone();
+            let issue_identifier = retry.ticket.identifier.clone();
+            let attempt = retry.attempt;
+            let ticket = retry.ticket.clone();
+            self.recovery_dirty = true;
+            tracing::info!(
+                event = "operator_retry_requested",
+                issue_id = %issue_id,
+                issue_identifier = %issue_identifier,
+                previous_state = "retrying",
+                cleared_local_handoff,
+                attempt,
+            );
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(&ticket, "operator_retry_requested", None, false);
+            }
+            let _ = reply.send(RetryCommandResult::Accepted {
+                issue_id,
+                issue_identifier,
+                previous_state: "retrying",
+                cleared_local_handoff,
+            });
+            return true;
+        }
+
+        if let Some(id) = self
+            .blocked
+            .iter()
+            .find_map(|(id, entry)| (entry.ticket.identifier == identifier).then(|| id.clone()))
+        {
+            let cleared_local_handoff = if clear_local_handoff {
+                let entry = self.blocked.get(&id).expect("blocked ticket");
+                match entry.workspaces.clear_local_handoff(&entry.ticket) {
+                    Ok(cleared) => cleared,
+                    Err(error) => {
+                        let _ = reply.send(RetryCommandResult::Failed(format!(
+                            "failed to clear local handoff marker: {error}"
+                        )));
+                        return false;
+                    }
+                }
+            } else {
+                false
+            };
+            let entry = self.blocked.remove(&id).expect("blocked ticket");
+            self.local_handoffs.remove(&id);
+            let issue_id = entry.ticket.id.clone();
+            let issue_identifier = entry.ticket.identifier.clone();
+            let attempt = entry.attempt.max(1);
+            tracing::info!(
+                event = "operator_retry_requested",
+                issue_id = %issue_id,
+                issue_identifier = %issue_identifier,
+                previous_state = "blocked",
+                cleared_local_handoff,
+                attempt,
+            );
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(&entry.ticket, "operator_retry_requested", None, false);
+            }
+            let retry = Retry::new(
+                entry.ticket,
+                RetryContext {
+                    workspaces: self.workspaces.clone(),
+                    resume: None,
+                    review_recovery: None,
+                },
+                attempt,
+                Duration::ZERO,
+                "operator_retry_requested",
+            );
+            self.enqueue(retry, None);
+            let _ = reply.send(RetryCommandResult::Accepted {
+                issue_id,
+                issue_identifier,
+                previous_state: "blocked",
+                cleared_local_handoff,
+            });
+            return true;
+        }
+
+        if let Some(id) = self
+            .local_handoffs
+            .iter()
+            .find_map(|(id, entry)| (entry.ticket.identifier == identifier).then(|| id.clone()))
+        {
+            let cleared_local_handoff = {
+                let entry = self.local_handoffs.get(&id).expect("local handoff ticket");
+                if clear_local_handoff {
+                    match entry.workspaces.clear_local_handoff(&entry.ticket) {
+                        Ok(cleared) => cleared,
+                        Err(error) => {
+                            let _ = reply.send(RetryCommandResult::Failed(format!(
+                                "failed to clear local handoff marker: {error}"
+                            )));
+                            return false;
+                        }
+                    }
+                } else {
+                    match entry.workspaces.locally_handed_off(&entry.ticket) {
+                        Ok(true) => {
+                            let _ = reply.send(RetryCommandResult::NotRetryable);
+                            return false;
+                        }
+                        Ok(false) => false,
+                        Err(error) => {
+                            let _ = reply.send(RetryCommandResult::Failed(format!(
+                                "failed to inspect local handoff marker: {error}"
+                            )));
+                            return false;
+                        }
+                    }
+                }
+            };
+            let entry = self
+                .local_handoffs
+                .remove(&id)
+                .expect("local handoff ticket");
+            let issue_id = entry.ticket.id.clone();
+            let issue_identifier = entry.ticket.identifier.clone();
+            let attempt = entry.attempt.max(1);
+            tracing::info!(
+                event = "operator_retry_requested",
+                issue_id = %issue_id,
+                issue_identifier = %issue_identifier,
+                previous_state = "local_handoff",
+                cleared_local_handoff,
+                attempt,
+            );
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(&entry.ticket, "operator_retry_requested", None, false);
+            }
+            let retry = Retry::new(
+                entry.ticket,
+                RetryContext {
+                    workspaces: self.workspaces.clone(),
+                    resume: None,
+                    review_recovery: None,
+                },
+                attempt,
+                Duration::ZERO,
+                "operator_retry_requested",
+            );
+            self.enqueue(retry, None);
+            let _ = reply.send(RetryCommandResult::Accepted {
+                issue_id,
+                issue_identifier,
+                previous_state: "local_handoff",
+                cleared_local_handoff,
+            });
+            return true;
+        }
+
+        if let Some(entry) = self
+            .cleanup_pending
+            .values()
+            .find(|entry| entry.ticket.identifier == identifier)
+        {
+            let ticket = entry.ticket.clone();
+            let issue_id = ticket.id.clone();
+            let issue_identifier = ticket.identifier.clone();
+            tracing::info!(
+                event = "operator_retry_requested",
+                issue_id = %issue_id,
+                issue_identifier = %issue_identifier,
+                previous_state = "blocked",
+                cleared_local_handoff = false,
+                attempt = 1u32,
+            );
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.record(&ticket, "operator_retry_requested", None, false);
+            }
+            let retry = Retry::new(
+                ticket,
+                RetryContext {
+                    workspaces: self.workspaces.clone(),
+                    resume: None,
+                    review_recovery: None,
+                },
+                1,
+                Duration::ZERO,
+                "operator_retry_requested",
+            );
+            self.enqueue(retry, None);
+            let _ = reply.send(RetryCommandResult::Accepted {
+                issue_id,
+                issue_identifier,
+                previous_state: "blocked",
+                cleared_local_handoff: false,
+            });
+            return true;
+        }
+
+        if self
+            .dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.has_identifier(&identifier))
+        {
+            let _ = reply.send(RetryCommandResult::NotRetryable);
+            return false;
+        }
+
+        let _ = reply.send(RetryCommandResult::NotFound);
+        false
     }
 
     fn backoff(&self, attempt: u32) -> Duration {
@@ -1686,7 +2052,6 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(dashboard) = &mut self.dashboard {
                     dashboard.record(&retry.ticket, "failed", Some("review_pull_blocked"), true);
                 }
-                self.blocked.insert(retry.ticket.id.clone());
                 self.report_blocked(
                     &retry.ticket,
                     None,
@@ -1694,6 +2059,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     Some(&target.pull_url),
                 )
                 .await;
+                let id = retry.ticket.id.clone();
+                self.blocked.insert(
+                    id,
+                    ParkedTicket {
+                        ticket: retry.ticket,
+                        workspaces: retry.context.workspaces,
+                        attempt: retry.attempt.max(1),
+                    },
+                );
                 return;
             }
             ReviewOutcome::Withdrawn => {

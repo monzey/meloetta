@@ -268,3 +268,183 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     assert.match(overdueHtml, /title="0 s">Échéance atteinte<\/strong><time\b[^>]*datetime="2026-12-10T11:59:00Z"/);
   });
 });
+
+test('shows the Relancer button only for retryable states and renders clear feedback', async () => {
+  await withSsr(async (server) => {
+    const {
+      default: TicketDetail,
+      createRetryController,
+      isRetryable,
+    } = await server.ssrLoadModule('/src/TicketDetail.jsx');
+    const { createComponent, renderToString } = await server.ssrLoadModule('solid-js/web');
+    const at = '2026-12-11T14:00:00Z';
+    const baseDetail = {
+      issue_id: '69',
+      issue_identifier: 'GH-69',
+      issue_title: 'Relancer un ticket bloqué',
+      issue_url: 'https://github.com/monzey/meloetta/issues/69',
+      last_event: { event: 'failed', at, reason: 'antigravity_permission_denied' },
+      last_result: { event: 'failed', at, reason: 'antigravity_permission_denied' },
+      review: null,
+      current_activity: null,
+      running: null,
+      retry: null,
+      last_turn_summary: null,
+      activity: [],
+      git: null,
+    };
+
+    const renderDetail = (detail, retryState = { identifier: null, status: 'idle', message: null }) =>
+      plainHtml(renderToString(() => createComponent(TicketDetail, {
+        identifier: detail.issue_identifier,
+        detail,
+        status: 'ready',
+        snapshot: null,
+        now: Date.parse(at),
+        live: true,
+        retryState,
+      })));
+
+    // Retryable states: permanent failure, scheduled retry, local handoff
+    const failedHtml = renderDetail({ ...baseDetail, retryable: true });
+    assert.match(failedHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+
+    const retryingHtml = renderDetail({
+      ...baseDetail,
+      retryable: true,
+      last_result: { event: 'retryable_failure', at, reason: 'agent_turn_failed' },
+      retry: { attempt: 2, due_at: '2026-12-11T14:05:00Z', delay_ms: 300000, reason: 'agent_turn_failed', agent_kind: 'codex' },
+    });
+    assert.match(retryingHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+
+    const localHandoffHtml = renderDetail({
+      ...baseDetail,
+      retryable: true,
+      last_event: { event: 'local_handoff', at, reason: null },
+      last_result: { event: 'local_handoff', at, reason: null },
+    });
+    assert.match(localHandoffHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+
+    // Non-retryable states: running, review_ready, published, withdrawn
+    const runningHtml = renderDetail({
+      ...baseDetail,
+      retryable: false,
+      running: {
+        issue_id: '69',
+        issue_identifier: 'GH-69',
+        agent_kind: 'codex',
+        attempt: 1,
+        turn_count: 1,
+        started_at: at,
+        seconds_running: 4,
+        phase: 'running',
+      },
+    });
+    assert.doesNotMatch(runningHtml, /class="retry-button"/);
+
+    for (const event of ['review_ready', 'published', 'withdrawn']) {
+      const nonRetryable = {
+        ...baseDetail,
+        retryable: false,
+        last_event: { event, at, reason: null },
+        last_result: { event, at, reason: null },
+      };
+      assert.equal(isRetryable(nonRetryable), false);
+      assert.doesNotMatch(renderDetail(nonRetryable), /class="retry-button"/);
+    }
+
+    // Feedback states: submitting, success (kept visible even after transitioning to running), error
+    const submittingHtml = renderDetail(
+      { ...baseDetail, retryable: true },
+      { identifier: 'GH-69', status: 'submitting', message: 'Relance en cours…' },
+    );
+    assert.match(submittingHtml, /<button[^>]*class="retry-button"[^>]*disabled[^>]*aria-busy="true"[^>]*>Relance en cours…<\/button>/);
+    assert.match(submittingHtml, /class="retry-feedback"[^>]*data-tone="info"[^>]*role="status"[^>]*>Relance en cours…</);
+
+    const successWhileRunningHtml = renderDetail(
+      {
+        ...baseDetail,
+        retryable: false,
+        running: {
+          issue_id: '69',
+          issue_identifier: 'GH-69',
+          agent_kind: 'codex',
+          attempt: 2,
+          turn_count: 1,
+          started_at: at,
+          seconds_running: 1,
+          phase: 'running',
+        },
+      },
+      { identifier: 'GH-69', status: 'success', message: 'Relance demandée. Vérification au prochain cycle.' },
+    );
+    assert.doesNotMatch(successWhileRunningHtml, /class="retry-button"/);
+    assert.match(successWhileRunningHtml, /class="retry-feedback"[^>]*data-tone="success"[^>]*role="status"[^>]*>Relance demandée\. Vérification au prochain cycle\.</);
+
+    const errorHtml = renderDetail(
+      { ...baseDetail, retryable: true },
+      { identifier: 'GH-69', status: 'error', message: 'Une tentative est déjà en cours pour ce ticket.' },
+    );
+    assert.match(errorHtml, /class="retry-feedback"[^>]*data-tone="failure"[^>]*role="alert"[^>]*>Une tentative est déjà en cours pour ce ticket\.</);
+
+    // Interactive controller: prevents double submit, handles success & error, ignores stale switch
+    let selected = 'GH-69';
+    let retryState = { identifier: null, status: 'idle', message: null };
+    const transitions = [];
+    const refreshed = [];
+    let resolvePending;
+    const triggerRetry = createRetryController({
+      getSelected: () => selected,
+      getRetryState: () => retryState,
+      setRetryState: (next) => {
+        retryState = next;
+        transitions.push(next);
+      },
+      requestRetry: (identifier) => new Promise((resolve) => {
+        resolvePending = () => resolve({ ok: true, status: 202, payload: { queued: true, issue_identifier: identifier } });
+      }),
+      refreshDetail: (identifier) => refreshed.push(identifier),
+    });
+
+    const first = triggerRetry('GH-69');
+    assert.equal(retryState.status, 'submitting');
+    // Duplicate click while submitting is ignored
+    const duplicate = await triggerRetry('GH-69');
+    assert.equal(duplicate, null);
+    resolvePending();
+    await first;
+    assert.equal(retryState.status, 'success');
+    assert.deepEqual(refreshed, ['GH-69']);
+    assert.deepEqual(transitions.map((t) => t.status), ['submitting', 'success']);
+
+    // API 409 error sets error state and refreshes detail
+    const triggerConflict = createRetryController({
+      getSelected: () => selected,
+      getRetryState: () => retryState,
+      setRetryState: (next) => { retryState = next; },
+      requestRetry: async () => ({ ok: false, status: 409, code: 'issue_already_running', message: 'active' }),
+      refreshDetail: (identifier) => refreshed.push(identifier),
+    });
+    await triggerConflict('GH-69');
+    assert.equal(retryState.status, 'error');
+    assert.equal(retryState.message, 'Une tentative est déjà en cours pour ce ticket.');
+    assert.deepEqual(refreshed, ['GH-69', 'GH-69']);
+
+    // Switching tickets while in-flight does not overwrite the new ticket's retry state
+    let resolveStale;
+    retryState = { identifier: null, status: 'idle', message: null };
+    const triggerStale = createRetryController({
+      getSelected: () => selected,
+      getRetryState: () => retryState,
+      setRetryState: (next) => { retryState = next; },
+      requestRetry: () => new Promise((resolve) => { resolveStale = () => resolve({ ok: true, status: 202 }); }),
+      refreshDetail: (identifier) => refreshed.push(identifier),
+    });
+    const staleCall = triggerStale('GH-69');
+    selected = 'GH-70';
+    retryState = { identifier: null, status: 'idle', message: null };
+    resolveStale();
+    await staleCall;
+    assert.equal(retryState.status, 'idle');
+  });
+});

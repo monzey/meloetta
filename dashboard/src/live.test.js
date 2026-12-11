@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectDashboard, fetchIssueDetail } from './live.js';
+import { connectDashboard, fetchIssueDetail, retryIssue } from './live.js';
 
 test('loads initial state and resynchronizes after the stream reconnects', async () => {
   const values = [];
@@ -93,4 +93,50 @@ test('fetches ticket detail, encodes identifier, and distinguishes 404 from erro
     fetchDetail: async () => ({ ok: false, status: 500 }),
   });
   assert.deepEqual(failed, { ok: false, notFound: false });
+});
+
+test('retries an issue via POST without disrupting the SSE stream and surfaces API errors', async () => {
+  const requests = [];
+  const accepted = await retryIssue('GH/69', {
+    postRetry: async (url, options) => {
+      requests.push({ url, options });
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({ queued: true, issue_identifier: 'GH/69', previous_state: 'blocked' }),
+      };
+    },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/v1/GH%2F69/retry');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.status, 202);
+  assert.equal(accepted.payload.queued, true);
+
+  const conflict = await retryIssue('GH-69', {
+    postRetry: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: { code: 'issue_already_running', message: 'Issue already has an active attempt' } }),
+    }),
+  });
+  assert.deepEqual(conflict, {
+    ok: false,
+    status: 409,
+    code: 'issue_already_running',
+    message: 'Issue already has an active attempt',
+  });
+
+  const networkError = await retryIssue('GH-69', {
+    postRetry: async () => {
+      throw new Error('offline');
+    },
+  });
+  assert.deepEqual(networkError, {
+    ok: false,
+    status: 0,
+    code: 'network_error',
+    message: null,
+  });
 });

@@ -25,9 +25,98 @@ function GitStat(props) {
   );
 }
 
+export function isRetryable(detail) {
+  if (!detail || detail.running) return false;
+  if (typeof detail.retryable === 'boolean') return detail.retryable;
+  return Boolean(detail.retry)
+    || detail.last_result?.event === 'failed'
+    || detail.last_result?.event === 'local_handoff';
+}
+
+export function retryErrorMessage(result) {
+  switch (result?.code) {
+    case 'issue_already_running':
+      return 'Une tentative est déjà en cours pour ce ticket.';
+    case 'issue_not_found':
+      return 'Ce ticket n’est plus présent dans l’état en mémoire.';
+    case 'issue_not_retryable':
+      return 'Ce ticket n’est pas dans un état relançable.';
+    case 'forbidden_origin':
+      return 'Requête refusée : origine non autorisée.';
+    case 'orchestrator_unavailable':
+      return 'L’orchestrateur est indisponible.';
+    case 'network_error':
+      return 'Impossible de joindre le serveur local.';
+    default:
+      return result?.message || 'Impossible de relancer le ticket.';
+  }
+}
+
+export function createRetryController({
+  getSelected,
+  getRetryState,
+  setRetryState,
+  requestRetry,
+  refreshDetail,
+}) {
+  return async function triggerRetry(identifier) {
+    const current = getRetryState();
+    if (current.status === 'submitting' && current.identifier === identifier) {
+      return null;
+    }
+    setRetryState({
+      identifier,
+      status: 'submitting',
+      message: 'Relance en cours…',
+    });
+    const result = await requestRetry(identifier);
+    if (getSelected() !== identifier) {
+      return result;
+    }
+    if (result.ok) {
+      setRetryState({
+        identifier,
+        status: 'success',
+        message: 'Relance demandée. Vérification au prochain cycle.',
+      });
+      refreshDetail?.(identifier);
+    } else {
+      setRetryState({
+        identifier,
+        status: 'error',
+        message: retryErrorMessage(result),
+      });
+      if (result.status === 409 || result.status === 404) {
+        refreshDetail?.(identifier);
+      }
+    }
+    return result;
+  };
+}
+
 export default function TicketDetail(props) {
   const timeline = createMemo(() => [...(props.detail?.activity ?? [])].reverse());
   const ci = () => props.detail?.review?.ci;
+  const canRetry = () => isRetryable(props.detail);
+  const activeRetryState = () => {
+    const state = props.retryState;
+    if (!state || state.status === 'idle') return null;
+    if (
+      state.identifier
+      && props.detail?.issue_identifier
+      && state.identifier !== props.detail.issue_identifier
+    ) {
+      return null;
+    }
+    return state;
+  };
+  const isSubmitting = () => activeRetryState()?.status === 'submitting';
+  const retryTone = () => {
+    const status = activeRetryState()?.status;
+    if (status === 'success') return 'success';
+    if (status === 'error') return 'failure';
+    return 'info';
+  };
 
   return (
     <aside class="detail-panel" aria-labelledby="ticket-detail-heading">
@@ -109,6 +198,31 @@ export default function TicketDetail(props) {
               </Show>
               <Show when={!detail().running && !detail().retry && !detail().last_result}>
                 <p class="empty-inline">Aucune tentative active ou relance planifiée.</p>
+              </Show>
+              <Show when={canRetry()}>
+                <div class="retry-actions">
+                  <button
+                    type="button"
+                    class="retry-button"
+                    disabled={isSubmitting()}
+                    aria-busy={isSubmitting() ? 'true' : undefined}
+                    onClick={() => props.onRetry?.(detail().issue_identifier)}
+                  >
+                    {isSubmitting() ? 'Relance en cours…' : 'Relancer'}
+                  </button>
+                </div>
+              </Show>
+              <Show when={activeRetryState()?.message}>
+                {(message) => (
+                  <p
+                    class="retry-feedback"
+                    data-tone={retryTone()}
+                    role={activeRetryState()?.status === 'error' ? 'alert' : 'status'}
+                    aria-live="polite"
+                  >
+                    {message()}
+                  </p>
+                )}
               </Show>
             </section>
 

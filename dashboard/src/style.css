@@ -168,7 +168,7 @@ time, .countdown { font-variant-numeric: tabular-nums; }
 .ticket-footer { border-top: 1px solid var(--border); margin-top: .7rem; padding-top: .6rem; }
 .countdown { color: var(--warning); }
 
-.detail-trigger, .detail-close {
+.detail-trigger, .detail-close, .retry-button {
   border: 1px solid var(--border);
   border-radius: .45rem;
   background: var(--panel-alt);
@@ -179,7 +179,28 @@ time, .countdown { font-variant-numeric: tabular-nums; }
   min-height: 44px;
   cursor: pointer;
 }
-.detail-trigger:hover, .detail-close:hover { border-color: var(--accent); color: var(--accent); }
+.detail-trigger:hover, .detail-close:hover, .retry-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.retry-actions { margin-top: .75rem; }
+.retry-button {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  font-weight: 600;
+}
+.retry-button:disabled {
+  opacity: .65;
+  cursor: wait;
+}
+.retry-feedback {
+  margin-top: .6rem;
+  padding: .45rem .65rem;
+  border: 1px solid color-mix(in srgb, var(--tone, var(--muted)) 38%, transparent);
+  border-radius: .4rem;
+  background: color-mix(in srgb, var(--tone, var(--muted)) 10%, transparent);
+  color: var(--tone, var(--text));
+  font-size: .88rem;
+}
 
 .current-activity {
   margin: .5rem 0;
