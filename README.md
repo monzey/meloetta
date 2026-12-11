@@ -73,7 +73,7 @@ authentifie l’agent.
 
 `agent.max_concurrent_agents` fixe le plafond global des tentatives simultanées.
 Il accepte un entier strictement positif et vaut 10 par défaut. Le workflow du
-dépôt fixe ce plafond à 1. `agent.max_concurrent_agents_by_state` permet de
+dépôt fixe ce plafond à 2. `agent.max_concurrent_agents_by_state` permet de
 fixer un plafond par état, par exemple `{open: 2}` pour les tickets GitHub
 ouverts. Les clés ignorent la casse et les espaces aux extrémités. Les entrées
 invalides sont ignorées et la plus petite valeur valide départage les clés
