@@ -66,7 +66,7 @@ test('renders global, per-agent and active metrics with live durations', async (
   }
 });
 
-test('renders Grok in active attempts, retries, failovers, reason labels and per-agent metrics', async () => {
+async function assertAgentMetrics(kind, label) {
   const server = await createServer({
     configFile: false,
     plugins: [solid({ ssr: true })],
@@ -88,7 +88,7 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
           last_event: stamp,
           last_result: null,
           review: null,
-          agent_kind: 'grok',
+          agent_kind: kind,
           resumed_from: 'antigravity',
           resume_reason: 'agent_quota_exhausted',
           quota_retry_at: '2026-12-10T13:00:00Z',
@@ -105,14 +105,14 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
           issue_id: '44',
           issue_identifier: 'GH-44',
           issue_url: null,
-          last_event: { event: 'retry_scheduled', at: generated_at, reason: 'grok_turn_timeout' },
+          last_event: { event: 'retry_scheduled', at: generated_at, reason: `${kind}_turn_timeout` },
           last_result: null,
           review: null,
           attempt: 1,
           due_at: '2026-12-10T12:01:00Z',
           delay_ms: 60000,
-          reason: 'grok_turn_timeout',
-          agent_kind: 'grok',
+          reason: `${kind}_turn_timeout`,
+          agent_kind: kind,
         },
       ],
       issues: [
@@ -120,8 +120,8 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
           issue_id: '45',
           issue_identifier: 'GH-45',
           issue_url: null,
-          last_event: { event: 'failed', at: generated_at, reason: 'grok_permission_denied' },
-          last_result: { event: 'failed', at: generated_at, reason: 'grok_authentication_required' },
+          last_event: { event: 'failed', at: generated_at, reason: `${kind}_permission_denied` },
+          last_result: { event: 'failed', at: generated_at, reason: `${kind}_authentication_required` },
           review: null,
         },
         {
@@ -139,7 +139,7 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
       ],
       agent_totals: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
       metrics_by_agent: {
-        grok: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
+        [kind]: { input_tokens: 100, output_tokens: 7, total_tokens: 107, seconds_running: 4 },
       },
     };
     const html = renderToString(() => createComponent(SnapshotView, {
@@ -147,16 +147,20 @@ test('renders Grok in active attempts, retries, failovers, reason labels and per
       now: Date.parse(generated_at) + 1000,
       live: true,
     }));
-    assert.match(html, /Métriques par agent.*Grok.*>100<.*>7<.*>107<.*>5 s</s);
+    assert.match(html, new RegExp(`Métriques par agent.*${label}.*aria-label="Compteurs ${label}".*>100<.*>7<.*>107<.*>5 s<`, 's'));
     assert.match(html, /Synthèse des tickets.*Tentatives actives<\/dt><dd>1.*Relances<\/dt><dd>1.*Tickets suivis<\/dt><dd>3.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
-    assert.match(html, /Tentatives actives.*GH-43.*En cours.*Grok.*1 tour/s);
+    assert.match(html, new RegExp(`Tentatives actives.*GH-43.*En cours.*${label}.*1 tour`, 's'));
     assert.match(html, /title="59 s">Dans 59 s/);
     assert.match(html, /Antigravity.*Quota épuisé/s);
-    assert.match(html, /Relances.*GH-44.*Grok.*Délai de la tentative Grok dépassé/s);
-    assert.match(html, /Authentification Grok requise/);
-    assert.match(html, /Action refusée par Grok/);
+    assert.match(html, new RegExp(`Relances.*GH-44.*${label}.*Délai de la tentative ${label} dépassé`, 's'));
+    assert.ok(html.includes(`Authentification ${label} requise`));
+    assert.ok(html.includes(`Action refusée par ${label}`));
     assert.match(html, /Activité de l’agent/);
   } finally {
     await server.close();
   }
-});
+}
+
+for (const [kind, label] of [['grok', 'Grok'], ['claude', 'Claude']]) {
+  test(`renders ${label} in attempts, retries, failovers, reasons and metrics`, () => assertAgentMetrics(kind, label));
+}

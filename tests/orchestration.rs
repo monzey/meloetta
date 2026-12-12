@@ -4,14 +4,14 @@ use axum::{
     http::Request,
 };
 use meloetta::{
-    adapters::codex::Codex,
+    adapters::{claude::Claude, codex::Codex},
     agent::{
         Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReadyReview, ReviewCheck,
         ReviewObservation, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
     },
     orchestrator::Orchestrator,
     tracker::{Blocker, Routing, Ticket, Tracker, normalized},
-    workflow::{AgentKind, CodexSettings, HooksSettings, Workflow},
+    workflow::{AgentKind, ClaudeSettings, CodexSettings, HooksSettings, Workflow},
     workspace::{WorkspaceBaseSync, Workspaces},
 };
 use serde_json::{Value, json};
@@ -2561,17 +2561,24 @@ async fn structured_logs_correlate_sessions_with_withdrawals_and_retries() {
 
 #[tokio::test(start_paused = true)]
 async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
-    use meloetta::workflow::AgentKind;
+    local_handoff_survives_restart(AgentKind::Antigravity, "antigravity").await;
+}
 
+#[tokio::test(start_paused = true)]
+async fn claude_local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
+    local_handoff_survives_restart(AgentKind::Claude, "claude").await;
+}
+
+async fn local_handoff_survives_restart(kind: AgentKind, name: &str) {
     let capture = capture_logs();
-    let issue = "agy-without-usage";
+    let issue = format!("{name}-without-usage");
     let (temp, workspaces, _) = workspace_fixture(100, 1);
     let path = temp.path().join("WORKFLOW.md");
     let tracker = FakeTracker::default();
-    tracker.0.lock().unwrap().tickets = vec![ticket(issue, 1), ticket("second", 2)];
+    tracker.0.lock().unwrap().tickets = vec![ticket(&issue, 1), ticket("second", 2)];
     let start = || {
         let mut workflow = Workflow::load(&path).unwrap();
-        workflow.settings.agent.kind = AgentKind::Antigravity;
+        workflow.settings.agent.kind = kind;
         let (launches, pending) = mpsc::unbounded_channel();
         let mut runner = Orchestrator::new(
             workflow,
@@ -2603,7 +2610,7 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
         .unwrap();
     step(60).await;
     let snapshot = dashboard_json(&router, "/api/v1/state").await;
-    assert_eq!(snapshot["running"][0]["agent_kind"], "antigravity");
+    assert_eq!(snapshot["running"][0]["agent_kind"], name);
     assert_eq!(snapshot["running"][0]["tokens"], Value::Null);
     assert_eq!(
         snapshot["running"][0]["last_event"]["event"],
@@ -2613,7 +2620,7 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
     assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
     assert_eq!(snapshot["agent_totals"]["seconds_running"], 0.06);
     assert_eq!(
-        snapshot["metrics_by_agent"]["antigravity"]["seconds_running"],
+        snapshot["metrics_by_agent"][name]["seconds_running"],
         0.06
     );
 
@@ -2633,7 +2640,7 @@ async fn local_handoff_survives_restart_until_the_operator_rearms_the_copy() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
         .find(|fields| fields["issue_id"] == issue && fields["event"] == "session_metrics")
         .unwrap();
-    assert_eq!(metrics["agent_kind"], "antigravity");
+    assert_eq!(metrics["agent_kind"], name);
     assert_eq!(metrics["seconds_running"], 0.06);
     assert_eq!(metrics["total_tokens"], 0);
 
@@ -2836,8 +2843,185 @@ async fn grok_obeys_its_own_stall_timeout_and_disables_when_non_positive() {
     fixture.stop().await;
 }
 
+#[derive(Clone)]
+struct ClaudeWithFallback {
+    claude: Claude,
+    codex_has_quota: bool,
+    launches: mpsc::UnboundedSender<(AgentKind, PathBuf)>,
+}
+
+impl Agent for ClaudeWithFallback {
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        let agent = self.clone();
+        async move {
+            let _ = agent.launches.send((run.agent_kind, run.cwd.clone()));
+            if run.agent_kind == AgentKind::Claude {
+                agent.claude.run(run, stop, events).await
+            } else {
+                std::fs::write(run.cwd.join("checkpoint.txt"), "Codex").unwrap();
+                if agent.codex_has_quota {
+                    Outcome::QuotaExhausted(None)
+                } else {
+                    Outcome::LocalHandoff
+                }
+            }
+        }
+    }
+}
+
+fn claude_workflow_fixture(
+    scenario: &str,
+) -> (tempfile::TempDir, Workspaces, Workflow, FakeTracker, Claude) {
+    let (temp, workspaces, mut workflow) = workspace_fixture(25, 1);
+    let source = temp.path().join("source");
+    std::fs::write(source.join("scenario.txt"), scenario).unwrap();
+    git(&source, &["add", "scenario.txt"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Claude scenario",
+        ],
+    );
+    workflow.settings.claude = ClaudeSettings {
+        executable: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.sh"),
+        ..Default::default()
+    };
+    let claude = Claude::new(&workflow.settings.claude, "TEST_TRACKER_TOKEN").unwrap();
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("GH-73", 1)];
+    (temp, workspaces, workflow, tracker, claude)
+}
+
+#[tokio::test]
+async fn claude_switches_in_both_directions_on_quota_and_preserves_the_copy() {
+    for (primary, fallback, scenario, usage) in [
+        (AgentKind::Claude, AgentKind::Codex, "quota", 10),
+        (AgentKind::Codex, AgentKind::Claude, "success", 25),
+    ] {
+        let (_temp, workspaces, mut workflow, tracker, claude) = claude_workflow_fixture(scenario);
+        workflow.settings.agent.kind = primary;
+        workflow.settings.agent.fallback = vec![fallback];
+        let (launches, mut started) = mpsc::unbounded_channel();
+        let mut runner = Orchestrator::new(
+            workflow,
+            workspaces,
+            tracker,
+            ClaudeWithFallback {
+                claude,
+                codex_has_quota: primary == AgentKind::Codex,
+                launches,
+            },
+        );
+        let router = runner.enable_dashboard().router();
+        let (shutdown, receiver) = watch::channel(false);
+        let worker = tokio::spawn(runner.run(receiver));
+        timeout(Duration::from_secs(8), async {
+            let (kind, copy) = started.recv().await.unwrap();
+            assert_eq!(kind, primary);
+            assert_eq!(started.recv().await.unwrap(), (fallback, copy.clone()));
+            let snapshot = loop {
+                let state = dashboard_json(&router, "/api/v1/state").await;
+                if state["issues"][0]["last_result"]["event"] == "local_handoff" {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(copy.join(".git/meloetta-local-handoff").is_file());
+            assert_eq!(
+                std::fs::read_to_string(copy.join("checkpoint.txt")).unwrap(),
+                "Codex"
+            );
+            assert_eq!(
+                std::fs::read_to_string(copy.join("cwd.txt"))
+                    .unwrap()
+                    .trim(),
+                copy.to_str().unwrap()
+            );
+            assert_eq!(
+                snapshot["metrics_by_agent"]["claude"]["total_tokens"],
+                usage
+            );
+            assert!(
+                snapshot["metrics_by_agent"]["claude"]["seconds_running"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.0
+            );
+            let detail = dashboard_json(&router, "/api/v1/GH-73").await;
+            let transition = if primary == AgentKind::Claude {
+                "Bascule d’agent : Claude → Codex"
+            } else {
+                "Bascule d’agent : Codex → Claude"
+            };
+            assert!(detail["activity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["summary"] == transition));
+            shutdown.send(true).unwrap();
+            worker.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn claude_stall_limit_stops_the_process_and_schedules_a_retry() {
+    let (_temp, workspaces, mut workflow, tracker, claude) = claude_workflow_fixture("stalled");
+    workflow.settings.agent.kind = AgentKind::Claude;
+    workflow.settings.claude.stall_timeout_ms = 250;
+    workflow.settings.codex.stall_timeout_ms = 0;
+    let mut runner = Orchestrator::new(workflow, workspaces, tracker, claude);
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let worker = tokio::spawn(runner.run(receiver));
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let state = dashboard_json(&router, "/api/v1/state").await;
+            if state["retrying"][0]["reason"] == "agent_stalled" {
+                assert!(
+                    state["metrics_by_agent"]["claude"]["seconds_running"]
+                        .as_f64()
+                        .unwrap()
+                        > 0.0
+                );
+                assert_eq!(state["counts"]["running"], 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.send(true).unwrap();
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
+    hot_reload_validates_executable(AgentKind::Grok, "Grok").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_reload_validates_claude_executable_and_switches_to_claude() {
+    hot_reload_validates_executable(AgentKind::Claude, "Claude").await;
+}
+
+async fn hot_reload_validates_executable(kind: AgentKind, label: &str) {
     use meloetta::adapters::grok::Grok;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2846,12 +3030,13 @@ async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
     let workflow_path = temp.path().join("WORKFLOW.md");
     let source = temp.path().join("source");
     let root = temp.path().join("workspaces");
-    let valid_grok = temp.path().join("grok-bin");
-    std::fs::write(&valid_grok, "#!/usr/bin/env bash\nexit 0\n").unwrap();
-    std::fs::set_permissions(&valid_grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let name = label.to_ascii_lowercase();
+    let valid = temp.path().join(format!("{name}-bin"));
+    std::fs::write(&valid, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let tracker = FakeTracker::default();
-    tracker.0.lock().unwrap().tickets = vec![ticket("grok-reload", 1)];
+    tracker.0.lock().unwrap().tickets = vec![ticket(&format!("{name}-reload"), 1)];
     let tracker_clone = tracker.clone();
     let (launch, launches) = mpsc::unbounded_channel();
     let runner = Orchestrator::from_workflow(workflow_path.clone(), move |workflow| {
@@ -2859,9 +3044,18 @@ async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
         if settings
             .agent
             .preference()
-            .any(|kind| kind == AgentKind::Grok)
+            .any(|candidate| candidate == kind)
         {
-            Grok::new(&settings.grok, settings.tracker.provider.token_name())?;
+            let token_name = settings.tracker.provider.token_name();
+            match kind {
+                AgentKind::Grok => {
+                    Grok::new(&settings.grok, token_name)?;
+                }
+                AgentKind::Claude => {
+                    Claude::new(&settings.claude, token_name)?;
+                }
+                _ => unreachable!(),
+            }
         }
         let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
             .map_err(|error| format!("invalid workspace configuration: {error}"))?;
@@ -2881,13 +3075,16 @@ async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
     let first = fixture.launch().await;
     assert_eq!(first.run.agent_kind, AgentKind::Codex);
 
-    let missing_grok = fixture._temp.path().join("missing-grok");
-    fixture.replace_workflow(&format!(
-        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  kind: grok\n  max_retry_backoff_ms: 12000\n  max_turns: 1\ngrok:\n  executable: {}\n---\n{{{{ issue.description }}}}",
-        root.display(),
-        source.display(),
-        missing_grok.display(),
-    ));
+    let workflow_for = |selection: &str, executable: &Path| {
+        format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  {selection}\n  max_retry_backoff_ms: 12000\n  max_turns: 1\n{name}:\n  executable: {}\n---\n{{{{ issue.description }}}}",
+            root.display(),
+            source.display(),
+            executable.display(),
+        )
+    };
+    let missing = fixture._temp.path().join("missing-bin");
+    fixture.replace_workflow(&workflow_for(&format!("fallback: [{name}]"), &missing));
     first.finish.send(Outcome::Transient("retry")).unwrap();
     step(100).await;
 
@@ -2895,20 +3092,16 @@ async fn hot_reload_validates_grok_executable_and_switches_to_grok() {
     assert!(logs.lines().any(|line| {
         let record: Value = serde_json::from_str(line).unwrap();
         record["fields"]["event"] == "workflow_reload_failed"
-            && record["fields"]["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("Grok executable is unavailable"))
+            && record["fields"]["reason"].as_str().is_some_and(|reason| {
+                reason.contains(&format!("{label} executable is unavailable"))
+            })
     }));
 
-    fixture.replace_workflow(&format!(
-        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GITHUB_TEST_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: {}\n  source: {}\npolling:\n  interval_ms: 100\nagent:\n  kind: grok\n  max_retry_backoff_ms: 12000\n  max_turns: 1\ngrok:\n  executable: {}\n---\n{{{{ issue.description }}}}",
-        root.display(),
-        source.display(),
-        valid_grok.display(),
-    ));
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.replace_workflow(&workflow_for(&format!("kind: {name}"), &valid));
     step(10_000).await;
     let second = fixture.launch().await;
-    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    assert_eq!(second.run.agent_kind, kind);
     second.finish.send(Outcome::Permanent("done")).unwrap();
     fixture.stop().await;
 }

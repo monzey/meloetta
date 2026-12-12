@@ -26,6 +26,8 @@ pub struct Settings {
     pub antigravity: AntigravitySettings,
     #[serde(default)]
     pub grok: GrokSettings,
+    #[serde(default)]
+    pub claude: ClaudeSettings,
     pub github_publish: Option<GitHubPublishSettings>,
     #[serde(default)]
     pub server: ServerSettings,
@@ -260,6 +262,7 @@ pub enum AgentKind {
     Codex,
     Antigravity,
     Grok,
+    Claude,
     #[serde(other)]
     Unknown,
 }
@@ -270,6 +273,7 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Grok => "grok",
+            Self::Claude => "claude",
             Self::Unknown => "unknown",
         }
     }
@@ -314,6 +318,59 @@ impl Default for GrokSettings {
             permission_mode: None,
             sandbox: None,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeSettings {
+    pub executable: PathBuf,
+    pub turn_timeout_ms: u64,
+    pub stall_timeout_ms: i64,
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        Self {
+            executable: "claude".into(),
+            turn_timeout_ms: 3_600_000,
+            stall_timeout_ms: 300_000,
+            model: None,
+            permission_mode: None,
+        }
+    }
+}
+
+impl ClaudeSettings {
+    fn validate(&mut self) -> Result<(), String> {
+        self.executable = expand_local_path(&self.executable, "claude.executable")?;
+        if self.turn_timeout_ms == 0 {
+            return Err("claude.turn_timeout_ms must be positive".into());
+        }
+        if self
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err("claude.model must be nonempty".into());
+        }
+        if self.permission_mode.as_deref().is_some_and(|mode| {
+            !matches!(
+                mode,
+                "default"
+                    | "manual"
+                    | "acceptEdits"
+                    | "plan"
+                    | "auto"
+                    | "dontAsk"
+                    | "bypassPermissions"
+            )
+        }) {
+            return Err("claude.permission_mode must be one of default, manual, acceptEdits, plan, auto, dontAsk, or bypassPermissions".into());
+        }
+        Ok(())
     }
 }
 
@@ -558,13 +615,14 @@ impl Workflow {
             match kind {
                 AgentKind::Unknown => {
                     return Err(
-                        "unknown agent.kind or agent.fallback; expected codex, antigravity, or grok"
+                        "unknown agent.kind or agent.fallback; expected codex, antigravity, grok, or claude"
                             .into(),
                     );
                 }
                 AgentKind::Antigravity if settings.antigravity.turn_timeout_ms == 0 => {
                     return Err("antigravity.turn_timeout_ms must be positive".into());
                 }
+                AgentKind::Claude => settings.claude.validate()?,
                 AgentKind::Grok => {
                     if settings.grok.turn_timeout_ms == 0 {
                         return Err("grok.turn_timeout_ms must be positive".into());

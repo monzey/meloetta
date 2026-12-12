@@ -67,6 +67,20 @@ export const reasons = {
   grok_prompt_file_unavailable: 'Fichier temporaire de prompt Grok indisponible',
   grok_publication_channel_unavailable: 'Canal de publication Grok indisponible',
   grok_publication_pending: 'Publication Grok en attente',
+  claude_executable_unavailable: 'Exécutable Claude indisponible',
+  claude_authentication_required: 'Authentification Claude requise',
+  claude_permission_denied: 'Action refusée par Claude',
+  claude_turn_timeout: 'Délai de la tentative Claude dépassé',
+  claude_missing_result: 'Résultat Claude manquant',
+  claude_result_failed: 'Échec signalé par Claude',
+  claude_exit_failed: 'Le processus Claude a échoué',
+  claude_read_failed: 'Lecture du flux Claude impossible',
+  claude_wait_failed: 'Attente du processus Claude impossible',
+  claude_invalid_json: 'Sortie JSON Claude invalide',
+  claude_invalid_frame: 'Trame Claude invalide',
+  claude_prompt_write_failed: 'Transmission du prompt à Claude impossible',
+  claude_publication_channel_unavailable: 'Canal de publication Claude indisponible',
+  claude_publication_pending: 'Publication Claude en attente',
   workspace_handoff_failed: 'Enregistrement de la remise locale impossible',
   issue_refresh_failed: 'Lecture du ticket impossible',
   review_handoff_pending: 'Remise en revue en attente',
@@ -91,7 +105,7 @@ export const reasons = {
   operator_retry_requested: 'Relance demandée par l’opérateur',
 };
 
-export const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok' };
+export const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok', claude: 'Claude' };
 
 export const ciLabels = {
   unknown: 'CI inconnue',

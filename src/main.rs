@@ -2,6 +2,7 @@ use futures_util::future::Either;
 use meloetta::{
     adapters::{
         antigravity::Antigravity,
+        claude::Claude,
         codex::Codex,
         github::{
             GitHub,
@@ -97,6 +98,7 @@ struct WorkflowAgents {
     codex: Option<Codex>,
     antigravity: Option<Antigravity>,
     grok: Option<Grok>,
+    claude: Option<Claude>,
     publisher: Option<Arc<Publisher>>,
 }
 
@@ -113,6 +115,10 @@ impl Agent for WorkflowAgents {
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Grok => self
                 .grok
+                .as_ref()
+                .is_some_and(|agent| agent.supports_publication(kind)),
+            AgentKind::Claude => self
+                .claude
                 .as_ref()
                 .is_some_and(|agent| agent.supports_publication(kind)),
             AgentKind::Unknown => false,
@@ -200,22 +206,28 @@ impl Agent for WorkflowAgents {
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> impl Future<Output = meloetta::agent::Outcome> + Send + 'static {
         match run.agent_kind {
-            AgentKind::Codex => Either::Left(
+            AgentKind::Codex => Either::Left(Either::Left(
                 self.codex
                     .as_ref()
                     .expect("configured Codex")
                     .run(run, stop, events),
-            ),
-            AgentKind::Antigravity => Either::Right(Either::Left(
+            )),
+            AgentKind::Antigravity => Either::Left(Either::Right(
                 self.antigravity
                     .as_ref()
                     .expect("configured Antigravity")
                     .run(run, stop, events),
             )),
-            AgentKind::Grok => Either::Right(Either::Right(
+            AgentKind::Grok => Either::Right(Either::Left(
                 self.grok
                     .as_ref()
                     .expect("configured Grok")
+                    .run(run, stop, events),
+            )),
+            AgentKind::Claude => Either::Right(Either::Right(
+                self.claude
+                    .as_ref()
+                    .expect("configured Claude")
                     .run(run, stop, events),
             )),
             AgentKind::Unknown => unreachable!("agent preferences are validated"),
@@ -244,6 +256,12 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .preference()
         .any(|kind| kind == AgentKind::Codex)
         .then(|| Codex::new(config.codex.clone(), tracker_secret.into()));
+    let mut claude = config
+        .agent
+        .preference()
+        .any(|kind| kind == AgentKind::Claude)
+        .then(|| Claude::new(&config.claude, tracker_secret))
+        .transpose()?;
     let tracker_token = config.tracker.provider.token()?;
     let publisher = if let Some(publication) = &config.github_publish {
         let token =
@@ -258,6 +276,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         let publisher = Arc::new(publisher);
         antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));
         grok = grok.map(|agent| agent.with_publisher(publisher.clone()));
+        claude = claude.map(|agent| agent.with_publisher(publisher.clone()));
         codex = codex.map(|agent| agent.with_publisher(publisher.clone()));
         Some(publisher)
     } else {
@@ -279,6 +298,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
             codex,
             antigravity,
             grok,
+            claude,
             publisher,
         },
     ))
@@ -436,6 +456,25 @@ mod tests {
                 assert!(error.contains("Grok executable is unavailable"));
                 assert!(error.contains(executable.to_str().unwrap()));
             }
+        }
+    }
+    #[test]
+    fn claude_preflight_rejects_an_unavailable_primary_or_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("not-executable");
+        std::fs::write(&executable, "").unwrap();
+        for selection in ["  kind: claude\n", "  fallback: [claude]\n"] {
+            let workflow = Workflow::parse(&format!(
+                "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\nagent:\n{selection}claude:\n  executable: {}\n---\n",
+                executable.display(),
+            ))
+            .unwrap();
+            let error = configure(&workflow).err().unwrap();
+            assert!(
+                error.contains("Claude executable is unavailable"),
+                "{error}"
+            );
+            assert!(error.contains(executable.to_str().unwrap()));
         }
     }
 }

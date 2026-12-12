@@ -1,0 +1,231 @@
+use meloetta::{
+    adapters::claude::Claude,
+    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    tracker::Ticket,
+    workflow::{AgentKind, ClaudeSettings},
+};
+use std::{fs, path::PathBuf, process::Command, time::Duration};
+use time::OffsetDateTime;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{sleep, timeout},
+};
+
+fn fixture(scenario: &str, turn_timeout_ms: u64) -> (tempfile::TempDir, Claude, Run) {
+    // Execute the immutable, executable fixture in place to avoid concurrent writers (ETXTBSY).
+    let executable =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.sh");
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("scenario.txt"), scenario).unwrap();
+    let agent = Claude::new(
+        &ClaudeSettings {
+            executable,
+            turn_timeout_ms,
+            model: Some("sonnet".into()),
+            permission_mode: Some("dontAsk".into()),
+            ..Default::default()
+        },
+        "LANG",
+    )
+    .unwrap();
+    let run = Run {
+        key: 7,
+        agent_kind: AgentKind::Claude,
+        ticket: Ticket::default(),
+        cwd: cwd.path().canonicalize().unwrap(),
+        prompt: "GH-73\nVérifier la copie.\n".into(),
+        max_turns: 20,
+    };
+    (cwd, agent, run)
+}
+
+async fn attempt(agent: Claude, run: Run) -> (Outcome, Vec<SessionEvent>) {
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(agent.run(run, cancel, events));
+    timeout(Duration::from_secs(8), async {
+        let mut received = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                reply.send(Ok(())).unwrap();
+            } else {
+                received.push(event);
+            }
+        }
+        (task.await.unwrap(), received)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_usage() {
+    const TEST: &str =
+        "launches_in_the_copy_without_service_secrets_and_reports_activity_and_usage";
+    if std::env::var_os("MELOETTA_CLAUDE_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_CLAUDE_TEST_CHILD", "1")
+            .env("LANG", "custom-tracker-secret")
+            .env("MELOETTA_GITHUB_TOKEN", "test-token")
+            .env("MELOETTA_GITHUB_PUBLISH_TOKEN", "test-token")
+            .env("MELOETTA_NOTIFY_TOKEN", "test-token")
+            .env("GH_TOKEN", "test-token")
+            .env("GITHUB_TOKEN", "test-token")
+            .env("ANTHROPIC_API_KEY", "claude-test-key")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (_dir, agent, run) = fixture("success", 5_000);
+    let cwd = run.cwd.clone();
+    let prompt = run.prompt.clone();
+    let (outcome, events) = attempt(agent, run).await;
+    assert_eq!(outcome, Outcome::LocalHandoff);
+    assert_eq!(
+        fs::read_to_string(cwd.join("cwd.txt")).unwrap().trim(),
+        cwd.to_str().unwrap()
+    );
+    assert_eq!(fs::read_to_string(cwd.join("prompt.txt")).unwrap(), prompt);
+    assert_eq!(
+        fs::read_to_string(cwd.join("options.txt")).unwrap(),
+        "--model\nsonnet\n--permission-mode\ndontAsk\n"
+    );
+    assert!(
+        fs::read_to_string(cwd.join("locale.txt"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("auth.txt")).unwrap(),
+        "claude-test-key"
+    );
+    assert!(
+        matches!(events[0], SessionEvent::Started { key: 7, ref session_id } if session_id == "claude-test")
+    );
+    let steps = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Activity {
+                step: Some(step), ..
+            } => Some(step),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for kind in [
+        ActivityKind::Command,
+        ActivityKind::File,
+        ActivityKind::Tool,
+        ActivityKind::Message,
+        ActivityKind::Thinking,
+    ] {
+        assert!(steps.iter().any(|step| step.kind == kind), "{kind:?}");
+    }
+    assert!(steps.iter().any(|step| step.summary == "src/main.rs"));
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.summary == "cargo test"
+                && step.status == Some(ActivityStatus::Completed))
+    );
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::Activity { turn_summary: Some(summary), .. } if summary == "Travail terminé. [REDACTED]")));
+    assert!(events.iter().any(
+        |event| matches!(event, SessionEvent::Metrics { usage, .. } if *usage == TokenUsage {
+            input_tokens: Some(20), output_tokens: Some(5), total_tokens: Some(25),
+        })
+    ));
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::ReportedDuration { key: 7, duration } if *duration == Duration::from_millis(42))));
+}
+
+#[tokio::test]
+async fn maps_blockages_and_only_exposes_sanitized_details() {
+    for (scenario, reason) in [
+        ("auth", "claude_authentication_required"),
+        ("permission", "claude_permission_denied"),
+    ] {
+        let (_dir, agent, run) = fixture(scenario, 5_000);
+        let (outcome, events) = attempt(agent, run).await;
+        assert_eq!(outcome, Outcome::Permanent(reason));
+        let summaries = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Activity {
+                    turn_summary: Some(summary),
+                    ..
+                } => Some(summary.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            summaries
+                .iter()
+                .any(|summary| summary.contains("[REDACTED]"))
+        );
+        assert!(summaries.iter().all(
+            |summary| !summary.contains("example-secret") && !summary.contains("secret-value")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn classifies_quota_and_invalid_completion() {
+    for (scenario, expected) in [
+        (
+            "quota",
+            Outcome::QuotaExhausted(Some(
+                OffsetDateTime::from_unix_timestamp(2_147_483_647).unwrap(),
+            )),
+        ),
+        ("quota_status", Outcome::QuotaExhausted(None)),
+        (
+            "expired_login",
+            Outcome::Permanent("claude_authentication_required"),
+        ),
+        ("service_timeout", Outcome::Transient("claude_turn_timeout")),
+        (
+            "missing_result",
+            Outcome::Transient("claude_missing_result"),
+        ),
+        (
+            "success_exit_failed",
+            Outcome::Transient("claude_exit_failed"),
+        ),
+        ("malformed", Outcome::Permanent("claude_invalid_json")),
+        ("stalled", Outcome::Transient("claude_turn_timeout")),
+    ] {
+        let (_dir, agent, run) = fixture(scenario, if scenario == "stalled" { 300 } else { 5_000 });
+        assert_eq!(attempt(agent, run).await.0, expected, "{scenario}");
+    }
+}
+
+#[tokio::test]
+async fn cancellation_reaps_the_cli_process() {
+    let (dir, agent, run) = fixture("stalled", 60_000);
+    let (stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(agent.run(run, cancel, events));
+    timeout(Duration::from_secs(5), async {
+        assert!(matches!(
+            receiver.recv().await,
+            Some(SessionEvent::Started { .. })
+        ));
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(dir.path().join("child.txt"))
+                && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        stop.send(true).unwrap();
+        assert_eq!(task.await.unwrap(), Outcome::Cancelled);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    })
+    .await
+    .unwrap();
+}

@@ -732,3 +732,105 @@ async fn blocked_report_contract_labels_deduplicates_comments_and_respects_error
     );
     assert_eq!(requests.await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
+    use meloetta::{
+        adapters::{claude::Claude, github::publish::Publisher},
+        agent::{Agent, Outcome, Run, SessionEvent},
+        tracker::Ticket,
+        workflow::{AgentKind, ClaudeSettings, GitHubReviewSettings},
+    };
+    use serde_json::Value;
+    use std::{fs, path::PathBuf};
+    use tokio::{
+        sync::{mpsc, watch},
+        time::{Duration, timeout},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.sh");
+    fs::write(dir.path().join("scenario.txt"), "publish").unwrap();
+    fs::write(dir.path().join("helper"), env!("CARGO_BIN_EXE_meloetta")).unwrap();
+    let agent = Claude::new(
+        &ClaudeSettings {
+            executable,
+            ..Default::default()
+        },
+        "MELOETTA_GITHUB_TOKEN",
+    )
+    .unwrap()
+    .with_publisher(
+        Publisher::new(
+            "test/project",
+            "main",
+            "test-write-token".into(),
+            "test-read-token",
+        )
+        .unwrap()
+        .with_review(GitHubReviewSettings {
+            label: "meloetta".into(),
+            workflow: "nix.yml".into(),
+        }),
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(
+        Run {
+            agent_kind: AgentKind::Claude,
+            key: 1,
+            ticket: Ticket {
+                id: "321".into(),
+                identifier: "GH-12".into(),
+                state: "open".into(),
+                native_ref: Some(serde_json::json!({"number":12})),
+                ..Ticket::default()
+            },
+            cwd: dir.path().canonicalize().unwrap(),
+            prompt: "Check publication via Claude.".into(),
+            max_turns: 1,
+        },
+        cancel,
+        events,
+    ));
+    let outcome = timeout(Duration::from_secs(10), async {
+        while let Some(event) = receiver.recv().await {
+            match event {
+                SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+                SessionEvent::HandoffStarted { ready, .. } => ready.send(()).unwrap(),
+                _ => {}
+            }
+        }
+        session.await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Transient("review_handoff_pending"));
+    let prompt = fs::read_to_string(dir.path().join("prompt.txt")).unwrap();
+    for (file, tool, diagnostic) in [
+        (
+            "feedback",
+            "github_review_feedback",
+            "request: review feedback expects an empty object",
+        ),
+        (
+            "reply",
+            "github_publish",
+            "request: commit must be a full lowercase SHA",
+        ),
+        (
+            "handoff",
+            "github_handoff",
+            "request: commit must be a full lowercase SHA",
+        ),
+    ] {
+        assert!(prompt.contains(tool));
+        let reply: Value =
+            serde_json::from_slice(&fs::read(dir.path().join(file)).unwrap()).unwrap();
+        assert_eq!(reply["success"], false, "{tool}");
+        assert_eq!(reply["text"], diagnostic, "{tool}");
+    }
+    let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
+    assert!(!std::path::Path::new(socket.trim()).exists());
+}

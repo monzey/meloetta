@@ -1,5 +1,6 @@
 import { For, Show, createMemo } from 'solid-js';
 import { duration, exactDuration, exactTokens, tokens } from './format.js';
+import { agents } from './labels.js';
 import { AgentBadge } from './TicketStatus.jsx';
 
 const percent = new Intl.NumberFormat('fr', { style: 'percent', maximumFractionDigits: 1 });
@@ -116,6 +117,7 @@ export default function Metrics(props) {
                             <Totals
                               usage={current()}
                               duration={current().seconds_running + elapsed() * activeCount()}
+                              label={`Compteurs ${agents[kind] ?? kind}`}
                             />
                           </div>
                         )}

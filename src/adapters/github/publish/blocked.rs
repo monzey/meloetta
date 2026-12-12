@@ -167,6 +167,22 @@ fn readable_reason(code: &str) -> String {
         "grok_invalid_json" => "Sortie JSON Grok invalide".into(),
         "grok_prompt_file_unavailable" => "Fichier temporaire de prompt Grok indisponible".into(),
         "grok_publication_channel_unavailable" => "Canal de publication Grok indisponible".into(),
+        "claude_executable_unavailable" => "Exécutable Claude indisponible".into(),
+        "claude_authentication_required" => "Authentification Claude requise".into(),
+        "claude_permission_denied" => "Action refusée par Claude".into(),
+        "claude_turn_timeout" => "Délai de la tentative Claude dépassé".into(),
+        "claude_missing_result" => "Résultat Claude manquant".into(),
+        "claude_result_failed" => "Échec signalé par Claude".into(),
+        "claude_exit_failed" => "Le processus Claude a échoué".into(),
+        "claude_read_failed" => "Lecture du flux Claude impossible".into(),
+        "claude_wait_failed" => "Attente du processus Claude impossible".into(),
+        "claude_invalid_json" => "Sortie JSON Claude invalide".into(),
+        "claude_invalid_frame" => "Trame Claude invalide".into(),
+        "claude_prompt_write_failed" => "Transmission du prompt à Claude impossible".into(),
+        "claude_publication_channel_unavailable" => {
+            "Canal de publication Claude indisponible".into()
+        }
+        "claude_publication_pending" => "Publication Claude en attente".into(),
         "workspace_preparation_failed" => "Préparation de la copie de travail impossible".into(),
         "workspace_handoff_failed" => "Enregistrement de la remise locale impossible".into(),
         "prompt_render_failed" => "Construction du prompt impossible".into(),
@@ -182,6 +198,7 @@ fn format_blocked_comment(report: &BlockedReport, marker: &str) -> String {
         Some(AgentKind::Codex) => "Codex (`codex`)",
         Some(AgentKind::Antigravity) => "Antigravity (`antigravity`)",
         Some(AgentKind::Grok) => "Grok (`grok`)",
+        Some(AgentKind::Claude) => "Claude (`claude`)",
         Some(AgentKind::Unknown) | None => "Meloetta (orchestrateur)",
     };
     let readable = readable_reason(&report.reason);
