@@ -590,7 +590,11 @@ passer la CI avant que la PR soit remise en revue.
 Pour demander une révision, écris dans la PR et remets le label sur l'issue.
 Le prochain cycle éligible reprend la même copie, même après un redémarrage.
 `github_review_feedback` y fournit les revues, les commentaires et les fils
-non résolus. Une PR fermée ou fusionnée bloque la révision. Si le retrait
+non résolus. La permission `actions: read` permet aussi de lire jusqu’à trois
+jobs en échec du dernier run pour le SHA de la PR, avec leur lien, leur étape en
+échec et jusqu’à 40 lignes nettoyées par job (4 Kio maximum). Si un log est
+indisponible, le job et les autres retours de revue restent accessibles.
+Une PR fermée ou fusionnée bloque la révision. Si le retrait
 du label échoue, rejoue `github_handoff` avec le même SHA.
 
 ### Signaler les blocages définitifs sur l’issue GitHub

@@ -547,7 +547,14 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
 async fn fixture_with_bodies(
     responses: Vec<String>,
 ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture_with_bodies_at("127.0.0.1:0", responses).await
+}
+
+async fn fixture_with_bodies_at(
+    address: &str,
+    responses: Vec<String>,
+) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+    let listener = TcpListener::bind(address).await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let mut requests = Vec::new();
@@ -576,6 +583,178 @@ async fn fixture_with_bodies(
         requests
     });
     (url, task)
+}
+
+#[tokio::test]
+async fn review_feedback_downloads_bounded_logs_without_forwarding_authorization() {
+    review_ci_http_contract(response("404 Not Found", "", "{}")).await;
+}
+
+#[tokio::test]
+async fn review_feedback_rejects_an_oversized_log_without_a_content_length() {
+    let oversized = "x".repeat(2 * 1024 * 1024 + 1);
+    review_ci_http_contract(format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{oversized}\r\n0\r\n\r\n",
+        oversized.len()
+    )).await;
+}
+
+async fn review_ci_http_contract(unavailable_storage_response: String) {
+    use meloetta::{
+        adapters::github::publish::Publisher, tracker::Ticket, workflow::GitHubReviewSettings,
+    };
+    use serde_json::{Value, json};
+
+    let commit = "a".repeat(40);
+    let repo = json!({"full_name": "test/repo"});
+    let pull = json!({
+        "number": 27, "state": "open", "draft": true,
+        "base": {"ref": "main", "repo": repo},
+        "head": {"ref": "meloetta/GH-2", "sha": commit, "repo": repo}
+    });
+    let page = |connection: &str, nodes: Value| {
+        let scope = json!({
+            "number": 27, "state": "OPEN", "headRefName": "meloetta/GH-2", "baseRefName": "main",
+            "repository": {"nameWithOwner": "test/repo"}, "headRepository": {"nameWithOwner": "test/repo"},
+            connection: {"nodes": nodes, "pageInfo": {"hasNextPage": false}}
+        });
+        response(
+            "200 OK",
+            "",
+            &json!({"data":{"repository":{"pullRequest":scope}}}).to_string(),
+        )
+    };
+    let run = json!({"workflow_runs": [{
+        "id": 50, "event": "pull_request", "status": "completed", "conclusion": "failure",
+        "head_sha": commit, "head_branch": "meloetta/GH-2", "pull_requests": [{"number": 27}]
+    }]});
+    let jobs = json!({"jobs": [
+        {"id": 10, "name": "build", "conclusion": "failure", "steps": [
+            {"name": "setup", "conclusion": "success"}, {"name": "test", "conclusion": "failure"}
+        ]},
+        {"id": 11, "name": "lint", "conclusion": "failure"},
+        {"id": 12, "name": "package", "conclusion": "timed_out"}
+    ]});
+    let raw = format!(
+        "{}\x1b[31mERROR {} fixture-publish-sensitive fixture-track\x1b[0ming-sensitive\x1b[0m\n",
+        "early line\n".repeat(50),
+        "é".repeat(2200)
+    );
+    let (storage, storage_requests) = fixture_with_bodies_at("127.0.0.2:0", vec![
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{raw}", raw.len()),
+        unavailable_storage_response,
+    ]).await;
+    let redirect = |path| {
+        response(
+            "302 Found",
+            &format!("Location: {storage}{path}?sig=fixture-signature\r\n"),
+            "",
+        )
+    };
+    let (url, api_requests) = fixture_with_bodies(vec![
+        response("200 OK", "", &repo.to_string()),
+        response("200 OK", "", r#"{"name":"main"}"#),
+        response("200 OK", "", &json!([pull]).to_string()),
+        response("200 OK", "", &pull.to_string()),
+        page("reviews", json!([])),
+        page(
+            "comments",
+            json!([{"body": "Le commentaire reste disponible"}]),
+        ),
+        page("reviewThreads", json!([])),
+        response("200 OK", "", &run.to_string()),
+        response("200 OK", "", &jobs.to_string()),
+        redirect("current"),
+        response("403 Forbidden", "", "{}"),
+        redirect("expired"),
+    ])
+    .await;
+    let publisher = Publisher::with_api(
+        &url,
+        "test/repo",
+        "main",
+        "fixture-publish-sensitive".into(),
+        "fixture-tracking-sensitive",
+    )
+    .unwrap()
+    .with_review(GitHubReviewSettings {
+        label: "meloetta".into(),
+        workflow: "nix.yml".into(),
+    });
+    let ticket = Ticket {
+        identifier: "GH-2".into(),
+        native_ref: Some(json!({"number": 2})),
+        ..Ticket::default()
+    };
+
+    let feedback = publisher
+        .feedback(&ticket, &json!({}), |_| {})
+        .await
+        .unwrap();
+    assert!(!feedback.contains("fixture-publish-sensitive"));
+    assert!(!feedback.contains("fixture-tracking-sensitive"));
+    assert!(!feedback.contains("fixture-signature"));
+    let feedback: Value = serde_json::from_str(&feedback).unwrap();
+    assert_eq!(
+        feedback["pull_request"],
+        "https://github.com/test/repo/pull/27"
+    );
+    assert_eq!(
+        feedback["comments"][0]["body"],
+        "Le commentaire reste disponible"
+    );
+    let ci = &feedback["ci"];
+    assert_eq!(ci["status"], "failed");
+    assert_eq!(
+        ci["run_url"],
+        "https://github.com/test/repo/actions/runs/50"
+    );
+    let jobs = ci["failed_jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0]["name"], "build");
+    assert_eq!(jobs[0]["step"], "test");
+    assert_eq!(
+        jobs[0]["url"],
+        "https://github.com/test/repo/actions/runs/50/job/10"
+    );
+    assert_eq!(jobs[0]["log"]["status"], "available");
+    assert_eq!(jobs[0]["log"]["truncated"], true);
+    let excerpt = jobs[0]["log"]["excerpt"].as_str().unwrap();
+    assert!(excerpt.len() <= 4096);
+    assert!(!excerpt.contains("\x1b"));
+    assert!(!excerpt.contains("early line"));
+    assert!(excerpt.ends_with("[REDACTED] [REDACTED]"));
+    assert_eq!(jobs[1]["log"], json!({"status": "unavailable"}));
+    assert_eq!(jobs[2]["log"], json!({"status": "unavailable"}));
+
+    let api_requests = api_requests.await.unwrap();
+    assert!(
+        api_requests[9]
+            .0
+            .starts_with("GET /repos/test/repo/actions/jobs/10/logs ")
+    );
+    assert!(
+        api_requests[9]
+            .0
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fixture-publish-sensitive")
+    );
+    let storage_requests = storage_requests.await.unwrap();
+    assert!(
+        storage_requests[0]
+            .0
+            .starts_with("GET /current?sig=fixture-signature ")
+    );
+    assert!(
+        storage_requests[1]
+            .0
+            .starts_with("GET /expired?sig=fixture-signature ")
+    );
+    for (headers, _) in storage_requests {
+        let headers = headers.to_ascii_lowercase();
+        assert!(!headers.contains("authorization:"));
+        assert!(!headers.contains("fixture-publish-sensitive"));
+    }
 }
 
 #[tokio::test]

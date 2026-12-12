@@ -36,6 +36,8 @@ struct State {
     refresh_response: Option<Value>,
     ci: Option<&'static str>,
     ci_requests: usize,
+    job_requests: usize,
+    log_requests: Vec<u64>,
     change_head_after_ci: bool,
     ready_mutations: usize,
     draft_mutations: usize,
@@ -192,19 +194,45 @@ impl Api for FakeGitHub {
                     if std::mem::take(&mut state.change_head_after_ci) {
                         state.wrong_head_on = Some(Method::GET);
                     }
-                    let conclusion = state.ci.map(|ci| {
-                        if matches!(ci, "stale" | "other-pr") {
-                            "success"
+                    let conclusion = state.ci.and_then(|ci| {
+                        if ci == "newer-pending" {
+                            None
+                        } else if matches!(ci, "stale" | "other-pr" | "newer-success") {
+                            Some("success")
                         } else {
-                            ci
+                            Some(ci)
                         }
                     });
-                    json!({"workflow_runs": [{
+                    let current = json!({
                         "id": 50, "event": "pull_request", "status": if conclusion.is_some() { "completed" } else { "in_progress" },
                         "conclusion": conclusion, "head_branch": "meloetta/GH-12",
                         "head_sha": if state.ci == Some("stale") { "0".repeat(40) } else { query["head_sha"].to_string() },
                         "pull_requests": [{"number": if state.ci == Some("other-pr") { 28 } else { 27 }}]
-                    }]})
+                    });
+                    let mut older = current.clone();
+                    older["id"] = json!(49);
+                    older["status"] = json!("completed");
+                    older["conclusion"] = json!("failure");
+                    json!({"workflow_runs": [older, current]})
+                }
+                ("GET", "/repos/test/project/actions/runs/50/jobs") => {
+                    state.job_requests += 1;
+                    if state.ci == Some("jobs-unavailable") {
+                        return Err("GitHub returned HTTP 403".into());
+                    }
+                    let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                    assert_eq!(query["filter"], "latest");
+                    assert_eq!(query["per_page"], "100");
+                    let job = |id, conclusion| json!({"id": id, "name": format!("job-{id}"), "conclusion": conclusion});
+                    let jobs = if query["page"] == "1" {
+                        let mut jobs = vec![job(1, "cancelled"), job(2, "timed_out")];
+                        jobs.resize_with(100, || job(9, "success"));
+                        jobs
+                    } else {
+                        assert_eq!(query["page"], "2");
+                        vec![job(3, "failure"), job(4, "failure")]
+                    };
+                    json!({"jobs": jobs})
                 }
                 ("GET", "/repos/test/project/issues/12") => json!({
                     "id": 321, "number": 12, "state": "open",
@@ -285,6 +313,14 @@ impl Api for FakeGitHub {
                 };
             }
             Ok(response)
+        })
+    }
+
+    fn job_log(&self, url: Url) -> LogResult<'_> {
+        Box::pin(async move {
+            let id = url.path().split('/').nth(6).unwrap().parse().unwrap();
+            self.state.lock().unwrap().log_requests.push(id);
+            (id == 3).then(|| b"test failed".to_vec())
         })
     }
 }
@@ -1280,6 +1316,75 @@ fn text(result: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn review_feedback_enriches_only_the_latest_matching_failed_run() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(true);
+    publisher
+        .publish(
+            &ticket,
+            &fixture.cwd,
+            &json!({"commit": fixture.commit, "summary": "Change", "checks": "Checks"}),
+        )
+        .await
+        .unwrap();
+
+    for (conclusion, status) in [
+        ("stale", "pending"),
+        ("other-pr", "pending"),
+        ("newer-pending", "pending"),
+        ("newer-success", "success"),
+        ("unavailable", "unavailable"),
+        ("jobs-unavailable", "failed"),
+        ("failure", "failed"),
+    ] {
+        fixture.github.state.lock().unwrap().ci = Some(conclusion);
+        let feedback = publisher
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap();
+        let feedback: Value = serde_json::from_str(&feedback).unwrap();
+        assert_eq!(feedback["commit"], fixture.commit);
+        assert_eq!(feedback["comments"][0]["body"], "Retour général");
+        assert_eq!(feedback["ci"]["status"], status);
+        let state = fixture.github.state.lock().unwrap();
+        match conclusion {
+            "failure" => {
+                let ci = &feedback["ci"];
+                assert_eq!(
+                    ci["run_url"],
+                    "https://github.com/test/project/actions/runs/50"
+                );
+                assert_eq!(ci["jobs_status"], "available");
+                let jobs = ci["failed_jobs"].as_array().unwrap();
+                assert_eq!(
+                    jobs.iter()
+                        .map(|job| job["name"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["job-3", "job-4", "job-2"]
+                );
+                assert_eq!(jobs[0]["log"]["excerpt"], "test failed");
+                assert_eq!(jobs[1]["log"]["status"], "unavailable");
+                assert_eq!(jobs[2]["log"]["status"], "unavailable");
+                assert_eq!(state.log_requests, [3, 4, 2]);
+                assert_eq!(state.job_requests, 3);
+            }
+            "jobs-unavailable" => {
+                assert_eq!(feedback["ci"]["jobs_status"], "unavailable");
+                assert_eq!(feedback["ci"]["failed_jobs"], json!([]));
+                assert_eq!(state.job_requests, 1);
+                assert!(state.log_requests.is_empty());
+            }
+            _ => {
+                assert!(feedback["ci"].get("failed_jobs").is_none());
+                assert_eq!(state.job_requests, 0);
+                assert!(state.log_requests.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn publish_updates_editorial_content_and_preserves_review_tracking() {
     let mut fixture = Fixture::new();
     let publisher = fake_publisher(&fixture.github, true);
@@ -2271,6 +2376,10 @@ struct BlockedFakeApi {
 }
 
 impl Api for BlockedFakeApi {
+    fn job_log(&self, _: Url) -> LogResult<'_> {
+        panic!("blocked reports do not request job logs")
+    }
+
     fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();

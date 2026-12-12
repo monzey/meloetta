@@ -8,11 +8,13 @@ use crate::{
     },
     tracker::{Ticket, normalized},
 };
-use reqwest::{Method, Url};
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 use time::OffsetDateTime;
+
+mod ci_logs;
 
 pub const FEEDBACK_TOOL: &str = "github_review_feedback";
 pub const HANDOFF_TOOL: &str = "github_handoff";
@@ -28,6 +30,12 @@ struct Handoff<'a> {
 }
 
 type ReviewError = (ReviewOutcome, String);
+
+struct CiRun {
+    id: u64,
+    status: CiStatus,
+    conclusion: Option<String>,
+}
 
 impl Publisher {
     pub async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
@@ -238,7 +246,7 @@ impl Publisher {
             json!({
                 "type": "function",
                 "name": FEEDBACK_TOOL,
-                "description": "Read the existing ticket pull request, submitted reviews, comments and unresolved review threads. A null pull_request means first publication.",
+                "description": "Read the existing ticket pull request, submitted reviews, comments, unresolved review threads and CI diagnostics with bounded excerpts for failed jobs. A null pull_request means first publication.",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
             }),
             json!({
@@ -489,14 +497,13 @@ impl Publisher {
         Ok(pull)
     }
 
-    async fn verify_ci(
+    async fn latest_ci_run(
         &self,
         workflow: &str,
         branch: &str,
         number: u64,
         commit: &str,
-        observe: impl FnOnce(CiObservation) + Send,
-    ) -> Result<(), ReviewError> {
+    ) -> Result<Option<CiRun>, ReviewError> {
         let mut url = self.url(&["actions", "workflows", workflow, "runs"]);
         url.query_pairs_mut().extend_pairs([
             ("event", "pull_request"),
@@ -524,10 +531,46 @@ impl Publisher {
                         .as_array()
                         .is_some_and(|pulls| pulls.iter().any(|pull| pull["number"] == number))
             })
-            .filter_map(|run| Some((run["id"].as_u64()?, run)))
+            .filter_map(|run| Some((run["id"].as_u64().filter(|id| *id > 0)?, run)))
             .max_by_key(|(id, _)| *id);
+        Ok(run.map(|(id, run)| {
+            let conclusion = run["conclusion"].as_str();
+            let status = match (run["status"].as_str(), conclusion) {
+                (Some("completed"), Some("success")) => CiStatus::Success,
+                (Some("completed"), Some(_)) => CiStatus::Failed,
+                (Some("queued" | "requested" | "pending" | "waiting" | "in_progress"), _) => {
+                    CiStatus::Pending
+                }
+                _ => CiStatus::Unknown,
+            };
+            CiRun {
+                id,
+                status,
+                conclusion: conclusion.map(str::to_owned),
+            }
+        }))
+    }
+
+    fn ci_run_url(&self, id: u64) -> String {
+        format!("https://github.com/{}/actions/runs/{id}", self.repository)
+    }
+
+    async fn verify_ci(
+        &self,
+        workflow: &str,
+        branch: &str,
+        number: u64,
+        commit: &str,
+        observe: impl FnOnce(CiObservation) + Send,
+    ) -> Result<(), ReviewError> {
+        let run = self.latest_ci_run(workflow, branch, number, commit).await?;
         let observed_at = OffsetDateTime::now_utc();
-        let Some((id, run)) = run else {
+        let Some(CiRun {
+            id,
+            status,
+            conclusion,
+        }) = run
+        else {
             observe(CiObservation {
                 status: CiStatus::Pending,
                 observed_at,
@@ -538,19 +581,11 @@ impl Publisher {
                 "ci: no run for this pull request and commit yet".into(),
             ));
         };
-        let run_url = format!("https://github.com/{}/actions/runs/{id}", self.repository);
-        let status = match (run["status"].as_str(), run["conclusion"].as_str()) {
-            (Some("completed"), Some("success")) => CiStatus::Success,
-            (Some("completed"), Some(_)) => CiStatus::Failed,
-            (Some("queued" | "requested" | "pending" | "waiting" | "in_progress"), _) => {
-                CiStatus::Pending
-            }
-            _ => CiStatus::Unknown,
-        };
+        let run_url = self.ci_run_url(id);
         let result = match status {
             CiStatus::Success => Ok(()),
             CiStatus::Failed => {
-                let conclusion = run["conclusion"].as_str().expect("classified conclusion");
+                let conclusion = conclusion.expect("classified conclusion");
                 Err((
                     ReviewOutcome::Failed,
                     format!("ci: workflow concluded with {conclusion} ({run_url})"),
@@ -666,7 +701,7 @@ impl Publisher {
             .api
             .request(
                 Method::POST,
-                Url::parse("https://api.github.com/graphql").expect("fixed GitHub GraphQL URL"),
+                self.api_repo.join("/graphql").expect("GitHub API origin"),
                 Some(json!({"query": query, "variables": variables})),
             )
             .await?;
@@ -744,6 +779,7 @@ impl Publisher {
             thread["comments"] = json!(self.thread_comments(&thread, number, &branch).await?);
             threads.push(thread);
         }
+        let ci = self.ci_feedback(&branch, number, commit).await;
         Ok(json!({
             "pull_request": pull_url,
             "commit": commit,
@@ -752,6 +788,7 @@ impl Publisher {
             "reviews": reviews,
             "comments": comments,
             "threads": threads,
+            "ci": ci,
         })
         .to_string())
     }
