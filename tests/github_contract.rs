@@ -822,7 +822,7 @@ async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
         (
             "handoff",
             "github_handoff",
-            "request: commit must be a full lowercase SHA",
+            "workspace: requested commit is not the current HEAD",
         ),
     ] {
         assert!(prompt.contains(tool));
