@@ -418,3 +418,46 @@ async fn returns_the_immediate_error_with_configured_values_redacted_before_trun
         assert_eq!(detail.unwrap().as_str(), expected, "{scenario}");
     }
 }
+
+#[tokio::test]
+async fn grok_excludes_declared_notification_env_vars() {
+    const TEST: &str = "grok_excludes_declared_notification_env_vars";
+    if std::env::var_os("MELOETTA_GROK_NTFY_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_GROK_NTFY_TEST_CHILD", "1")
+            .env("MELOETTA_NTFY_URL", "https://ntfy.example/secret-topic")
+            .env("MELOETTA_NTFY_TOKEN", "tk_secret_grok_token")
+            .env("SSL_CERT_FILE", "/tmp/secret-cert-as-ntfy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let executable = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/check_notification_env.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Grok::new(
+        &GrokSettings {
+            executable,
+            ..Default::default()
+        },
+        "LANG",
+    )
+    .unwrap()
+    .with_removed_envs([
+        "MELOETTA_NTFY_URL".into(),
+        "MELOETTA_NTFY_TOKEN".into(),
+        "SSL_CERT_FILE".into(),
+    ]);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let run = run(dir.path());
+    let cwd = run.cwd.clone();
+    let _ = agent.run(run, cancel, events).await;
+    assert_eq!(
+        fs::read_to_string(cwd.join("notification_env.txt")).unwrap(),
+        "||"
+    );
+}

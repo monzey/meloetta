@@ -977,3 +977,57 @@ async fn clear_local_handoff_verifies_ownership_and_rejects_symlinks() {
     assert!(target.exists());
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 }
+
+#[tokio::test]
+async fn workspace_hooks_exclude_declared_notification_env_vars() {
+    const TEST: &str = "workspace_hooks_exclude_declared_notification_env_vars";
+    if std::env::var_os("MELOETTA_HOOK_NTFY_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_HOOK_NTFY_TEST_CHILD", "1")
+            .env("MELOETTA_NTFY_URL", "https://ntfy.example/secret-topic")
+            .env("MELOETTA_NTFY_TOKEN", "tk_secret_hook_token")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let workflow = meloetta::workflow::Workflow::parse(
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\nnotifications:\n  ntfy:\n    url: $MELOETTA_NTFY_URL\n    token: $MELOETTA_NTFY_TOKEN\n---\n",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init_source(&source);
+    let root = dir.path().join("copies");
+    let dump = dir.path().join("hook-env.txt");
+    let script = format!(
+        "printf '%s|%s\\n' \"${{MELOETTA_NTFY_URL-}}\" \"${{MELOETTA_NTFY_TOKEN-}}\" >> '{}'\n",
+        dump.display()
+    );
+    let workspaces = Workspaces::new(&root, &source)
+        .unwrap()
+        .with_hooks(HooksSettings {
+            after_create: Some(script.clone()),
+            before_run: Some(script.clone()),
+            after_run: Some(script.clone()),
+            before_remove: Some(script),
+            ..HooksSettings::default()
+        })
+        .with_removed_envs(workflow.settings.notification_secret_envs());
+    let (_tx, mut stop) = watch::channel(false);
+    let ticket = Ticket {
+        id: "ticket-ntfy-hook".into(),
+        identifier: "GH-50".into(),
+        ..Ticket::default()
+    };
+    let copy = workspaces.prepare(&ticket, &mut stop).await.unwrap();
+    workspaces
+        .run_before_run(&ticket, &copy, &mut stop)
+        .await
+        .unwrap();
+    workspaces.run_after_run(&ticket, &copy).await;
+    workspaces.cleanup(&ticket).await.unwrap();
+    assert_eq!(fs::read_to_string(&dump).unwrap(), "|\n|\n|\n|\n");
+}

@@ -28,6 +28,7 @@ use tokio::{
 pub struct Codex {
     settings: CodexSettings,
     tracker_secret: String,
+    removed_env: Vec<String>,
     publisher: Option<Arc<Publisher>>,
 }
 
@@ -49,8 +50,24 @@ impl Codex {
         Self {
             settings,
             tracker_secret,
+            removed_env: Vec::new(),
             publisher: None,
         }
+    }
+
+    pub fn with_removed_env(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !name.is_empty() && !self.removed_env.contains(&name) {
+            self.removed_env.push(name);
+        }
+        self
+    }
+
+    pub fn with_removed_envs(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        for name in names {
+            self = self.with_removed_env(name);
+        }
+        self
     }
 
     pub fn with_publisher(mut self, publisher: impl Into<Arc<Publisher>>) -> Self {
@@ -72,6 +89,7 @@ impl Agent for Codex {
     ) -> impl Future<Output = Outcome> + Send + 'static {
         let settings = self.settings.clone();
         let tracker_secret = self.tracker_secret.clone();
+        let removed_env = self.removed_env.clone();
         let publisher = self.publisher.clone();
         async move {
             if *stop.borrow() {
@@ -108,6 +126,7 @@ impl Agent for Codex {
                 "XDG_RUNTIME_DIR",
             ] {
                 if name != tracker_secret
+                    && !removed_env.iter().any(|secret| secret == name)
                     && let Some(value) = std::env::var_os(name)
                 {
                     command.env(name, value);

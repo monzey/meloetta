@@ -9,6 +9,7 @@ use meloetta::{
             publish::{Publisher, TOKEN_ENV},
         },
         grok::Grok,
+        ntfy::NtfyNotifier,
         publication::request_publication,
     },
     agent::{
@@ -16,7 +17,7 @@ use meloetta::{
         Run, SecretRedactor, SessionEvent,
     },
     dashboard,
-    orchestrator::Orchestrator,
+    orchestrator::{Notifier, Orchestrator},
     tracker::Ticket,
     workflow::{AgentKind, Workflow},
     workspace::Workspaces,
@@ -240,35 +241,56 @@ impl Agent for WorkflowAgents {
     }
 }
 
-fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents), String> {
+type ConfiguredIntegrations = (Workspaces, GitHub, WorkflowAgents, Option<Arc<dyn Notifier>>);
+
+fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
     let tracker_secret = config.tracker.provider.token_name();
+    let notification_envs = config.notification_secret_envs();
     let mut antigravity = config
         .agent
         .preference()
         .any(|kind| kind == AgentKind::Antigravity)
-        .then(|| Antigravity::new(&config.antigravity, tracker_secret))
+        .then(|| {
+            Antigravity::new(&config.antigravity, tracker_secret)
+                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+        })
         .transpose()?;
     let mut grok = config
         .agent
         .preference()
         .any(|kind| kind == AgentKind::Grok)
-        .then(|| Grok::new(&config.grok, tracker_secret))
+        .then(|| {
+            Grok::new(&config.grok, tracker_secret)
+                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+        })
         .transpose()?;
     let mut codex = config
         .agent
         .preference()
         .any(|kind| kind == AgentKind::Codex)
-        .then(|| Codex::new(config.codex.clone(), tracker_secret.into()));
+        .then(|| {
+            Codex::new(config.codex.clone(), tracker_secret.into())
+                .with_removed_envs(notification_envs.clone())
+        });
     let mut claude = config
         .agent
         .preference()
         .any(|kind| kind == AgentKind::Claude)
-        .then(|| Claude::new(&config.claude, tracker_secret))
+        .then(|| {
+            Claude::new(&config.claude, tracker_secret)
+                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+        })
+        .transpose()?;
+    let resolved_ntfy = config
+        .notifications
+        .as_ref()
+        .and_then(|notifications| notifications.ntfy.as_ref())
+        .map(|ntfy| ntfy.resolve())
         .transpose()?;
     let tracker_token = config.tracker.provider.token()?;
-    let extra_secrets: Vec<String> = [
+    let mut extra_secrets: Vec<String> = [
         "OPENAI_API_KEY",
         "XAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -277,6 +299,15 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
     .into_iter()
     .filter_map(|name| std::env::var(name).ok())
     .collect();
+    if let Some(ntfy) = &resolved_ntfy {
+        extra_secrets.push(ntfy.url.clone());
+        if let Some(token) = &ntfy.token {
+            extra_secrets.push(token.clone());
+        }
+    }
+    let notifier: Option<Arc<dyn Notifier>> = resolved_ntfy
+        .map(|ntfy| NtfyNotifier::new(ntfy).map(|notifier| Arc::new(notifier) as Arc<dyn Notifier>))
+        .transpose()?;
     let mut secrets = vec![tracker_token.clone()];
     secrets.extend(extra_secrets.iter().cloned());
     let publisher = if let Some(publication) = &config.github_publish {
@@ -304,7 +335,8 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?
         .with_hooks(config.hooks.clone())
-        .with_removed_env(tracker_secret);
+        .with_removed_env(tracker_secret)
+        .with_removed_envs(notification_envs);
     let workspaces = match &publisher {
         Some(publisher) => workspaces.with_base_sync(publisher.clone()),
         None => workspaces,
@@ -320,6 +352,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
             claude,
             publisher,
         },
+        notifier,
     ))
 }
 
@@ -368,7 +401,7 @@ async fn run() -> Result<(), String> {
         );
         return Ok(());
     };
-    let mut orchestrator = Orchestrator::from_workflow(args.workflow, configure)?;
+    let mut orchestrator = Orchestrator::from_workflow_with_notifier(args.workflow, configure)?;
     let http = dashboard::bind(args.port.or(orchestrator.dashboard_port())).await;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
@@ -436,8 +469,26 @@ mod tests {
             "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\n---\n",
         )
         .unwrap();
-        let error = Orchestrator::from_workflow(path, configure).err().unwrap();
+        let error = Orchestrator::from_workflow_with_notifier(path, configure)
+            .err()
+            .unwrap();
         assert_eq!(error, "tracker credential is missing");
+    }
+
+    #[test]
+    fn ntfy_preflight_rejects_an_unset_url_env_var_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("WORKFLOW.md");
+        std::fs::write(
+            &path,
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_UNSET_TEST_CREDENTIAL\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\nnotifications:\n  ntfy:\n    url: $MELOETTA_UNSET_NTFY_URL\n---\n",
+        )
+        .unwrap();
+        let error = Orchestrator::from_workflow_with_notifier(path, configure)
+            .err()
+            .unwrap();
+        assert!(error.contains("notifications.ntfy.url"), "{error}");
+        assert!(error.contains("MELOETTA_UNSET_NTFY_URL"), "{error}");
     }
 
     #[test]

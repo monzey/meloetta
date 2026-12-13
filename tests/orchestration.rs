@@ -7,9 +7,10 @@ use meloetta::{
     adapters::{claude::Claude, codex::Codex},
     agent::{
         Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReadyReview, ReviewCheck,
-        ReviewObservation, ReviewOutcome, ReviewTarget, Run, SessionEvent, TokenUsage,
+        ReviewObservation, ReviewOutcome, ReviewTarget, Run, SecretRedactor, SessionEvent,
+        TokenUsage,
     },
-    orchestrator::Orchestrator,
+    orchestrator::{NotificationEvent, NotificationKind, Notifier, Orchestrator},
     tracker::{Blocker, Routing, Ticket, Tracker, normalized},
     workflow::{AgentKind, ClaudeSettings, CodexSettings, HooksSettings, Workflow},
     workspace::{WorkspaceBaseSync, Workspaces},
@@ -6367,4 +6368,803 @@ async fn observability_reload_isolates_repositories_with_the_same_workflow_and_r
     assert_eq!(state["issues"][0]["issue_id"], "first-project");
     assert_eq!(state["agent_totals"]["total_tokens"], 23);
     fixture.stop().await;
+}
+
+#[derive(Clone)]
+struct RecordingNotifier {
+    events: Arc<Mutex<Vec<NotificationEvent>>>,
+    subscribed: Vec<NotificationKind>,
+    timeout: Duration,
+    gate: Option<Arc<tokio::sync::Notify>>,
+    failure: Option<String>,
+    sleep_for: Option<Duration>,
+}
+
+impl RecordingNotifier {
+    fn new(subscribed: Vec<NotificationKind>) -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+            subscribed,
+            timeout: Duration::from_secs(5),
+            gate: None,
+            failure: None,
+            sleep_for: None,
+        }
+    }
+
+    fn snapshot(&self) -> Vec<NotificationEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl Notifier for RecordingNotifier {
+    fn subscribes(&self, kind: NotificationKind) -> bool {
+        self.subscribed.contains(&kind)
+    }
+
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn notify(
+        &self,
+        event: NotificationEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            self.events.lock().unwrap().push(event);
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            if let Some(delay) = self.sleep_for {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(error) = &self.failure {
+                return Err(error.clone());
+            }
+            Ok(())
+        })
+    }
+}
+
+struct SecretFakeAgent {
+    inner: FakeAgent,
+    secrets: SecretRedactor,
+}
+
+impl Agent for SecretFakeAgent {
+    fn diagnostic_secrets(&self) -> SecretRedactor {
+        self.secrets.clone()
+    }
+
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        self.inner.supports_publication(kind)
+    }
+
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        self.inner.run(run, stop, events)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_emit_pr_published_and_review_ready_with_dedup_and_new_sha() {
+    let notifier = Arc::new(RecordingNotifier::new(vec![
+        NotificationKind::PrPublished,
+        NotificationKind::ReviewReady,
+    ]));
+
+    // 1. Direct Outcome::HandedOff (publication without review)
+    {
+        let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+        let tracker = FakeTracker::default();
+        let mut issue = ticket("GH-50-direct", 1);
+        issue.url = Some("https://github.com/test/project/issues/50".into());
+        tracker.0.lock().unwrap().tickets = vec![issue];
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: None,
+            },
+        )
+        .with_notifier(notifier.clone());
+        let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+        let attempt = fixture.launch().await;
+        attempt
+            .events
+            .send(SessionEvent::ReviewObserved {
+                key: attempt.run.key,
+                observation: ReviewObservation {
+                    pull_url: "https://github.com/test/project/pull/10".into(),
+                    commit: "d".repeat(40),
+                    awaiting_review: false,
+                    ci: None,
+                },
+            })
+            .unwrap();
+        attempt.finish.send(Outcome::HandedOff).unwrap();
+        step(50).await;
+        fixture.stop().await;
+
+        let sent = notifier.snapshot();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, NotificationKind::PrPublished);
+        assert_eq!(sent[0].issue_id.as_deref(), Some("GH-50-direct"));
+        assert_eq!(
+            sent[0].pull_url.as_deref(),
+            Some("https://github.com/test/project/pull/10")
+        );
+        assert_eq!(sent[0].commit.as_deref(), Some("d".repeat(40).as_str()));
+    }
+
+    // 2. Review flow: TrackReview -> follow_review Ready, replay dedup, then new SHA
+    let notifier = Arc::new(RecordingNotifier::new(vec![
+        NotificationKind::PrPublished,
+        NotificationKind::ReviewReady,
+    ]));
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let config = std::fs::read_to_string(&path).unwrap().replace(
+        "polling:",
+        "github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\npolling:",
+    );
+    let workflow = Workflow::parse(&config).unwrap();
+    let tracker = FakeTracker::default();
+    let mut issue = ticket("GH-50-review", 1);
+    issue.url = Some("https://github.com/test/project/issues/51".into());
+    tracker.0.lock().unwrap().tickets = vec![issue];
+    let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
+        ci: Some(CiObservation {
+            status: CiStatus::Success,
+            observed_at: time::OffsetDateTime::now_utc(),
+            run_url: Some("https://github.com/test/project/actions/runs/1".into()),
+        }),
+        outcome: ReviewOutcome::Ready,
+    }])));
+    let (launch, launches) = mpsc::unbounded_channel();
+    let runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker.clone(),
+        FakeAgent {
+            launches: launch,
+            announce_session: false,
+            review: Some(FakeReview {
+                tracker: tracker.clone(),
+                checks: checks.clone(),
+                base_syncs: Arc::new(Mutex::new(0)),
+                ready: Arc::new(Mutex::new(Vec::new())),
+            }),
+        },
+    )
+    .with_notifier(notifier.clone());
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+
+    let sha_a = "a".repeat(40);
+    let sha_c = "c".repeat(40);
+    let pull_url = "https://github.com/test/project/pull/42".to_owned();
+
+    // Attempt 1: TrackReview twice for same SHA (deduped) + follow_review Ready
+    let first = fixture.launch().await;
+    for _ in 0..2 {
+        first
+            .events
+            .send(SessionEvent::TrackReview {
+                key: first.run.key,
+                target: ReviewTarget {
+                    number: 42,
+                    pull_url: pull_url.clone(),
+                    commit: sha_a.clone(),
+                },
+            })
+            .unwrap();
+    }
+    first
+        .finish
+        .send(Outcome::Transient("review_handoff_pending"))
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+
+    let sent = notifier.snapshot();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0].kind, NotificationKind::PrPublished);
+    assert_eq!(sent[0].commit.as_deref(), Some(sha_a.as_str()));
+    assert_eq!(sent[1].kind, NotificationKind::ReviewReady);
+    assert_eq!(sent[1].commit.as_deref(), Some(sha_a.as_str()));
+
+    // Attempt 2: Re-route ticket and replay TrackReview + direct ReviewReady for same SHA -> 0 duplicates
+    fixture.tracker.0.lock().unwrap().tickets[0]
+        .labels
+        .push("meloetta".into());
+    step(100).await;
+    let replay = fixture.launch().await;
+    replay
+        .events
+        .send(SessionEvent::TrackReview {
+            key: replay.run.key,
+            target: ReviewTarget {
+                number: 42,
+                pull_url: pull_url.clone(),
+                commit: sha_a.clone(),
+            },
+        })
+        .unwrap();
+    replay.finish.send(Outcome::ReviewReady).unwrap();
+    step(0).await;
+    assert_eq!(notifier.snapshot().len(), 2);
+
+    // Attempt 3: New revision on new SHA sha_c -> emits PrPublished then ReviewReady
+    step(100).await;
+    let revised = fixture.launch().await;
+    revised
+        .events
+        .send(SessionEvent::TrackReview {
+            key: revised.run.key,
+            target: ReviewTarget {
+                number: 42,
+                pull_url: pull_url.clone(),
+                commit: sha_c.clone(),
+            },
+        })
+        .unwrap();
+    revised.finish.send(Outcome::ReviewReady).unwrap();
+    fixture.tracker.0.lock().unwrap().tickets[0].labels.clear();
+    step(50).await;
+
+    let sent = notifier.snapshot();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[2].kind, NotificationKind::PrPublished);
+    assert_eq!(sent[2].commit.as_deref(), Some(sha_c.as_str()));
+    assert_eq!(sent[3].kind, NotificationKind::ReviewReady);
+    assert_eq!(sent[3].commit.as_deref(), Some(sha_c.as_str()));
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_optional_events_default_off_and_emit_when_subscribed() {
+    // 1. With defaults [PrPublished, ReviewReady], optional events produce 0 notifications
+    {
+        let defaults = Arc::new(RecordingNotifier::new(vec![
+            NotificationKind::PrPublished,
+            NotificationKind::ReviewReady,
+        ]));
+        let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = vec![ticket("GH-opt-off", 1)];
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: None,
+            },
+        )
+        .with_notifier(defaults.clone());
+        let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+        let attempt = fixture.launch().await;
+        attempt
+            .finish
+            .send(Outcome::Permanent("antigravity_permission_denied"))
+            .unwrap();
+        step(50).await;
+        assert!(defaults.snapshot().is_empty());
+        fixture.stop().await;
+    }
+
+    // 2. ci_failed + review_pull_blocked + Permanent + max_failures_reached
+    {
+        let notifier = Arc::new(RecordingNotifier::new(vec![
+            NotificationKind::CiFailed,
+            NotificationKind::AttemptFailed,
+        ]));
+        let (temp, workspaces, _) = workspace_fixture(100, 1);
+        let path = temp.path().join("WORKFLOW.md");
+        let config = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(
+                "polling:",
+                "github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\npolling:",
+            )
+            .replace(
+                "  max_turns: 1",
+                "  max_turns: 1\n  max_consecutive_failures: 2",
+            );
+        let workflow = Workflow::parse(&config).unwrap();
+        let tracker = FakeTracker::default();
+        let mut t1 = ticket("GH-ci", 1);
+        t1.url = Some("https://github.com/test/project/issues/101".into());
+        let mut t2 = ticket("GH-perm", 2);
+        t2.url = Some("https://github.com/test/project/issues/102".into());
+        let mut t3 = ticket("GH-maxfail", 3);
+        t3.url = Some("https://github.com/test/project/issues/103".into());
+        tracker.0.lock().unwrap().tickets = vec![t1, t2, t3];
+        let checks = Arc::new(Mutex::new(VecDeque::from([
+            ReviewCheck {
+                ci: Some(CiObservation {
+                    status: CiStatus::Failed,
+                    observed_at: time::OffsetDateTime::now_utc(),
+                    run_url: Some("https://github.com/test/project/actions/runs/999".into()),
+                }),
+                outcome: ReviewOutcome::Failed,
+            },
+            ReviewCheck {
+                ci: None,
+                outcome: ReviewOutcome::Blocked,
+            },
+        ])));
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: Some(FakeReview {
+                    tracker: tracker.clone(),
+                    checks,
+                    base_syncs: Arc::new(Mutex::new(0)),
+                    ready: Arc::new(Mutex::new(Vec::new())),
+                }),
+            },
+        )
+        .with_notifier(notifier.clone());
+        let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+
+        // t1: CI failure -> emits ci_failed with run_url
+        let first = fixture.launch().await;
+        assert_eq!(first.run.ticket.id, "GH-ci");
+        first
+            .events
+            .send(SessionEvent::TrackReview {
+                key: first.run.key,
+                target: ReviewTarget {
+                    number: 42,
+                    pull_url: "https://github.com/test/project/pull/42".into(),
+                    commit: "a".repeat(40),
+                },
+            })
+            .unwrap();
+        first
+            .finish
+            .send(Outcome::Transient("review_handoff_pending"))
+            .unwrap();
+        step(0).await;
+
+        // While t1 awaits CI, t2 runs and fails permanently
+        step(100).await;
+        let second = fixture.launch().await;
+        assert_eq!(second.run.ticket.id, "GH-perm");
+        second
+            .finish
+            .send(Outcome::Permanent("antigravity_permission_denied"))
+            .unwrap();
+        step(0).await;
+
+        // t3 runs and hits max_consecutive_failures (2)
+        step(100).await;
+        let third_1 = fixture.launch().await;
+        assert_eq!(third_1.run.ticket.id, "GH-maxfail");
+        third_1.finish.send(Outcome::Transient("boom_1")).unwrap();
+        step(0).await;
+        step(10_000).await;
+        let third_2 = fixture.launch().await;
+        assert_eq!(third_2.run.ticket.id, "GH-maxfail");
+        third_2.finish.send(Outcome::Transient("boom_2")).unwrap();
+        step(0).await;
+
+        // Advance to trigger t1's follow_review -> Failed (ci_failed), then retry t1 -> TrackReview -> Blocked
+        step(20_000).await;
+        step(10_000).await;
+        let t1_retry = fixture.launch().await;
+        assert_eq!(t1_retry.run.ticket.id, "GH-ci");
+        t1_retry
+            .events
+            .send(SessionEvent::TrackReview {
+                key: t1_retry.run.key,
+                target: ReviewTarget {
+                    number: 42,
+                    pull_url: "https://github.com/test/project/pull/42".into(),
+                    commit: "a".repeat(40),
+                },
+            })
+            .unwrap();
+        t1_retry
+            .finish
+            .send(Outcome::Transient("review_handoff_pending"))
+            .unwrap();
+        step(0).await;
+        step(30_000).await;
+
+        let sent = notifier.snapshot();
+        assert!(sent.iter().any(|event| {
+            event.kind == NotificationKind::AttemptFailed
+                && event.issue_id.as_deref() == Some("GH-perm")
+                && event.reason.as_deref() == Some("antigravity_permission_denied")
+                && event.issue_url.as_deref()
+                    == Some("https://github.com/test/project/issues/102")
+        }), "{sent:?}");
+        assert!(sent.iter().any(|event| {
+            event.kind == NotificationKind::AttemptFailed
+                && event.issue_id.as_deref() == Some("GH-maxfail")
+                && event.reason.as_deref() == Some("max_failures_reached")
+        }), "{sent:?}");
+        assert!(sent.iter().any(|event| {
+            event.kind == NotificationKind::CiFailed
+                && event.issue_id.as_deref() == Some("GH-ci")
+                && event.run_url.as_deref()
+                    == Some("https://github.com/test/project/actions/runs/999")
+                && event.pull_url.as_deref()
+                    == Some("https://github.com/test/project/pull/42")
+        }), "{sent:?}");
+        assert!(sent.iter().any(|event| {
+            event.kind == NotificationKind::AttemptFailed
+                && event.issue_id.as_deref() == Some("GH-ci")
+                && event.reason.as_deref() == Some("review_pull_blocked")
+                && event.pull_url.as_deref()
+                    == Some("https://github.com/test/project/pull/42")
+        }), "{sent:?}");
+        fixture.stop().await;
+    }
+
+    // 3. quota_wait deduplicated per due_at across poll cycles and tickets, re-emitted on new due_at
+    {
+        let notifier = Arc::new(RecordingNotifier::new(vec![NotificationKind::QuotaWait]));
+        let (temp, workspaces, _) = workspace_fixture(100, 1);
+        let path = temp.path().join("WORKFLOW.md");
+        let config = std::fs::read_to_string(&path).unwrap().replace(
+            "  max_concurrent_agents: 1",
+            "  kind: codex\n  fallback: [antigravity]\n  max_concurrent_agents: 2",
+        );
+        let workflow = Workflow::parse(&config).unwrap();
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = vec![ticket("GH-q1", 1), ticket("GH-q2", 2)];
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: None,
+            },
+        )
+        .with_notifier(notifier.clone());
+        let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+
+        let a1 = fixture.launch().await;
+        let a2 = fixture.launch().await;
+        let first_reset = time::OffsetDateTime::now_utc() + time::Duration::seconds(30);
+        // Only codex suspended first -> antigravity still available -> no quota_wait yet
+        a1.finish
+            .send(Outcome::QuotaExhausted(Some(first_reset)))
+            .unwrap();
+        step(50).await;
+        assert!(notifier.snapshot().is_empty());
+
+        // Fallback antigravity runs and also exhausts quota -> all configured agents suspended!
+        let fallback_run = fixture.launch().await;
+        assert_eq!(fallback_run.run.agent_kind, AgentKind::Antigravity);
+        fallback_run
+            .finish
+            .send(Outcome::QuotaExhausted(Some(first_reset)))
+            .unwrap();
+        a2.finish
+            .send(Outcome::QuotaExhausted(Some(first_reset)))
+            .unwrap();
+        step(50).await;
+
+        let sent_first = notifier.snapshot();
+        assert_eq!(sent_first.len(), 1, "{sent_first:?}");
+        assert_eq!(sent_first[0].kind, NotificationKind::QuotaWait);
+        assert!(sent_first[0].issue_id.is_none());
+        let first_due_at = sent_first[0].due_at.clone().unwrap();
+
+        // Additional poll cycles and a third ticket arriving during same due_at -> still 1 notification
+        fixture
+            .tracker
+            .0
+            .lock()
+            .unwrap()
+            .tickets
+            .push(ticket("GH-q3", 3));
+        step(500).await;
+        assert_eq!(notifier.snapshot().len(), 1);
+
+        // Withdraw GH-q2 and GH-q3 so only GH-q1 retries after cooldown elapses
+        fixture.tracker.0.lock().unwrap().tickets.truncate(1);
+        step(31_000).await;
+        let next_a = fixture.launch().await;
+        let second_reset = time::OffsetDateTime::now_utc() + time::Duration::seconds(90);
+        next_a
+            .finish
+            .send(Outcome::QuotaExhausted(Some(second_reset)))
+            .unwrap();
+        step(0).await;
+        let next_fallback = fixture.launch().await;
+        next_fallback
+            .finish
+            .send(Outcome::QuotaExhausted(Some(second_reset)))
+            .unwrap();
+        step(50).await;
+
+        let sent_second = notifier.snapshot();
+        assert_eq!(sent_second.len(), 2, "{sent_second:?}");
+        assert_ne!(sent_second[1].due_at.as_deref(), Some(first_due_at.as_str()));
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_hot_reload_applies_valid_changes_and_retains_last_good_on_invalid() {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let base_config = std::fs::read_to_string(&path).unwrap();
+    let with_events = |section: &str| {
+        base_config.replacen("\n---\n", &format!("\n{section}---\n"), 1)
+    };
+    std::fs::write(
+        &path,
+        with_events(
+            "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    events: [pr_published]\n",
+        ),
+    )
+    .unwrap();
+
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("GH-r1", 1)];
+    let (launch, launches) = mpsc::unbounded_channel();
+    let recorded = Arc::new(Mutex::new(Vec::<NotificationEvent>::new()));
+    let recorded_for_cfg = recorded.clone();
+    let tracker_for_cfg = tracker.clone();
+
+    let runner = Orchestrator::from_workflow_with_notifier(path.clone(), move |workflow| {
+        let settings = &workflow.settings;
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| error.to_string())?;
+        let notifier = settings
+            .notifications
+            .as_ref()
+            .and_then(|n| n.ntfy.as_ref())
+            .map(|ntfy| {
+                let events = ntfy.events.clone();
+                let mut rec = RecordingNotifier::new(events);
+                rec.events = recorded_for_cfg.clone();
+                Arc::new(rec) as Arc<dyn Notifier>
+            });
+        Ok((
+            workspaces,
+            tracker_for_cfg.clone(),
+            FakeAgent {
+                launches: launch.clone(),
+                announce_session: false,
+                review: None,
+            },
+            notifier,
+        ))
+    })
+    .unwrap();
+
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+
+    // 1. Initial config only subscribes to pr_published -> Permanent failure is ignored
+    let r1 = fixture.launch().await;
+    r1.finish.send(Outcome::Permanent("initial_fail")).unwrap();
+    step(50).await;
+    assert!(recorded.lock().unwrap().is_empty());
+
+    // 2. Valid reload enabling attempt_failed applies immediately to next notification
+    fixture.replace_workflow(&with_events(
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    events: [pr_published, attempt_failed]\n",
+    ));
+    fixture
+        .tracker
+        .0
+        .lock()
+        .unwrap()
+        .tickets
+        .push(ticket("GH-r2", 2));
+    step(100).await;
+    let r2 = fixture.launch().await;
+    assert_eq!(r2.run.ticket.id, "GH-r2");
+    r2.finish.send(Outcome::Permanent("reloaded_fail")).unwrap();
+    step(50).await;
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+    assert_eq!(
+        recorded.lock().unwrap()[0].reason.as_deref(),
+        Some("reloaded_fail")
+    );
+
+    // 3. Invalid reload is rejected while retaining the last valid notifier for running work
+    fixture
+        .tracker
+        .0
+        .lock()
+        .unwrap()
+        .tickets
+        .push(ticket("GH-r3", 3));
+    step(100).await;
+    let r3 = fixture.launch().await;
+    assert_eq!(r3.run.ticket.id, "GH-r3");
+    fixture.replace_workflow(&with_events(
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: 0\n",
+    ));
+    r3.finish
+        .send(Outcome::Permanent("after_invalid_reload"))
+        .unwrap();
+    step(50).await;
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+    assert_eq!(
+        recorded.lock().unwrap()[1].reason.as_deref(),
+        Some("after_invalid_reload")
+    );
+
+    // 4. Valid reload removing notifications disables subsequent notifications
+    fixture.replace_workflow(&base_config);
+    fixture
+        .tracker
+        .0
+        .lock()
+        .unwrap()
+        .tickets
+        .push(ticket("GH-r4", 4));
+    step(100).await;
+    let r4 = fixture.launch().await;
+    assert_eq!(r4.run.ticket.id, "GH-r4");
+    r4.finish.send(Outcome::Permanent("disabled_fail")).unwrap();
+    step(50).await;
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_saturation_failures_and_timeouts_do_not_block_orchestration_and_redact_logs() {
+    let capture = capture_logs();
+
+    // 1. Saturation (capacity = 1) + error redaction without blocking orchestration
+    {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let secret_token = "tk_orch_secret_never_log";
+        let secret_url = "https://ntfy.example/orch-secret-topic-xyz";
+        let mut rec = RecordingNotifier::new(vec![NotificationKind::PrPublished]);
+        rec.gate = Some(gate.clone());
+        rec.failure = Some(format!(
+            "connect error for {secret_url} Authorization: Bearer {secret_token}"
+        ));
+        let notifier = Arc::new(rec);
+
+        let (temp, workspaces, _) = workspace_fixture(100, 1);
+        let path = temp.path().join("WORKFLOW.md");
+        let config = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("  max_concurrent_agents: 1", "  max_concurrent_agents: 3");
+        let workflow = Workflow::parse(&config).unwrap();
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = vec![
+            ticket("GH-sat-1", 1),
+            ticket("GH-sat-2", 2),
+            ticket("GH-sat-3", 3),
+        ];
+        let (launch, mut launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces,
+            tracker,
+            SecretFakeAgent {
+                inner: FakeAgent {
+                    launches: launch,
+                    announce_session: false,
+                    review: None,
+                },
+                secrets: SecretRedactor::new([secret_token.into(), secret_url.into()]),
+            },
+        )
+        .with_notifier(notifier.clone())
+        .with_notification_capacity(1);
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(runner.run(receiver));
+        let _temp = temp;
+
+        let l1 = wait_for_launch(&mut launches).await;
+        let l2 = wait_for_launch(&mut launches).await;
+        let l3 = wait_for_launch(&mut launches).await;
+        let admitted_id = l1.run.ticket.id.clone();
+        let dropped_a_id = l2.run.ticket.id.clone();
+        let dropped_b_id = l3.run.ticket.id.clone();
+
+        // Finish l1 first so it deterministically acquires the single permit and blocks on `gate`
+        l1.finish.send(Outcome::HandedOff).unwrap();
+        step(0).await;
+        l2.finish.send(Outcome::HandedOff).unwrap();
+        l3.finish.send(Outcome::HandedOff).unwrap();
+        step(0).await;
+        step(20).await;
+
+        // Orchestration did NOT block: only 1 notification was admitted; 2 were dropped immediately
+        assert_eq!(notifier.snapshot().len(), 1);
+        for dropped_id in [&dropped_a_id, &dropped_b_id] {
+            let dropped = capture.events(dropped_id);
+            assert!(
+                dropped.iter().any(|entry| {
+                    entry["fields"]["event"] == "notification_dropped"
+                        && entry["fields"]["reason"] == "notification_queue_full"
+                }),
+                "expected notification_dropped warning for {dropped_id}: {dropped:?}"
+            );
+        }
+
+        // Release blocked notification -> fails and logs redacted `notification_failed`
+        gate.notify_one();
+        step(50).await;
+
+        let failed_logs = capture.events(&admitted_id);
+        let failed = failed_logs
+            .iter()
+            .find(|entry| entry["fields"]["event"] == "notification_failed")
+            .expect("expected notification_failed warning");
+        assert_eq!(failed["fields"]["issue_id"], admitted_id);
+        assert_eq!(failed["fields"]["issue_identifier"], admitted_id);
+        let serialized = failed.to_string();
+        assert!(!serialized.contains(secret_token), "{serialized}");
+        assert!(!serialized.contains("orch-secret-topic-xyz"), "{serialized}");
+        shutdown.send(true).unwrap();
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. Notification timeout logs `notification_failed` with reason = "notification_timeout" without blocking
+    {
+        let mut slow = RecordingNotifier::new(vec![NotificationKind::PrPublished]);
+        slow.timeout = Duration::from_millis(50);
+        slow.sleep_for = Some(Duration::from_secs(5));
+        let notifier = Arc::new(slow);
+
+        let (temp, workspaces, workflow) = workspace_fixture(100, 1);
+        let tracker = FakeTracker::default();
+        tracker.0.lock().unwrap().tickets = vec![ticket("GH-timeout-1", 1)];
+        let (launch, launches) = mpsc::unbounded_channel();
+        let runner = Orchestrator::new(
+            workflow,
+            workspaces.clone(),
+            tracker.clone(),
+            FakeAgent {
+                launches: launch,
+                announce_session: false,
+                review: None,
+            },
+        )
+        .with_notifier(notifier);
+        let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+        let l1 = fixture.launch().await;
+        l1.finish.send(Outcome::HandedOff).unwrap();
+        step(0).await;
+        step(100).await;
+
+        let logs = capture.events("GH-timeout-1");
+        assert!(
+            logs.iter().any(|entry| {
+                entry["fields"]["event"] == "notification_failed"
+                    && entry["fields"]["reason"] == "notification_timeout"
+                    && entry["fields"]["issue_identifier"] == "GH-timeout-1"
+            }),
+            "{logs:?}"
+        );
+        fixture.stop().await;
+    }
 }

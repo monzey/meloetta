@@ -3,6 +3,7 @@ pub mod claude;
 pub mod codex;
 pub mod github;
 pub mod grok;
+pub mod ntfy;
 pub mod publication;
 
 use std::{
