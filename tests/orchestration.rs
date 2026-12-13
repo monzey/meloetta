@@ -4,7 +4,7 @@ use axum::{
     http::Request,
 };
 use meloetta::{
-    adapters::{claude::Claude, codex::Codex},
+    adapters::{antigravity::Antigravity, claude::Claude, codex::Codex},
     agent::{
         Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReadyReview, ReviewCheck,
         ReviewObservation, ReviewOutcome, ReviewTarget, Run, SecretRedactor, SessionEvent,
@@ -12,7 +12,9 @@ use meloetta::{
     },
     orchestrator::{NotificationEvent, NotificationKind, Notifier, Orchestrator},
     tracker::{Blocker, Routing, Ticket, Tracker, normalized},
-    workflow::{AgentKind, ClaudeSettings, CodexSettings, HooksSettings, Workflow},
+    workflow::{
+        AgentKind, AntigravitySettings, ClaudeSettings, CodexSettings, HooksSettings, Workflow,
+    },
     workspace::{WorkspaceBaseSync, Workspaces},
 };
 use serde_json::{Value, json};
@@ -2620,10 +2622,7 @@ async fn local_handoff_survives_restart(kind: AgentKind, name: &str) {
     assert_eq!(snapshot["codex_totals"]["total_tokens"], 0);
     assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
     assert_eq!(snapshot["agent_totals"]["seconds_running"], 0.06);
-    assert_eq!(
-        snapshot["metrics_by_agent"][name]["seconds_running"],
-        0.06
-    );
+    assert_eq!(snapshot["metrics_by_agent"][name]["seconds_running"], 0.06);
 
     first.finish.send(Outcome::LocalHandoff).unwrap();
     step(0).await;
@@ -2810,6 +2809,159 @@ async fn grok_quota_failover_records_metrics_logs_and_local_handoff() {
     task.await.unwrap();
 }
 
+async fn run_antigravity_fixture(
+    run: Run,
+    stop: watch::Receiver<bool>,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    scenario: &str,
+) -> Outcome {
+    std::fs::write(run.cwd.join("scenario.txt"), scenario).unwrap();
+    let settings = AntigravitySettings {
+        executable: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake_antigravity.sh"),
+        turn_timeout_ms: 5_000,
+        ..Default::default()
+    };
+    let agent = Antigravity::new(&settings, "LANG").unwrap();
+    // Run the CLI with real I/O deadlines while the orchestrator clock stays paused.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(agent.run(run, stop, events))
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn headless_refusal_during_quota_switches_and_a_plain_refusal_does_not() {
+    let capture = capture_logs();
+    let quota_issue = "quota-with-refusal";
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Grok];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(quota_issue, 1)];
+    let (launch, mut launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker,
+        FakeAgent {
+            launches: launch,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+
+    let first = wait_for_launch(&mut launches).await;
+    assert_eq!(first.run.agent_kind, AgentKind::Antigravity);
+    let copy = first.run.cwd.clone();
+    let outcome =
+        run_antigravity_fixture(first.run, first.stop, first.events, "quota_soft_deny").await;
+    let Outcome::QuotaExhausted(Some(reset)) = outcome.classification() else {
+        panic!("expected a dated quota after the headless refusal, got {outcome:?}");
+    };
+    let quota_retry_at = reset
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    first.finish.send(outcome).unwrap();
+    step(0).await;
+    let second = wait_for_launch(&mut launches).await;
+    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    assert_eq!(second.run.cwd, copy);
+    assert!(
+        second
+            .run
+            .prompt
+            .contains("Reprends la tentative à partir de la copie existante.")
+    );
+    let switched = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(switched["running"][0]["agent_kind"], "grok");
+    assert_eq!(switched["running"][0]["resumed_from"], "antigravity");
+    assert_eq!(
+        switched["running"][0]["resume_reason"],
+        "agent_quota_exhausted"
+    );
+    assert_eq!(switched["running"][0]["quota_retry_at"], quota_retry_at);
+    assert_eq!(
+        switched["issues"][0]["last_result"]["event"],
+        "agent_quota_exhausted"
+    );
+    assert_eq!(
+        switched["issues"][0]["last_result"]["reason"],
+        "agent_quota_exhausted"
+    );
+    second.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+
+    let events = capture.events(quota_issue);
+    assert!(events.iter().any(|entry| {
+        let fields = &entry["fields"];
+        fields["event"] == "retry_scheduled" && fields["delay_ms"] == 0
+    }));
+    let suspension = events
+        .iter()
+        .map(|entry| &entry["fields"])
+        .find(|fields| fields["event"] == "agent_suspended")
+        .expect("missing agent suspension after the quota");
+    assert_eq!(suspension["agent_kind"], "Antigravity");
+    assert_eq!(suspension["reason"], "agent_quota_exhausted");
+    assert_eq!(suspension["reset_announced"], true);
+    assert_eq!(suspension["due_at"], quota_retry_at);
+    assert!(
+        events
+            .iter()
+            .all(|entry| !entry.to_string().contains("antigravity_permission_denied"))
+    );
+
+    let refused_issue = "refusal-without-quota";
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Grok];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(refused_issue, 1)];
+    let (launch, mut launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        FakeAgent {
+            launches: launch,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+    let refused = wait_for_launch(&mut launches).await;
+    assert_eq!(refused.run.agent_kind, AgentKind::Antigravity);
+    let outcome =
+        run_antigravity_fixture(refused.run, refused.stop, refused.events, "soft_deny").await;
+    refused.finish.send(outcome).unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert!(launches.try_recv().is_err());
+    let blocked = dashboard_json(&router, "/api/v1/state").await;
+    assert!(blocked["running"].as_array().unwrap().is_empty());
+    assert!(blocked["retrying"].as_array().unwrap().is_empty());
+    assert_eq!(blocked["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        blocked["issues"][0]["last_result"]["reason"],
+        "antigravity_permission_denied"
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn grok_obeys_its_own_stall_timeout_and_disables_when_non_positive() {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
@@ -2970,11 +3122,13 @@ async fn claude_switches_in_both_directions_on_quota_and_preserves_the_copy() {
             } else {
                 "Bascule d’agent : Codex → Claude"
             };
-            assert!(detail["activity"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|step| step["summary"] == transition));
+            assert!(
+                detail["activity"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["summary"] == transition)
+            );
             shutdown.send(true).unwrap();
             worker.await.unwrap();
         })
@@ -4712,7 +4866,11 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         workflow::{GitHubBlockedSettings, GitHubPublishSettings},
     };
 
-    // A thread-local subscriber misses `attempt_finished` when the suite runs in parallel.
+    const DENIED: &str = "diagnostic-permission-denied";
+    const TRANSIENT: &str = "diagnostic-transient-failure";
+    const HANDED_OFF: &str = "diagnostic-handed-off";
+
+    // A thread-local subscriber can miss attempt_finished during parallel tests.
     let capture = capture_logs();
     tracing::callsite::rebuild_interest_cache();
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
@@ -4729,9 +4887,9 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
     });
     let tracker = FakeTracker(Arc::new(Mutex::new(State {
         tickets: vec![
-            ticket("diag-share-1", 1),
-            ticket("diag-share-2", 2),
-            ticket("diag-share-3", 3),
+            ticket(DENIED, 1),
+            ticket(TRANSIENT, 2),
+            ticket(HANDED_OFF, 3),
         ],
         ..State::default()
     })));
@@ -4775,11 +4933,11 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
             ))
             .unwrap();
         let outcome = match launch.run.ticket.identifier.as_str() {
-            "diag-share-1" => Outcome::Permanent("antigravity_permission_denied")
+            DENIED => Outcome::Permanent("antigravity_permission_denied")
                 .with_detail(secrets.excerpt("opaque!credential@value")),
-            "diag-share-2" => Outcome::Transient("antigravity_diagnostic_error")
+            TRANSIENT => Outcome::Transient("antigravity_diagnostic_error")
                 .with_detail(secrets.excerpt(&long_detail)),
-            "diag-share-3" => Outcome::HandedOff,
+            HANDED_OFF => Outcome::HandedOff,
             identifier => panic!("unexpected ticket {identifier}"),
         };
         launch.finish.send(outcome).unwrap();
@@ -4788,43 +4946,34 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
 
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(!logs.contains("opaque!"));
-    let events: Vec<_> = ["diag-share-1", "diag-share-2", "diag-share-3"]
-        .into_iter()
-        .flat_map(|id| capture.events(id))
-        .filter_map(|entry| entry.get("fields").cloned())
-        .collect();
-    let finished: Vec<_> = events
+    let transient_events = capture.events(TRANSIENT);
+    let blocked_event = transient_events
         .iter()
-        .filter(|fields| fields["event"] == "attempt_finished")
-        .collect();
-    let blocked_event = events
-        .iter()
-        .find(|fields| {
-            fields["event"] == "attempt_blocked" && fields["issue_identifier"] == "diag-share-2"
-        })
-        .unwrap();
+        .map(|entry| &entry["fields"])
+        .find(|fields| fields["event"] == "attempt_blocked")
+        .expect("missing attempt_blocked for the transient failure");
+    assert_eq!(blocked_event["issue_identifier"], TRANSIENT);
     assert_eq!(blocked_event["error_detail"], long_expected);
     let reports = sink.reports.lock().unwrap().clone();
     assert_eq!(reports.len(), 2);
 
     for (identifier, reason, expected) in [
-        ("diag-share-1", "antigravity_permission_denied", "[REDACTED]"),
-        ("diag-share-2", "max_failures_reached", long_expected.as_str()),
+        (DENIED, "antigravity_permission_denied", "[REDACTED]"),
+        (TRANSIENT, "max_failures_reached", long_expected.as_str()),
     ] {
-        let fields = finished
+        let events = capture.events(identifier);
+        let fields = events
             .iter()
-            .find(|fields| fields["issue_identifier"] == identifier)
+            .map(|entry| &entry["fields"])
+            .find(|fields| fields["event"] == "attempt_finished")
             .unwrap_or_else(|| {
-                panic!(
-                    "missing attempt_finished for {identifier}; events={}",
-                    events
-                        .iter()
-                        .filter_map(|fields| fields.get("event").and_then(|event| event.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
+                let event_names = events
+                    .iter()
+                    .filter_map(|entry| entry["fields"]["event"].as_str())
+                    .collect::<Vec<_>>();
+                panic!("missing attempt_finished for {identifier}; events={event_names:?}");
             });
-        assert_eq!(fields["issue_id"], identifier);
+        assert_eq!(fields["issue_identifier"], identifier);
         assert!(fields["session_id"].as_str().unwrap().starts_with("agent-"));
         assert_eq!(fields["error_detail"], expected);
 
@@ -4841,7 +4990,7 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         assert_eq!(report.reason, reason);
         assert_eq!(report.excerpt.as_deref(), Some(expected));
     }
-    let success = dashboard_json(&dashboard, "/api/v1/diag-share-3").await;
+    let success = dashboard_json(&dashboard, &format!("/api/v1/{HANDED_OFF}")).await;
     assert_eq!(success.get("last_error"), Some(&Value::Null));
     let _ = shutdown.send(true);
     task.await.unwrap();
@@ -6051,7 +6200,10 @@ async fn dashboard_exposes_rate_limits_session_id_and_tracker_state() {
     );
     let refreshed_detail = dashboard_json(&router, "/api/v1/GH-81").await;
     assert_eq!(refreshed_detail["running"]["state"], "Open");
-    assert_eq!(refreshed_detail["running"]["session_id"], "thread-81-turn-1");
+    assert_eq!(
+        refreshed_detail["running"]["session_id"],
+        "thread-81-turn-1"
+    );
 
     // Newer rate_limits replaces previous snapshot
     launch

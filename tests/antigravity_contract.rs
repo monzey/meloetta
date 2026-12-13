@@ -376,6 +376,16 @@ async fn distinguishes_refusals_authentication_and_failed_results() {
             Outcome::Permanent("antigravity_permission_denied"),
         ),
         (
+            "soft_deny",
+            Outcome::Permanent("antigravity_permission_denied"),
+        ),
+        ("tool_error", Outcome::Transient("antigravity_tool_failed")),
+        (
+            "tool_quota_echo",
+            Outcome::Transient("antigravity_tool_failed"),
+        ),
+        ("quota_agy_denied", Outcome::QuotaExhausted(None)),
+        (
             "diagnostic_error",
             Outcome::Transient("antigravity_diagnostic_error"),
         ),
@@ -430,6 +440,32 @@ async fn extracts_the_announced_quota_reset_from_the_failed_result() {
     };
     let delay = time::Duration::seconds(3_723);
     assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(reset));
+}
+
+#[tokio::test]
+async fn quota_survives_a_headless_refusal_in_the_same_turn() {
+    for scenario in [
+        "quota_soft_deny",
+        "quota_result_denied",
+        "quota_in_tool_denial",
+        "quota_in_tool_denial_text",
+        "quota_in_result_error_type",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), scenario, 5_000);
+        let (_stop, cancel) = watch::channel(false);
+        let (events, _) = mpsc::unbounded_channel();
+        let before = time::OffsetDateTime::now_utc();
+        let outcome = agent.run(run(dir.path()), cancel, events).await;
+        let Outcome::QuotaExhausted(Some(reset)) = outcome.classification() else {
+            panic!("{scenario}: missing quota deadline: {outcome:?}");
+        };
+        let delay = time::Duration::seconds(9_785);
+        assert!(
+            (before + delay..=time::OffsetDateTime::now_utc() + delay).contains(reset),
+            "{scenario}"
+        );
+    }
 }
 
 #[tokio::test]
