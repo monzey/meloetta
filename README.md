@@ -1,8 +1,8 @@
 # Meloetta
 
 Meloetta orchestre des sessions d’agent à partir de tickets GitHub Issues, avec
-une copie de travail dédiée par ticket. Il traite un ticket à la fois et utilise
-Codex par défaut.
+une copie de travail dédiée par ticket et une [concurrence configurable](#concurrence).
+Codex est l’agent par défaut.
 
 ## Installer avec NixOS ou Home Manager
 
@@ -75,6 +75,9 @@ Dans le workflow, une racine d’espaces de travail relative est résolue depuis
 le dossier du fichier sélectionné. Une source relative est résolue depuis le
 répertoire courant. Les deux chemins acceptent `~` en tête et les références
 d’environnement `$VAR`.
+
+Le [profil de l’adaptateur GitHub](docs/github-adapter-profile.md) décrit le
+routage, les lectures et quotas, les diagnostics et les outils natifs.
 
 ### Dépendances d’issues GitHub
 
@@ -183,56 +186,85 @@ hooks:
 ```
 
 `hooks.timeout_ms` vaut `60000` ms (60 s) par défaut et doit être strictement
-positif. Chaque hook s’exécute via `bash` dans le répertoire du workspace sans
-hériter des jetons GitHub du service ; un dépassement de délai arrête le groupe
-de processus complet et journalise l’échec avec une sortie tronquée. Les
+positif. Un dépassement de délai arrête le groupe de processus du hook et
+journalise l’échec avec une sortie tronquée. Les
 modifications valides de `hooks` dans `WORKFLOW.md` s’appliquent à chaud aux
 exécutions suivantes.
 
-## Configurer Codex et le profil `WORKFLOW.md`
+## Posture de confiance et de sécurité
 
-Codex est l’agent par défaut (`agent.kind: codex`). La section optionnelle
-`codex` de `WORKFLOW.md` accepte les champs pass-through définis par Symphony
-(`SPEC.md` §5.3.6 et §6.4) :
+Meloetta est conçu pour un service headless dans un environnement administré
+par un opérateur de confiance. Le workflow et ses hooks shell s’exécutent sous
+le compte du service et doivent être maîtrisés. Le contenu des tickets, des
+revues et des dépôts peut provenir de tiers. Les limites d’accès dépendent du
+sandbox effectif de l’agent et des permissions du compte ou de son environnement
+d’exécution. [Symphony §10.5](SPEC.md#105-approval-tool-calls-and-user-input-policy) ·
+[Symphony §15](SPEC.md#15-security-and-operational-safety)
 
-```yaml
-codex:
-  command: codex app-server
-  # Champs optionnels pass-through (défauts durcis Meloetta si omis ou null) :
-  # approval_policy: never              # chaîne ou objet Codex AskForApproval (ex. { granular: { ... } })
-  # thread_sandbox: workspace-write     # chaîne Codex SandboxMode (ex. read-only, workspace-write, danger-full-access)
-  # turn_sandbox_policy:                # objet Codex SandboxPolicy portant un champ type non vide
-  #   type: workspaceWrite
-  #   writableRoots: [/chemin/vers/workspace]
-  #   networkAccess: false
-  #   excludeSlashTmp: true
-  #   excludeTmpdirEnvVar: true
-  read_timeout_ms: 5000
-  turn_timeout_ms: 3600000
-  stall_timeout_ms: 300000
-```
+### Espaces de travail et secrets
 
-- **Défauts durcis** : lorsqu’un de ces champs est omis ou vaut `null`, Meloetta
-  applique sa posture durcie historique : `approvalPolicy: "never"` sur
-  `thread/start` et `turn/start`, `sandbox: "workspace-write"` sur
-  `thread/start`, et `sandboxPolicy` `workspaceWrite` sur `turn/start` limité à
-  `<cwd>` avec `networkAccess: false`, `excludeSlashTmp: true` et
-  `excludeTmpdirEnvVar: true`.
-- **Interaction avec `github_publish`** : avec la politique de tour par défaut,
-  Meloetta ajoute automatiquement `<cwd>/.git` à `writableRoots` afin de
-  permettre les commits locaux. Lorsque `codex.turn_sandbox_policy` est défini
-  explicitement, l’objet configuré est transmis tel quel dans `turn/start`.
-- **Validation et rechargement à chaud** : la forme de base de chaque champ
-  (`approval_policy` chaîne ou objet non vide, `thread_sandbox` chaîne non vide,
-  `turn_sandbox_policy` objet avec `type` chaîne non vide) est vérifiée au
-  chargement et au rechargement sans figer une énumération fermée. Les
-  modifications valides s’appliquent à chaud aux tentatives suivantes (`SPEC.md`
-  §6.2–6.3) ; une édition invalide est rejetée en conservant la dernière
-  configuration active.
-- **Posture headless** : si une politique d’approbation personnalisée amène
-  `codex app-server` à envoyer une demande d’approbation interactive, Meloetta
-  répond immédiatement `decline` pour ne jamais bloquer une session autonome
-  (`SPEC.md` §10.5).
+Chaque agent et chaque hook démarrent dans la copie dédiée au ticket sous
+`workspace.root`. Meloetta valide les chemins, refuse les liens symboliques dans
+le chemin de travail et impose une racine hors du dépôt source, non modifiable
+par le groupe ou les autres utilisateurs. Les hooks s’exécutent via `bash`
+avec les droits du compte du service.
+
+Renseigne `tracker.provider.token` par une référence `$VAR`. Le service résout
+cette variable et conserve le jeton de lecture ainsi que
+`MELOETTA_GITHUB_PUBLISH_TOKEN` côté hôte. Les quatre agents reçoivent un
+environnement filtré. Les hooks héritent de l’environnement du service avec
+ces deux variables de jetons retirées. Garde les jetons hors du dépôt, des
+fichiers lus au démarrage des shells et des magasins d’identifiants
+accessibles aux agents. Les outils GitHub utilisent le jeton côté hôte dans
+le [périmètre du ticket](docs/github-adapter-profile.md#outils-natifs).
+
+### Approbations, sandbox et demandes interactives
+
+| Agent | Politique effective | Traitement headless |
+| --- | --- | --- |
+| Codex | Défauts durcis et surcharges détaillés ci-dessous. | Meloetta répond `decline` aux approbations de commande et de fichier, même avec une politique personnalisée. Les demandes d’entrée utilisateur telles que `item/tool/requestUserInput` reçoivent une erreur JSON-RPC `-32601`. Un appel d’outil dynamique indisponible reçoit un résultat d’échec. La suite du tour dépend de la réponse de l’app-server et des délais du service. |
+| Antigravity | Le mode suit la configuration locale quand `antigravity.mode` est omis, avec une surcharge optionnelle (`accept-edits` ou `auto`) transmise via `--mode`. Les permissions et les contrôles d’isolation restent gérés par la CLI (`auto` exige le sandbox terminal et un compte éligible). [Permissions headless Antigravity](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode) | Meloetta fournit le prompt puis ferme l’entrée. La CLI peut refuser une action demandant une approbation tout en poursuivant le traitement. Un refus reconnu dans le flux ou les diagnostics bloque la tentative en `antigravity_permission_denied`, même avec un code de sortie nul. |
+| Grok | La CLI applique sa configuration locale quand `grok.permission_mode` et `grok.sandbox` sont omis, avec prise en compte de `GROK_SANDBOX`. Une surcharge est transmise via `--permission-mode` ou `--sandbox`. Une valeur explicite pour `grok.sandbox` remplace aussi la variable d’environnement. [Mode headless Grok](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md) | L’entrée standard est fermée. Les actions qui exigent une approbation indisponible peuvent être refusées par la CLI. Meloetta traite les refus reconnus comme `grok_permission_denied`. |
+| Claude Code | Le mode suit la configuration locale, avec une surcharge optionnelle `claude.permission_mode` transmise via `--permission-mode`. Le sandbox et les règles locales ou administrées restent gérés par la CLI. [Référence CLI Claude Code](https://code.claude.com/docs/en/cli-reference#cli-flags) | Meloetta lance `claude -p` et ferme l’entrée après le prompt. Avec `dontAsk`, la CLI applique les autorisations configurées et refuse les actions qui solliciteraient un accord. Meloetta traite les refus signalés, notamment `permission_denials` dans le résultat JSON, comme `claude_permission_denied`. |
+
+Meloetta ne propose aucun canal opérateur pour répondre à une demande
+interactive pendant une tentative. Pour les trois CLI, la configuration
+locale détermine quelles actions peuvent avancer en mode headless. Une
+tentative qui attend la CLI reste soumise à ses délais d’exécution et
+d’inactivité configurés. Les refus identifiés des CLI sont définitifs pour
+la tentative.
+
+### Configuration Codex
+
+Le bloc optionnel `codex` accepte les champs de Symphony (§5.3.6 et §6.4).
+La commande par défaut est `codex app-server`. Les délais par défaut sont de
+`5000` ms pour `read_timeout_ms`, `3600000` ms pour `turn_timeout_ms` et
+`300000` ms pour `stall_timeout_ms`. Les valeurs de sécurité ci-dessous
+s’appliquent séparément à chaque champ omis ou `null`.
+
+| Champ | Défaut et transmission |
+| --- | --- |
+| `codex.approval_policy` | `never` envoyé dans `approvalPolicy` sur `thread/start` et `turn/start`. Une surcharge est une chaîne ou un objet Codex non vide. |
+| `codex.thread_sandbox` | `workspace-write` envoyé dans `sandbox` sur `thread/start`. Une surcharge est une chaîne non vide sur une ligne. |
+| `codex.turn_sandbox_policy` | Objet `sandboxPolicy` sur `turn/start`, de type `workspaceWrite` avec `networkAccess: false`, `excludeSlashTmp: true` et `excludeTmpdirEnvVar: true`. Les racines inscriptibles incluent `<cwd>` et, avec `github_publish`, `<cwd>/.git` pour les commits locaux. Une surcharge est un objet portant un `type` non vide et transmis tel quel. Si `writableRoots` est présent, il doit être une liste de chaînes non vides. |
+
+Meloetta valide la forme de base des surcharges au chargement et au
+rechargement. Une modification valide s’applique aux tentatives suivantes.
+Une édition invalide conserve la dernière configuration active.
+[Protocole Codex App Server](https://learn.chatgpt.com/docs/app-server)
+
+### Durcissement en production
+
+- Exécute le service sous un utilisateur OS dédié, limite les permissions
+  de la racine des workspaces et applique une isolation OS, conteneur ou VM
+  adaptée aux données traitées et aux accès réseau nécessaires.
+- Utilise des jetons distincts, limités au dépôt et aux permissions requises
+  pour la lecture et, si elle est activée, la publication ou la revue.
+  Pour les CLI, autorise précisément les commandes nécessaires au workflow.
+- Réserve les labels de `tracker.required_labels` aux issues dont le routage
+  a été approuvé. Configure un
+  [plafond d’échecs consécutifs](#plafond-déchecs-consécutifs) adapté à la
+  charge du service et aux quotas des agents.
 
 ### Compatibilité Symphony et restrictions volontaires du profil Meloetta
 
@@ -296,11 +328,8 @@ le choix du moteur, du mode et du modèle aux futures tentatives.
   [Options de la CLI](https://antigravity.google/docs/cli/reference/#command-line-flags)
 
 Antigravity traite un prompt rendu par tentative dans le répertoire du ticket.
-La CLI applique ses règles de permissions locales. Les actions nécessitant une
-approbation peuvent être refusées en mode headless.
 Le tableau de bord affiche l’activité, les motifs d’échec, la durée de la
-tentative et les compteurs de tokens transmis par Antigravity. Les jetons GitHub
-du service restent dans Meloetta.
+tentative et les compteurs de tokens transmis par Antigravity.
 
 Sans configuration de publication, l’événement `local_handoff` indique le chemin
 de la copie remise. La copie
@@ -339,8 +368,8 @@ grok:
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
   # model: grok-4
-  # permission_mode: bypassPermissions
-  # sandbox: enabled
+  # permission_mode: dontAsk
+  # sandbox: workspace
 ```
 
 Les valeurs `executable`, `turn_timeout_ms` et `stall_timeout_ms` de l’exemple
@@ -355,13 +384,9 @@ avec la mémoire inter-sessions désactivée (`--no-memory`), le flux structuré
 `--output-format stream-json`, le répertoire de la copie (`--cwd`) et le prompt
 transmis via un fichier temporaire `0600` hors de la copie (supprimé en fin de
 tentative). Les variables d’authentification Grok (`HOME`, `GROK_HOME`,
-`XAI_API_KEY`) sont conservées tandis que tous les jetons GitHub restent
-confinés à Meloetta.
+`XAI_API_KEY`) sont conservées.
 
-En mode headless, Grok refuse les appels d’outils exigeant une approbation
-interactive si la politique de permissions ne les autorise pas (par exemple
-`permission_mode: bypassPermissions` ou des règles d’autorisation configurées
-localement dans `~/.grok`). Avec `github_publish` activé, autorise la commande
+Avec `github_publish` activé, autorise la commande
 `meloetta agent-tool` pour permettre les opérations `github_publish`,
 `github_review_feedback` et `github_handoff`. Sans `github_publish`, une fin
 réussie applique la même remise locale persistante (`.git/meloetta-local-handoff`)
@@ -404,8 +429,7 @@ politique Claude Code installées. [Modes de permission de la CLI](https://code.
 
 Meloetta lance Claude dans la copie du ticket, transmet le prompt sur l’entrée
 standard et lit le flux JSON pour le suivi d’activité et les métriques par
-agent. Les variables GitHub du service restent dans Meloetta. Avec
-`github_publish` activé, autorise la commande `meloetta agent-tool` pour
+agent. Avec `github_publish` activé, autorise la commande `meloetta agent-tool` pour
 la publication et, avec la revue activée, la lecture des retours et la remise
 de la PR après validation de la CI. Sans `github_publish`, une tentative
 réussie enregistre la remise locale dans `.git/meloetta-local-handoff`.
@@ -594,8 +618,8 @@ copies démarrent au `HEAD` commité de `workspace.source`.
 
 La publication nécessite une identité Git locale pour créer les commits.
 Codex utilise les outils dynamiques expérimentaux de son app-server.
-Pour une tentative Antigravity ou Grok, Meloetta ajoute au prompt la commande
-`meloetta agent-tool` et le chemin du socket Unix de la tentative. Autorise cette
+Pour une tentative Antigravity, Grok ou Claude, Meloetta ajoute au prompt la
+commande `meloetta agent-tool` et le chemin du socket Unix. Autorise cette
 commande dans les permissions headless de l’agent. L’agent lit le lien ou le
 diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
 GitHub côté hôte avec son jeton dédié.
