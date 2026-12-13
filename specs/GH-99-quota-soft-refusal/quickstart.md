@@ -16,4 +16,4 @@ Attendu :
 - Un quota ainsi classé bascule vers l’agent suivant dans la même copie. Un refus sans quota ne bascule pas.
 - Le journal et le tableau de bord indiquent `agent_quota_exhausted` pour le tour mixte.
 
-La cible `github_contract` et `nix build` avec les tests du paquet restent dans le job `test` de `.github/workflows/nix.yml`.
+Le workflow `.github/workflows/nix.yml` exécute `github_contract` dans le job `test` et la construction Nix dans les jobs `build`.

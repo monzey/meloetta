@@ -296,7 +296,7 @@ impl Blockage {
     }
 }
 
-fn blockage(text: &str) -> Option<Blockage> {
+fn blockage(text: &str, include_quota: bool) -> Option<Blockage> {
     let text = text.to_ascii_lowercase();
     if [
         "authentication required",
@@ -310,14 +310,15 @@ fn blockage(text: &str) -> Option<Blockage> {
     .any(|phrase| text.contains(phrase))
     {
         Some(Blockage::Authentication)
-    } else if [
-        "individual quota reached",
-        "quota exhausted",
-        "quota has been exhausted",
-        "quota_exhausted",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    } else if include_quota
+        && [
+            "individual quota reached",
+            "quota exhausted",
+            "quota has been exhausted",
+            "quota_exhausted",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
     {
         Some(Blockage::Quota(quota_reset(&text)))
     } else if [
@@ -353,24 +354,12 @@ fn blockage(text: &str) -> Option<Blockage> {
     }
 }
 
-// A quota phrase inside an ordinary tool error stays transient. It wins only
-// when that same error is a headless permission denial.
-fn tool_blockage(kinds: impl IntoIterator<Item = Blockage>) -> Option<Blockage> {
-    let mut quota = None;
-    let mut other = None;
-    for kind in kinds {
-        if matches!(kind, Blockage::Quota(_)) {
-            if quota.is_none_or(|current| kind > current) {
-                quota = Some(kind);
-            }
-        } else if other.is_none_or(|current| kind > current) {
-            other = Some(kind);
-        }
-    }
-    match (quota, other) {
-        (Some(quota), Some(Blockage::Permission)) => Some(quota),
-        (_, other) => other,
-    }
+fn field_blockage(fields: [&Value; 3], include_quota: bool) -> Option<Blockage> {
+    fields
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter_map(|text| blockage(text, include_quota))
+        .max()
 }
 
 fn quota_reset(text: &str) -> Option<OffsetDateTime> {
@@ -431,17 +420,17 @@ async fn read_diagnostics(
                 &diagnostic["message"],
                 &diagnostic["status"],
             ]);
-            let kind = [
-                &diagnostic["status"],
-                &diagnostic["short_error"],
-                &diagnostic["message"],
-            ]
-            .into_iter()
-            .filter_map(|field| field.as_str().and_then(blockage))
-            .max()
+            let kind = field_blockage(
+                [
+                    &diagnostic["status"],
+                    &diagnostic["short_error"],
+                    &diagnostic["message"],
+                ],
+                true,
+            )
             .unwrap_or(Blockage::Failure);
             Diagnostic::keep(&mut blocked, kind, detail, secrets);
-        } else if let Some(kind) = blockage(&line) {
+        } else if let Some(kind) = blockage(&line, true) {
             Diagnostic::keep(&mut blocked, kind, Some(&line), secrets);
         }
     }
@@ -491,11 +480,16 @@ async fn read_stream(
                         &tool["name"],
                         &error["type"],
                     ]);
-                    if let Some(kind) = tool_blockage(
-                        [&error["type"], &error["message"], error]
-                            .into_iter()
-                            .filter_map(|field| field.as_str().and_then(blockage)),
-                    ) {
+                    let fields = [&error["type"], &error["message"], error];
+                    let kind = field_blockage(fields, false);
+                    // A tool error can quote a quota message. Only a permission denial
+                    // makes that quota relevant to the turn.
+                    let kind = if kind == Some(Blockage::Permission) {
+                        field_blockage(fields, true)
+                    } else {
+                        kind
+                    };
+                    if let Some(kind) = kind {
                         Diagnostic::keep(&mut blocked, kind, detail, secrets);
                     }
                     tool_detail = detail
@@ -528,8 +522,9 @@ async fn read_stream(
             Some("result") if terminal.is_none() => {
                 let result = &mut message["result"];
                 let error = &result["error"];
-                let detail = diagnostic_text(&[&error["message"], error, &error["type"]]);
-                if let Some(kind) = detail.and_then(blockage) {
+                let fields = [&error["message"], error, &error["type"]];
+                let detail = diagnostic_text(&fields);
+                if let Some(kind) = field_blockage(fields, true) {
                     Diagnostic::keep(&mut blocked, kind, detail, secrets);
                 }
                 let ok = result["status"].as_str() == Some("SUCCESS")

@@ -75,6 +75,13 @@ case "$scenario" in
     quota_in_tool_denial)
         echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"Individual quota reached. Resets in 2h43m5s."}}}}'
         ;;
+    quota_in_tool_denial_text)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":"Tool confirmation soft-denied. Individual quota reached. Resets in 2h43m5s."}}}'
+        ;;
+    quota_in_result_error_type)
+        echo '{"event":"result","result":{"status":"ERROR","error":{"type":"QUOTA_EXHAUSTED: Resets in 2h43m5s.","message":"Tool confirmation soft-denied."}}}'
+        exit 0
+        ;;
     quota_agy_denied)
         echo 'AGY_ERROR: {"status":"QUOTA_EXHAUSTED","short_error":"Account quota exhausted"}' >&2
         echo 'Print mode: soft-denying tool confirmation "Bash"' >&2

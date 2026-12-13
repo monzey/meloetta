@@ -69,6 +69,12 @@
 
 ---
 
+## Phase 6 — Reprise après l’échec CI
+
+- [x] T008 Reproduire la perte de `attempt_finished` pendant un test parallèle et utiliser la capture de journal partagée avec des tickets propres au test dans `tests/orchestration.rs`
+- [x] T009 Couvrir le quota et le refus dans un même champ d’erreur d’outil et le quota parmi les champs d’un résultat dans `src/adapters/antigravity.rs`, `tests/antigravity_contract.rs` et `tests/fixtures/fake_antigravity.sh`
+- [x] T010 Vérifier l’échéance exacte dans `tests/orchestration.rs` et rejouer les contrôles de `specs/GH-99-quota-soft-refusal/quickstart.md`
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies
@@ -77,6 +83,7 @@
 - US1 : T003 avant T004. T005 après T004, car il consomme le résultat classé.
 - US2 : T006 après T004, mêmes fichiers que T003.
 - Polish (T007) après T005 et T006.
+- Reprise (T008 et T009) après T007. T010 valide les deux retouches.
 
 ### User Story Dependencies
 

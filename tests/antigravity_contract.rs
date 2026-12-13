@@ -448,6 +448,8 @@ async fn quota_survives_a_headless_refusal_in_the_same_turn() {
         "quota_soft_deny",
         "quota_result_denied",
         "quota_in_tool_denial",
+        "quota_in_tool_denial_text",
+        "quota_in_result_error_type",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let agent = fake(dir.path(), scenario, 5_000);
