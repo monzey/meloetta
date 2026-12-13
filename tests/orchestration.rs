@@ -2619,10 +2619,7 @@ async fn local_handoff_survives_restart(kind: AgentKind, name: &str) {
     assert_eq!(snapshot["codex_totals"]["total_tokens"], 0);
     assert_eq!(snapshot["codex_totals"]["seconds_running"], 0.0);
     assert_eq!(snapshot["agent_totals"]["seconds_running"], 0.06);
-    assert_eq!(
-        snapshot["metrics_by_agent"][name]["seconds_running"],
-        0.06
-    );
+    assert_eq!(snapshot["metrics_by_agent"][name]["seconds_running"], 0.06);
 
     first.finish.send(Outcome::LocalHandoff).unwrap();
     step(0).await;
@@ -2810,6 +2807,124 @@ async fn grok_quota_failover_records_metrics_logs_and_local_handoff() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn headless_refusal_during_quota_switches_and_a_plain_refusal_does_not() {
+    let capture = capture_logs();
+    let quota_issue = "quota-with-refusal";
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Grok];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(quota_issue, 1)];
+    let (launch, mut launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces.clone(),
+        tracker,
+        FakeAgent {
+            launches: launch,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+
+    let first = wait_for_launch(&mut launches).await;
+    assert_eq!(first.run.agent_kind, AgentKind::Antigravity);
+    let copy = first.run.cwd.clone();
+    // Classified result of one turn that carried both an explicit quota and a headless refusal.
+    let reset = time::OffsetDateTime::now_utc() + time::Duration::seconds(9_785);
+    first
+        .finish
+        .send(Outcome::QuotaExhausted(Some(reset)))
+        .unwrap();
+    step(0).await;
+
+    let second = wait_for_launch(&mut launches).await;
+    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    assert_eq!(second.run.cwd, copy);
+    assert!(
+        second
+            .run
+            .prompt
+            .contains("Reprends la tentative à partir de la copie existante.")
+    );
+    let switched = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(switched["running"][0]["agent_kind"], "grok");
+    assert_eq!(switched["running"][0]["resumed_from"], "antigravity");
+    assert_eq!(
+        switched["running"][0]["resume_reason"],
+        "agent_quota_exhausted"
+    );
+    assert!(switched["running"][0]["quota_retry_at"].as_str().is_some());
+    assert_eq!(
+        switched["issues"][0]["last_result"]["event"],
+        "agent_quota_exhausted"
+    );
+    assert_eq!(
+        switched["issues"][0]["last_result"]["reason"],
+        "agent_quota_exhausted"
+    );
+    second.finish.send(Outcome::LocalHandoff).unwrap();
+    step(0).await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+            let fields = &entry["fields"];
+            fields["event"] == "agent_suspended"
+                && fields["issue_id"] == quota_issue
+                && fields["reason"] == "agent_quota_exhausted"
+                && fields["reset_announced"] == true
+                && fields["due_at"].as_str().is_some()
+        })
+    }));
+
+    let refused_issue = "refusal-without-quota";
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.fallback = vec![AgentKind::Grok];
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket(refused_issue, 1)];
+    let (launch, mut launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        FakeAgent {
+            launches: launch,
+            announce_session: false,
+            review: None,
+        },
+    );
+    let router = runner.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(runner.run(receiver));
+    let refused = wait_for_launch(&mut launches).await;
+    assert_eq!(refused.run.agent_kind, AgentKind::Antigravity);
+    refused
+        .finish
+        .send(Outcome::Permanent("antigravity_permission_denied"))
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert!(launches.try_recv().is_err());
+    let blocked = dashboard_json(&router, "/api/v1/state").await;
+    assert!(blocked["running"].as_array().unwrap().is_empty());
+    assert!(blocked["retrying"].as_array().unwrap().is_empty());
+    assert_eq!(blocked["issues"][0]["last_result"]["event"], "failed");
+    assert_eq!(
+        blocked["issues"][0]["last_result"]["reason"],
+        "antigravity_permission_denied"
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn grok_obeys_its_own_stall_timeout_and_disables_when_non_positive() {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.agent.kind = AgentKind::Grok;
@@ -2969,11 +3084,13 @@ async fn claude_switches_in_both_directions_on_quota_and_preserves_the_copy() {
             } else {
                 "Bascule d’agent : Codex → Claude"
             };
-            assert!(detail["activity"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|step| step["summary"] == transition));
+            assert!(
+                detail["activity"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["summary"] == transition)
+            );
             shutdown.send(true).unwrap();
             worker.await.unwrap();
         })
@@ -6039,7 +6156,10 @@ async fn dashboard_exposes_rate_limits_session_id_and_tracker_state() {
     );
     let refreshed_detail = dashboard_json(&router, "/api/v1/GH-81").await;
     assert_eq!(refreshed_detail["running"]["state"], "Open");
-    assert_eq!(refreshed_detail["running"]["session_id"], "thread-81-turn-1");
+    assert_eq!(
+        refreshed_detail["running"]["session_id"],
+        "thread-81-turn-1"
+    );
 
     // Newer rate_limits replaces previous snapshot
     launch

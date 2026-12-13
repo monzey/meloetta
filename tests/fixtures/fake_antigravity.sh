@@ -62,6 +62,33 @@ case "$scenario" in
         echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached."}}'
         exit 1
         ;;
+    quota_soft_deny)
+        echo 'Individual quota reached. Resets in 2h43m5s.' >&2
+        echo 'Print mode: soft-denying tool confirmation "Bash"' >&2
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"user denied permission to run command"}}}}'
+        ;;
+    quota_result_denied)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"user denied permission to run command"}}}}'
+        echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached. Resets in 2h43m5s."}}'
+        exit 0
+        ;;
+    quota_in_tool_denial)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"Individual quota reached. Resets in 2h43m5s."}}}}'
+        ;;
+    quota_agy_denied)
+        echo 'AGY_ERROR: {"status":"QUOTA_EXHAUSTED","short_error":"Account quota exhausted"}' >&2
+        echo 'Print mode: soft-denying tool confirmation "Bash"' >&2
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"user denied permission to run command"}}}}'
+        ;;
+    soft_deny)
+        echo 'Print mode: soft-denying tool confirmation "Bash"' >&2
+        ;;
+    tool_error)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"COMMAND_FAILED","message":"command failed"}}}}'
+        ;;
+    tool_quota_echo)
+        echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"COMMAND_FAILED","message":"quota exhausted"}}}}'
+        ;;
     truncated)
         exit 0
         ;;
