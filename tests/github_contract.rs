@@ -376,7 +376,7 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
         workflow::AntigravitySettings,
     };
     use serde_json::{Value, json};
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+    use std::{fs, os::unix::fs::symlink, process::Command, time::Duration};
     use tokio::{
         sync::{mpsc, watch},
         time::timeout,
@@ -396,12 +396,14 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     }
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("fake agy");
-    fs::write(
+    symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fake_antigravity_publish.sh"
+        ),
         &executable,
-        include_str!("fixtures/fake_antigravity_publish.sh"),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.path().join("helper"), env!("CARGO_BIN_EXE_meloetta")).unwrap();
     let agent = Antigravity::new(
         &AntigravitySettings {
@@ -474,7 +476,7 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
         workflow::{AgentKind, GrokSettings},
     };
     use serde_json::{Value, json};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::symlink};
     use tokio::{
         sync::{mpsc, watch},
         time::{Duration, timeout},
@@ -482,8 +484,14 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("fake grok");
-    fs::write(&executable, include_str!("fixtures/fake_grok_publish.sh")).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fake_grok_publish.sh"
+        ),
+        &executable,
+    )
+    .unwrap();
     fs::write(dir.path().join("helper"), env!("CARGO_BIN_EXE_meloetta")).unwrap();
     let agent = Grok::new(
         &GrokSettings {
