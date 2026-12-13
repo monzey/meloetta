@@ -394,6 +394,33 @@ async fn run_recorded_codex(
 }
 
 #[tokio::test]
+async fn sends_model_only_when_configured_at_thread_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    for model in [None, Some("provider/custom-model")] {
+        let (outcome, threads, turns) = run_recorded_codex(
+            CodexSettings {
+                model: model.map(str::to_owned),
+                ..CodexSettings::default()
+            },
+            &cwd,
+            2,
+            false,
+        )
+        .await;
+
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(threads.len(), 1);
+        let expected = model.map(Value::from);
+        assert_eq!(threads[0]["params"].get("model"), expected.as_ref());
+        assert_eq!(turns.len(), 2);
+        for turn in turns {
+            assert!(turn["params"].get("model").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn default_and_overridden_codex_policies_are_sent_to_app_server() {
     // Default hardened posture without github_publish.
     let dir = tempfile::tempdir().unwrap();
@@ -611,7 +638,7 @@ async fn wait_for_recorded_count(path: &Path, expected: usize) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn hot_reloads_codex_policies_and_preserves_last_valid_config_on_error() {
+async fn hot_reloads_codex_settings_and_preserves_last_valid_config_on_error() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let source = base.join("source");
@@ -671,14 +698,14 @@ async fn hot_reloads_codex_policies_and_preserves_last_valid_config_on_error() {
         json!(false)
     );
 
-    // Withdraw ticket 1 cleanly and hot-reload with unknown top-level key, provider extra, and Codex overrides.
+    // Reload with an unknown top-level key, provider extra, and Codex policy overrides.
     tracker.0.lock().unwrap()[0].state = "closed".into();
     let updated = render_workflow(
         "worker:\n  ssh_hosts: [build-1.internal]\n",
         "    endpoint: https://api.github.example\n",
         "  approval_policy: on-request\n  thread_sandbox: read-only\n  turn_sandbox_policy:\n    type: readOnly\n    networkAccess: false\n",
     );
-    std::fs::write(&workflow_path, updated).unwrap();
+    std::fs::write(&workflow_path, &updated).unwrap();
     tracker.0.lock().unwrap().push(sample_ticket("2", "GH-2"));
 
     let threads = wait_for_recorded_count(&thread_log, 2).await;
@@ -691,33 +718,45 @@ async fn hot_reloads_codex_policies_and_preserves_last_valid_config_on_error() {
         json!({"type": "readOnly", "networkAccess": false})
     );
 
-    // Invalid reload must not crash and must block new dispatches until fixed.
+    // Changing only the model takes effect in the next session.
     tracker.0.lock().unwrap()[1].state = "closed".into();
-    let invalid = render_workflow("", "", "  turn_sandbox_policy: {}\n");
-    std::fs::write(&workflow_path, invalid).unwrap();
+    let with_model = updated.replace("codex:\n", "codex:\n  model: gpt-5.4\n");
+    std::fs::write(&workflow_path, with_model).unwrap();
     tracker.0.lock().unwrap().push(sample_ticket("3", "GH-3"));
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    assert_eq!(read_json_lines(&thread_log).len(), 2);
 
-    // Valid reload resetting overrides to null restores hardened defaults for ticket 3.
+    let threads = wait_for_recorded_count(&thread_log, 3).await;
+    wait_for_recorded_count(&turn_log, 3).await;
+    assert_eq!(threads[2]["params"]["model"], json!("gpt-5.4"));
+
+    // Each invalid reload suspends dispatch until corrected.
+    tracker.0.lock().unwrap()[2].state = "closed".into();
+    tracker.0.lock().unwrap().push(sample_ticket("4", "GH-4"));
+    for invalid in ["  model: '   '\n", "  turn_sandbox_policy: {}\n"] {
+        std::fs::write(&workflow_path, render_workflow("", "", invalid)).unwrap();
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(read_json_lines(&thread_log).len(), 3, "{invalid}");
+    }
+
+    // Resetting the options to null restores the defaults for ticket 4.
     let reset = render_workflow(
         "",
         "",
-        "  approval_policy: null\n  thread_sandbox: null\n  turn_sandbox_policy: null\n",
+        "  model: null\n  approval_policy: null\n  thread_sandbox: null\n  turn_sandbox_policy: null\n",
     );
     std::fs::write(&workflow_path, reset).unwrap();
 
-    let threads = wait_for_recorded_count(&thread_log, 3).await;
-    let turns = wait_for_recorded_count(&turn_log, 3).await;
-    assert_eq!(threads[2]["params"]["approvalPolicy"], json!("never"));
-    assert_eq!(threads[2]["params"]["sandbox"], json!("workspace-write"));
-    assert_eq!(turns[2]["params"]["approvalPolicy"], json!("never"));
+    let threads = wait_for_recorded_count(&thread_log, 4).await;
+    let turns = wait_for_recorded_count(&turn_log, 4).await;
+    assert!(threads[3]["params"].get("model").is_none());
+    assert_eq!(threads[3]["params"]["approvalPolicy"], json!("never"));
+    assert_eq!(threads[3]["params"]["sandbox"], json!("workspace-write"));
+    assert_eq!(turns[3]["params"]["approvalPolicy"], json!("never"));
     assert_eq!(
-        turns[2]["params"]["sandboxPolicy"]["type"],
+        turns[3]["params"]["sandboxPolicy"]["type"],
         json!("workspaceWrite")
     );
     assert_eq!(
-        turns[2]["params"]["sandboxPolicy"]["networkAccess"],
+        turns[3]["params"]["sandboxPolicy"]["networkAccess"],
         json!(false)
     );
 

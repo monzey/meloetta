@@ -41,6 +41,7 @@ use tokio::{
 };
 
 pub const MAX_ACTIVITY_STEPS: usize = 50;
+const MAX_RECENT_RESULTS: usize = 50;
 const MAX_OPERATOR_BODY_BYTES: usize = 1024;
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
@@ -121,7 +122,7 @@ impl Totals {
 
 #[derive(Clone, PartialEq, Serialize)]
 struct Stamp {
-    event: &'static str,
+    event: String,
     at: String,
     reason: Option<String>,
 }
@@ -129,21 +130,21 @@ struct Stamp {
 impl Stamp {
     fn new(event: &'static str, reason: Option<&str>) -> Self {
         Self {
-            event,
+            event: event.into(),
             at: date(OffsetDateTime::now_utc()),
             reason: reason.map(str::to_owned),
         }
     }
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Ci {
     status: CiStatus,
     observed_at: String,
     run_url: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Review {
     pull_url: String,
     commit: String,
@@ -169,6 +170,74 @@ struct Issue {
     last_turn_summary: Option<String>,
     #[serde(skip)]
     workspace: Option<Workspaces>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedStamp {
+    event: String,
+    at: String,
+}
+
+impl From<&Stamp> for SavedStamp {
+    fn from(stamp: &Stamp) -> Self {
+        Self {
+            event: stamp.event.clone(),
+            at: stamp.at.clone(),
+        }
+    }
+}
+
+impl From<SavedStamp> for Stamp {
+    fn from(stamp: SavedStamp) -> Self {
+        Self {
+            event: stamp.event,
+            at: stamp.at,
+            reason: None,
+        }
+    }
+}
+
+/// Only ticket metadata and structured outcomes are part of the disk format.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SavedIssue {
+    issue_id: String,
+    issue_identifier: String,
+    issue_title: String,
+    issue_url: Option<String>,
+    last_event: SavedStamp,
+    last_result: SavedStamp,
+    review: Option<Review>,
+}
+
+impl SavedIssue {
+    fn from_issue(issue: &Issue) -> Option<Self> {
+        Some(Self {
+            issue_id: issue.issue_id.clone(),
+            issue_identifier: issue.issue_identifier.clone(),
+            issue_title: persisted_title(&issue.issue_title),
+            issue_url: issue.issue_url.as_deref().and_then(persisted_url),
+            last_event: (&issue.last_event).into(),
+            last_result: issue.last_result.as_ref()?.into(),
+            review: issue.review.clone().and_then(persisted_review),
+        })
+    }
+
+    fn into_issue(self) -> Issue {
+        Issue {
+            issue_id: self.issue_id,
+            issue_identifier: self.issue_identifier,
+            issue_title: self.issue_title,
+            issue_url: self.issue_url.as_deref().and_then(persisted_url),
+            last_event: self.last_event.into(),
+            last_result: Some(self.last_result.into()),
+            last_error: None,
+            review: self.review.and_then(persisted_review),
+            current_activity: None,
+            activity: VecDeque::new(),
+            last_turn_summary: None,
+            workspace: None,
+        }
+    }
 }
 
 impl Issue {
@@ -264,29 +333,66 @@ struct IssueDetail<'a> {
 pub(crate) struct Dashboard {
     sender: watch::Sender<Arc<Projection>>,
     issues: BTreeMap<String, Issue>,
+    recent_results: VecDeque<String>,
+    pub observability_dirty: bool,
 }
 
 impl Dashboard {
+    pub fn projection() -> Self {
+        Self {
+            sender: watch::Sender::new(Arc::new(Projection::default())),
+            issues: BTreeMap::new(),
+            recent_results: VecDeque::new(),
+            observability_dirty: false,
+        }
+    }
+
     #[cfg(test)]
     pub fn new() -> (Self, DashboardState) {
         Self::with_commands(None)
     }
 
-    pub fn with_commands(
-        commands: Option<mpsc::Sender<OperatorCommand>>,
-    ) -> (Self, DashboardState) {
-        let (sender, receiver) = watch::channel(Arc::new(Projection::default()));
-        (
-            Self {
-                sender,
-                issues: BTreeMap::new(),
-            },
-            DashboardState {
-                projection: receiver,
-                commands,
-                refresh_pending: Arc::new(AtomicBool::new(false)),
-            },
-        )
+    #[cfg(test)]
+    fn with_commands(commands: Option<mpsc::Sender<OperatorCommand>>) -> (Self, DashboardState) {
+        let dashboard = Self::projection();
+        let state = dashboard.subscribe(commands);
+        (dashboard, state)
+    }
+
+    pub fn subscribe(&self, commands: Option<mpsc::Sender<OperatorCommand>>) -> DashboardState {
+        DashboardState {
+            projection: self.sender.subscribe(),
+            commands,
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        self.sender.receiver_count() > 0
+    }
+
+    pub fn recent_results(&self) -> Vec<SavedIssue> {
+        self.recent_results
+            .iter()
+            .filter_map(|id| self.issues.get(id).and_then(SavedIssue::from_issue))
+            .collect()
+    }
+
+    pub fn restore_results(&mut self, results: Vec<SavedIssue>) {
+        self.issues.clear();
+        self.recent_results.clear();
+        for result in results {
+            if self.recent_results.len() == MAX_RECENT_RESULTS {
+                break;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.issues.entry(result.issue_id.clone())
+            {
+                self.recent_results.push_back(result.issue_id.clone());
+                entry.insert(result.into_issue());
+            }
+        }
+        self.observability_dirty = false;
     }
 
     pub fn has_identifier(&self, identifier: &str) -> bool {
@@ -354,6 +460,7 @@ impl Dashboard {
         result: bool,
         step: Option<ActivityStep>,
     ) {
+        let subscribed = self.has_subscribers();
         let stamp = Stamp::new(event, reason);
         let issue = self.ensure_issue(ticket, stamp.clone());
         if result {
@@ -361,9 +468,15 @@ impl Dashboard {
             issue.last_error = None;
         }
         issue.last_event = stamp;
-        if let Some(step) = step {
+        if subscribed && let Some(step) = step {
             issue.push_activity(step);
         }
+        if result {
+            self.recent_results.retain(|id| id != &ticket.id);
+            self.recent_results.push_front(ticket.id.clone());
+            self.recent_results.truncate(MAX_RECENT_RESULTS);
+        }
+        self.observability_dirty |= self.recent_results.contains(&ticket.id);
     }
 
     pub fn record_launch(
@@ -381,7 +494,11 @@ impl Dashboard {
             ),
             _ => format!("Tentative lancée ({})", agent_label(agent_kind)),
         };
-        let step = ActivityStep::new(ActivityKind::Lifecycle, &summary, Some(ActivityStatus::Running));
+        let step = ActivityStep::new(
+            ActivityKind::Lifecycle,
+            &summary,
+            Some(ActivityStatus::Running),
+        );
         self.record_with_step(ticket, "attempt_launched", None, false, step);
         if let Some(issue) = self.issues.get_mut(&ticket.id) {
             issue.workspace = Some(workspace);
@@ -399,6 +516,9 @@ impl Dashboard {
     }
 
     pub fn record_turn_summary(&mut self, ticket: &Ticket, summary: String) {
+        if !self.has_subscribers() {
+            return;
+        }
         let Some(sanitized) = sanitize_turn_summary(&summary) else {
             return;
         };
@@ -457,12 +577,9 @@ impl Dashboard {
         });
     }
 
-    pub fn retain_active(&mut self, is_active: impl Fn(&str) -> bool) {
-        self.issues.retain(|key, _| is_active(key));
-    }
-
-    pub fn forget(&mut self, id: &str) {
-        self.issues.remove(id);
+    pub fn retain_headless(&mut self, is_live: impl Fn(&str) -> bool) {
+        self.issues
+            .retain(|id, _| self.recent_results.contains(id) || is_live(id));
     }
 
     pub fn publish(
@@ -654,6 +771,45 @@ fn public_url(raw: &str) -> Option<String> {
     url.set_query(None);
     url.set_fragment(None);
     Some(url.into())
+}
+
+fn persisted_url(raw: &str) -> Option<String> {
+    let url = public_url(raw)?;
+    url.split('/')
+        .all(|segment| redact_secrets(segment) == segment)
+        .then_some(url)
+}
+
+fn persisted_title(title: &str) -> String {
+    let title: String = title
+        .split_inclusive(char::is_whitespace)
+        .map(|part| {
+            let url = part.trim_end();
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let suffix = &part[url.len()..];
+                format!(
+                    "{}{suffix}",
+                    persisted_url(url).as_deref().unwrap_or("[REDACTED]")
+                )
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect();
+    redact_secrets(&title)
+}
+
+fn persisted_review(mut review: Review) -> Option<Review> {
+    if !matches!(review.commit.len(), 40 | 64)
+        || !review.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    review.pull_url = persisted_url(&review.pull_url)?;
+    if let Some(ci) = &mut review.ci {
+        ci.run_url = ci.run_url.as_deref().and_then(persisted_url);
+    }
+    Some(review)
 }
 
 pub(crate) fn date(value: OffsetDateTime) -> String {
@@ -1219,6 +1375,52 @@ mod tests {
     };
     use futures_util::{Stream, StreamExt};
     use tower::ServiceExt;
+
+    #[test]
+    fn observability_history_keeps_the_latest_result_per_ticket() {
+        let (mut dashboard, _state) = Dashboard::new();
+        let make_ticket = |id| Ticket {
+            id: format!("ticket-{id}"),
+            identifier: format!("GH-{id}"),
+            ..Ticket::default()
+        };
+        for id in 0..55 {
+            dashboard.record(&make_ticket(id), "completed", None, true);
+        }
+        let ticket = make_ticket(0);
+        dashboard.record(&ticket, "failed", Some("private-reason"), true);
+        dashboard.record_activity(
+            &ticket,
+            ActivityStep::new(ActivityKind::Command, "private-command", None).unwrap(),
+        );
+        dashboard.record_turn_summary(&ticket, "private-summary".into());
+        dashboard.record(&make_ticket(99), "attempt_launched", None, false);
+
+        let encoded = serde_json::to_string(&dashboard.recent_results()).unwrap();
+        assert!(!encoded.contains("private-"));
+        let recent: Vec<SavedIssue> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(recent.len(), 50);
+        assert_eq!(recent[0].issue_id, "ticket-0");
+        assert_eq!(recent[0].last_result.event, "failed");
+        assert_eq!(recent[0].last_event.event, "agent_activity");
+        assert_eq!(recent[1].issue_id, "ticket-54");
+        assert_eq!(recent[49].issue_id, "ticket-6");
+
+        let mut oversized: Vec<SavedIssue> = serde_json::from_str(&encoded).unwrap();
+        oversized.insert(
+            0,
+            serde_json::from_value(serde_json::to_value(&recent[0]).unwrap()).unwrap(),
+        );
+        oversized.extend(recent);
+        let mut restored = Dashboard::projection();
+        restored.restore_results(oversized);
+        assert_eq!(restored.issues.len(), 50);
+        assert!(restored.issues["ticket-0"].activity.is_empty());
+        assert_eq!(
+            serde_json::to_string(&restored.recent_results()).unwrap(),
+            encoded
+        );
+    }
 
     async fn get(router: &Router, path: &str) -> Response {
         router
