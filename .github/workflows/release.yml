@@ -64,7 +64,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo +stable build --release --locked --target "$RUST_TARGET"
+        run: MELOETTA_VERSION="$RELEASE_TAG" cargo +stable build --release --locked --target "$RUST_TARGET"
 
       - name: Verify and package
         run: |
@@ -89,6 +89,12 @@ jobs:
           trap 'rm -rf -- "$unpacked"' EXIT
           tar -xzf "dist/$archive" -C "$unpacked"
           "$unpacked/meloetta" --help
+          version=$("$unpacked/meloetta" --version)
+          expected_version="meloetta ${RELEASE_TAG#v}"
+          if [[ "$version" != "$expected_version" ]]; then
+            printf 'Expected release version %s, got %s.\n' "$expected_version" "$version" >&2
+            exit 1
+          fi
 
       - name: Publish assets
         env:

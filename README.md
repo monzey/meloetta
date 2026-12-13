@@ -32,12 +32,12 @@ Si ton module attend `inputs` en argument, transmets-le via
 (`home-manager.extraSpecialArgs` si Home Manager est intégré à NixOS).
 
 Après avoir appliqué ta configuration, vérifie l’installation avec
-`meloetta --help`. Le paquet fournit Git et Bash à Meloetta. Pour un workflow
-Codex, installe Codex séparément, rends-le accessible dans le `PATH`, puis authentifie-le avec
-`codex login`. Meloetta utilise `codex app-server`.
+`meloetta --version` (ou `meloetta -V`). Le paquet fournit Git et Bash à Meloetta.
+Pour un workflow Codex, installe Codex séparément, rends-le accessible dans le `PATH`,
+puis authentifie-le avec `codex login`. Meloetta utilise `codex app-server`.
 
 Depuis un clone de Meloetta, `nix build` permet aussi de vérifier le
-paquet localement avec `./result/bin/meloetta --help`.
+paquet localement avec `./result/bin/meloetta --version`.
 
 ## Installer le binaire
 
@@ -51,8 +51,11 @@ archive=meloetta-vX.Y.Z-linux-x86_64-musl.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" meloetta &&
   install -Dm755 meloetta "$HOME/.local/bin/meloetta" &&
-  "$HOME/.local/bin/meloetta" --help
+  "$HOME/.local/bin/meloetta" --version
 ```
+
+Pour le tag `vX.Y.Z`, le binaire affiche `meloetta X.Y.Z`, même sans
+`WORKFLOW.md` ni jeton.
 
 Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
 `bash` et l’agent sélectionné, rends-les accessibles dans le `PATH` et
