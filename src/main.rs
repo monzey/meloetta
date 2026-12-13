@@ -45,12 +45,19 @@ struct Args {
     port: Option<u16>,
 }
 
-fn args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
+enum Command {
+    Run(Args),
+    Help,
+    Version,
+}
+
+fn args(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut workflow = None;
     let mut port = None;
     while let Some(argument) = args.next() {
         let (path, positional) = match argument.to_str() {
-            Some("--help" | "-h") => return Ok(None),
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--version" | "-V") => return Ok(Command::Version),
             Some("--workflow") => (args.next().ok_or("expected --workflow <path>")?, false),
             Some("--port") if port.is_none() => {
                 port = Some(
@@ -74,7 +81,7 @@ fn args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String
         }
         workflow = Some((PathBuf::from(path), positional));
     }
-    Ok(Some(Args {
+    Ok(Command::Run(Args {
         workflow: workflow.map_or_else(|| "WORKFLOW.md".into(), |(path, _)| path),
         port,
     }))
@@ -413,12 +420,20 @@ async fn run() -> Result<(), String> {
             _ => Err("Usage: meloetta agent-tool <socket> <tool> '<JSON>'".into()),
         };
     }
-    let Some(args) = args(command_line)? else {
-        println!(
-            "{USAGE}\n\nWithout a workflow path, meloetta uses ./WORKFLOW.md.\n\
-             --port may appear before or after either form."
-        );
-        return Ok(());
+    let args = match args(command_line)? {
+        Command::Run(args) => args,
+        Command::Help => {
+            println!(
+                "{USAGE}\n       meloetta (--version | -V)\n\n\
+                 Without a workflow path, meloetta uses ./WORKFLOW.md.\n\
+                 --port may appear before or after either form."
+            );
+            return Ok(());
+        }
+        Command::Version => {
+            println!("meloetta {}", env!("MELOETTA_VERSION"));
+            return Ok(());
+        }
     };
     let mut orchestrator = Orchestrator::from_workflow_with_notifier(args.workflow, configure)?;
     let drain = orchestrator.drain_handle();
@@ -473,7 +488,9 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_is_disabled_without_a_port() {
-        let defaults = args(std::iter::empty()).unwrap().unwrap();
+        let Command::Run(defaults) = args(std::iter::empty()).unwrap() else {
+            panic!("expected service arguments");
+        };
         assert!(dashboard::bind(defaults.port).await.unwrap().is_none());
     }
 
@@ -483,7 +500,9 @@ mod tests {
             &["--port", "0", "--workflow", "alternate.md"][..],
             &["alternate.md", "--port", "0"][..],
         ] {
-            let parsed = args(arguments.iter().map(OsString::from)).unwrap().unwrap();
+            let Command::Run(parsed) = args(arguments.iter().map(OsString::from)).unwrap() else {
+                panic!("expected service arguments");
+            };
             assert_eq!(parsed.workflow, PathBuf::from("alternate.md"));
             assert_eq!(parsed.port.or(Some(4321)), Some(0));
         }

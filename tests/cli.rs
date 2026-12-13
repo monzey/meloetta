@@ -6,6 +6,7 @@ use std::{
 
 fn launch(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_meloetta"))
+        .env_clear()
         .current_dir(directory)
         .args(arguments)
         .output()
@@ -101,7 +102,7 @@ fn missing_workflow_error_names_the_requested_file() {
 }
 
 #[test]
-fn help_describes_both_workflow_forms_and_the_default() {
+fn help_describes_the_workflow_and_version_options() {
     let directory = tempfile::tempdir().unwrap();
     for flag in ["--help", "-h"] {
         let result = launch(directory.path(), &[flag]);
@@ -110,5 +111,39 @@ fn help_describes_both_workflow_forms_and_the_default() {
         assert!(help.contains("[<workflow-path> | --workflow <path>]"));
         assert!(help.contains("[--port <0..65535>]"));
         assert!(help.contains("./WORKFLOW.md"));
+        assert!(help.contains("--version | -V"));
+    }
+}
+
+#[test]
+fn version_aliases_work_without_a_workflow_or_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let expected = concat!("meloetta ", env!("MELOETTA_VERSION"), "\n");
+    for flag in ["--version", "-V"] {
+        let result = launch(directory.path(), &[flag]);
+        assert_eq!(result.status.code(), Some(0), "{flag}");
+        assert_eq!(result.stdout, expected.as_bytes(), "{flag}");
+        assert!(result.stderr.is_empty(), "{flag}");
+    }
+}
+
+#[test]
+fn version_aliases_can_be_consumed_as_arguments() {
+    let directory = tempfile::tempdir().unwrap();
+    let workflow_error = "workflow must start with YAML front matter";
+    for flag in ["--version", "-V"] {
+        fs::write(directory.path().join(flag), "").unwrap();
+        assert_eq!(
+            startup_failure(directory.path(), &["--workflow", flag]),
+            workflow_error
+        );
+        assert_eq!(
+            startup_failure(directory.path(), &["--port", flag]),
+            "expected --port <0..65535>"
+        );
+        assert_eq!(
+            startup_failure(directory.path(), &["agent-tool", flag]),
+            "Usage: meloetta agent-tool <socket> <tool> '<JSON>'"
+        );
     }
 }
