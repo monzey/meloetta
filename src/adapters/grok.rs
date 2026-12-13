@@ -4,8 +4,9 @@ use crate::{
         publication, resolve_executable, terminate,
     },
     agent::{
-        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
-        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Diagnostic, Outcome, Run,
+        SecretRedactor, SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
+        sanitize_turn_summary,
     },
     workflow::{AgentKind, GrokSettings},
 };
@@ -251,7 +252,8 @@ impl Agent for Grok {
                 result = refreshed => match result {
                     Ok(Ok(())) => completed,
                     // A tracker read failure after local success cannot undo the work.
-                    Ok(Err(Outcome::Transient(_))) if completed == Outcome::LocalHandoff => completed,
+                    Ok(Err(ref outcome)) if completed == Outcome::LocalHandoff
+                        && matches!(outcome.classification(), Outcome::Transient(_)) => completed,
                     Ok(Err(outcome)) => outcome,
                     Err(_) => Outcome::Cancelled,
                 }
@@ -268,40 +270,38 @@ async fn exchange(
     let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let (stream, diagnostics) = tokio::join!(
-        read_stream(stdout, run.key, &run.cwd, events),
-        read_diagnostics(stderr),
+        read_stream(stdout, run.key, &run.cwd, &run.secrets, events),
+        read_diagnostics(stderr, &run.secrets),
     );
     let status = child
         .wait()
         .await
         .map_err(|_| Outcome::Transient("grok_wait_failed"))?;
     let diagnostics = diagnostics?;
-    if let Some(blockage @ (Blockage::Permission | Blockage::Authentication)) = diagnostics {
-        return Err(blockage.outcome());
-    }
-    if let Err(Outcome::QuotaExhausted(reset)) = stream {
-        return Err(Blockage::Quota(reset)
-            .max(diagnostics.unwrap_or(Blockage::Failure))
-            .outcome());
-    }
-    if let Some(quota @ Blockage::Quota(_)) = diagnostics
-        && !matches!(
-            stream,
-            Err(Outcome::Permanent(
+    let diagnostic_kind = diagnostics.as_ref().map(|diagnostic| diagnostic.kind);
+    let stream_kind = stream.as_ref().err().map(Outcome::classification);
+    let prefer_diagnostics = match (diagnostic_kind, stream_kind) {
+        (Some(Blockage::Permission | Blockage::Authentication), _) => true,
+        (Some(Blockage::Quota(reset)), Some(Outcome::QuotaExhausted(stream_reset))) => {
+            reset > *stream_reset
+        }
+        (Some(Blockage::Quota(_)), error) => !matches!(
+            error,
+            Some(Outcome::Permanent(
                 "grok_permission_denied" | "grok_authentication_required"
             ))
-        )
-    {
-        return Err(quota.outcome());
+        ),
+        (Some(_), None) => true,
+        (Some(_), Some(Outcome::Transient("grok_missing_result"))) => true,
+        _ => false,
+    };
+    if prefer_diagnostics {
+        return Err(diagnostics
+            .expect("selected diagnostic")
+            .outcome(Blockage::outcome));
     }
-    if let Some(blockage) = diagnostics
-        && matches!(stream, Err(Outcome::Transient("grok_missing_result")))
-    {
-        return Err(blockage.outcome());
-    }
-    stream?;
-    if let Some(blockage) = diagnostics {
-        return Err(blockage.outcome());
+    if let Err(outcome) = stream {
+        return Err(outcome.with_detail(diagnostics.and_then(|diagnostic| diagnostic.detail)));
     }
     if !status.success() {
         return Err(Outcome::Transient("grok_exit_failed"));
@@ -460,12 +460,15 @@ async fn line(
 
 async fn read_diagnostics(
     mut stderr: impl AsyncBufRead + Unpin,
-) -> Result<Option<Blockage>, Outcome> {
+    secrets: &SecretRedactor,
+) -> Result<Option<Diagnostic<Blockage>>, Outcome> {
     let mut buffer = Vec::new();
     let mut blocked = None;
     while line(&mut stderr, &mut buffer).await? {
         let text = String::from_utf8_lossy(&buffer);
-        blocked = blocked.max(blockage(&text));
+        if let Some(kind) = blockage(&text) {
+            Diagnostic::keep(&mut blocked, kind, Some(&text), secrets);
+        }
     }
     Ok(blocked)
 }
@@ -474,6 +477,7 @@ async fn read_stream(
     mut stdout: impl AsyncBufRead + Unpin,
     key: u64,
     cwd: &Path,
+    secrets: &SecretRedactor,
     events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<(), Outcome> {
     let mut buffer = Vec::new();
@@ -485,7 +489,7 @@ async fn read_stream(
         if buffer.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let message: Value =
+        let mut message: Value =
             serde_json::from_slice(&buffer).map_err(|_| Outcome::Permanent("grok_invalid_json"))?;
         if !started
             && let Some(session_id) = message["session_id"]
@@ -509,10 +513,15 @@ async fn read_stream(
                 let completed = message["subtype"].as_str() == Some("completed");
                 if completed {
                     for detail in tool_call_errors(&message["tool_call"]) {
-                        blocked = blocked.max(blockage(detail).filter(|signal| {
-                            matches!(signal, Blockage::Permission | Blockage::Authentication)
-                        }));
+                        if let Some(kind @ (Blockage::Permission | Blockage::Authentication)) =
+                            blockage(detail)
+                        {
+                            Diagnostic::keep(&mut blocked, kind, Some(detail), secrets);
+                        }
                     }
+                }
+                if let Some(tool_call) = message.get_mut("tool_call") {
+                    secrets.redact_fields(tool_call);
                 }
                 let step = extract_tool_call_activity(&message["tool_call"], completed, cwd);
                 let _ = events.send(SessionEvent::Activity {
@@ -523,7 +532,9 @@ async fn read_stream(
             }
             Some("result") if terminal.is_none() => {
                 for detail in result_errors(&message) {
-                    blocked = blocked.max(blockage(detail));
+                    if let Some(kind) = blockage(detail) {
+                        Diagnostic::keep(&mut blocked, kind, Some(detail), secrets);
+                    }
                 }
                 let is_error = message["is_error"].as_bool().unwrap_or(false);
                 let has_errors = result_errors(&message).next().is_some();
@@ -531,8 +542,13 @@ async fn read_stream(
                 terminal = Some(if ok {
                     Ok(())
                 } else {
-                    Err(Outcome::Transient("grok_result_failed"))
+                    let detail = result_errors(&message)
+                        .next()
+                        .or_else(|| message["result"].as_str());
+                    Err(Outcome::Transient("grok_result_failed")
+                        .with_detail(detail.and_then(|text| secrets.excerpt(text))))
                 });
+                secrets.redact_fields(&mut message);
                 let (step, turn_summary) = extract_result_activity(&message, ok);
                 let _ = events.send(SessionEvent::Activity {
                     key,
@@ -548,11 +564,24 @@ async fn read_stream(
                 }
             }
             Some("error") if terminal.is_none() => {
-                let step = message["message"].as_str().and_then(|text| {
-                    blocked = blocked.max(blockage(text));
-                    ActivityStep::new(ActivityKind::Lifecycle, text, Some(ActivityStatus::Failed))
+                let detail = message["message"]
+                    .as_str()
+                    .or_else(|| message["error"]["message"].as_str())
+                    .or_else(|| message["error"].as_str());
+                if let Some(kind) = detail.and_then(blockage) {
+                    Diagnostic::keep(&mut blocked, kind, detail, secrets);
+                }
+                let detail = detail.and_then(|text| secrets.excerpt(text));
+                let step = detail.as_ref().and_then(|detail| {
+                    ActivityStep::new(
+                        ActivityKind::Lifecycle,
+                        detail.as_str(),
+                        Some(ActivityStatus::Failed),
+                    )
                 });
-                terminal = Some(Err(Outcome::Transient("grok_result_failed")));
+                terminal = Some(Err(
+                    Outcome::Transient("grok_result_failed").with_detail(detail)
+                ));
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step,
@@ -568,7 +597,9 @@ async fn read_stream(
             }
             Some("result") | None => return Err(Outcome::Permanent("grok_invalid_frame")),
             Some(kind) => {
-                let step = extract_message_activity(kind, &message);
+                let kind = kind.to_owned();
+                secrets.redact_fields(&mut message);
+                let step = extract_message_activity(&kind, &message);
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step,
@@ -588,7 +619,7 @@ async fn read_stream(
         }
     }
     if let Some(blocked) = blocked {
-        return Err(blocked.outcome());
+        return Err(blocked.outcome(Blockage::outcome));
     }
     terminal.ok_or(Outcome::Transient("grok_missing_result"))??;
     Ok(())
@@ -703,13 +734,17 @@ fn tool_call_errors(tool_call: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn result_errors(message: &Value) -> impl Iterator<Item = &str> {
-    let single = message["error"].as_str().into_iter();
+    fn error_text(error: &Value) -> Option<&str> {
+        error.as_str().or_else(|| error["message"].as_str())
+    }
+
+    let single = error_text(&message["error"]).into_iter();
     let list = message["errors"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str);
-    single.chain(list).filter(|text| !text.is_empty())
+        .filter_map(error_text);
+    single.chain(list).filter(|text| !text.trim().is_empty())
 }
 
 fn add_usage(total: &mut TokenUsage, step: &TokenUsage) {

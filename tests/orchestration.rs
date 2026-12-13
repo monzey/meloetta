@@ -4705,6 +4705,137 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
 }
 
 #[tokio::test(start_paused = true)]
+async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() {
+    use meloetta::{
+        agent::SecretRedactor,
+        workflow::{GitHubBlockedSettings, GitHubPublishSettings},
+    };
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .finish(),
+    );
+    let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
+    workflow.settings.agent.kind = AgentKind::Antigravity;
+    workflow.settings.agent.max_consecutive_failures = Some(1);
+    workflow.settings.agent.max_concurrent_agents = 3;
+    workflow.settings.github_publish = Some(GitHubPublishSettings {
+        base: "main".into(),
+        review: None,
+        blocked: Some(GitHubBlockedSettings {
+            label: None,
+            comment: true,
+        }),
+    });
+    let tracker = FakeTracker(Arc::new(Mutex::new(State {
+        tickets: vec![ticket("GH-1", 1), ticket("GH-2", 2), ticket("GH-3", 3)],
+        ..State::default()
+    })));
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let sink = BlockedSink::default();
+    let mut orchestrator = Orchestrator::new(
+        workflow,
+        workspaces,
+        tracker,
+        BlockedRecordingAgent {
+            inner: FakeAgent {
+                launches: tx,
+                announce_session: false,
+                review: None,
+            },
+            sink: sink.clone(),
+        },
+    );
+    let dashboard = orchestrator.enable_dashboard().router();
+    let (shutdown, receiver) = watch::channel(false);
+    let task = tokio::spawn(orchestrator.run(receiver));
+    let secrets = SecretRedactor::new(["opaque!credential@value".into()]);
+    let long_detail = format!("{} opaque!credential@value", "é".repeat(494));
+    let long_expected = format!("{} [RED…", "é".repeat(494));
+    for _ in 0..3 {
+        let launch = wait_for_launch(&mut launches).await;
+        let key = launch.run.key;
+        launch
+            .events
+            .send(SessionEvent::Started {
+                key,
+                session_id: format!("agent-{key}"),
+            })
+            .unwrap();
+        launch
+            .events
+            .send(SessionEvent::activity_summary(
+                key,
+                None,
+                "Résumé générique".into(),
+            ))
+            .unwrap();
+        let outcome = match launch.run.ticket.identifier.as_str() {
+            "GH-1" => Outcome::Permanent("antigravity_permission_denied")
+                .with_detail(secrets.excerpt("opaque!credential@value")),
+            "GH-2" => Outcome::Transient("antigravity_diagnostic_error")
+                .with_detail(secrets.excerpt(&long_detail)),
+            "GH-3" => Outcome::HandedOff,
+            identifier => panic!("unexpected ticket {identifier}"),
+        };
+        launch.finish.send(outcome).unwrap();
+    }
+    step(150).await;
+
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!logs.contains("opaque!"));
+    let events: Vec<_> = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("fields").cloned())
+        .collect();
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|fields| fields["event"] == "attempt_finished")
+        .collect();
+    let blocked_event = events
+        .iter()
+        .find(|fields| fields["event"] == "attempt_blocked" && fields["issue_identifier"] == "GH-2")
+        .unwrap();
+    assert_eq!(blocked_event["error_detail"], long_expected);
+    let reports = sink.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 2);
+
+    for (identifier, reason, expected) in [
+        ("GH-1", "antigravity_permission_denied", "[REDACTED]"),
+        ("GH-2", "max_failures_reached", long_expected.as_str()),
+    ] {
+        let fields = finished
+            .iter()
+            .find(|fields| fields["issue_identifier"] == identifier)
+            .unwrap();
+        assert_eq!(fields["issue_id"], identifier);
+        assert!(fields["session_id"].as_str().unwrap().starts_with("agent-"));
+        assert_eq!(fields["error_detail"], expected);
+
+        let detail = dashboard_json(&dashboard, &format!("/api/v1/{identifier}")).await;
+        assert_eq!(detail["last_error"], expected);
+        assert_eq!(detail["last_result"]["reason"], reason);
+        assert!(!detail.to_string().contains("opaque!"));
+
+        let report = &reports
+            .iter()
+            .find(|(ticket, _)| ticket == identifier)
+            .unwrap()
+            .1;
+        assert_eq!(report.reason, reason);
+        assert_eq!(report.excerpt.as_deref(), Some(expected));
+    }
+    let success = dashboard_json(&dashboard, "/api/v1/GH-3").await;
+    assert_eq!(success.get("last_error"), Some(&Value::Null));
+    let _ = shutdown.send(true);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
     use meloetta::workflow::{GitHubBlockedSettings, GitHubPublishSettings};
 

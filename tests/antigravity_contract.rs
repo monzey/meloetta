@@ -66,6 +66,7 @@ fn run(cwd: &Path) -> Run {
         ticket,
         cwd: cwd.canonicalize().unwrap(),
         max_turns: 20,
+        secrets: Default::default(),
     }
 }
 
@@ -406,8 +407,11 @@ async fn distinguishes_refusals_authentication_and_failed_results() {
         let (_stop, cancel) = watch::channel(false);
         let (events, _receiver) = mpsc::unbounded_channel();
         assert_eq!(
-            agent.run(run(dir.path()), cancel, events).await,
-            expected,
+            agent
+                .run(run(dir.path()), cancel, events)
+                .await
+                .classification(),
+            &expected,
             "{scenario}"
         );
     }
@@ -421,11 +425,11 @@ async fn extracts_the_announced_quota_reset_from_the_failed_result() {
     let (events, _) = mpsc::unbounded_channel();
     let before = time::OffsetDateTime::now_utc();
     let outcome = agent.run(run(dir.path()), cancel, events).await;
-    let Outcome::QuotaExhausted(Some(reset)) = outcome else {
+    let Outcome::QuotaExhausted(Some(reset)) = outcome.classification() else {
         panic!("missing quota deadline: {outcome:?}");
     };
     let delay = time::Duration::seconds(3_723);
-    assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(&reset));
+    assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(reset));
 }
 
 #[tokio::test]
@@ -567,8 +571,8 @@ async fn extracts_normalized_activity_and_final_summary_from_stream_json() {
         }
     }
     assert_eq!(
-        err_session.await.unwrap(),
-        Outcome::Permanent("antigravity_permission_denied")
+        err_session.await.unwrap().classification(),
+        &Outcome::Permanent("antigravity_permission_denied")
     );
     assert!(err_steps.iter().any(|s| {
         s.kind == ActivityKind::Tool
@@ -675,4 +679,40 @@ async fn extracts_tool_names_parameters_and_safe_subagent_labels() {
             ),
         ],
     );
+}
+
+#[tokio::test]
+async fn returns_the_immediate_error_with_configured_values_redacted_before_truncation() {
+    for (scenario, reason, expected) in [
+        (
+            "denied",
+            Outcome::Permanent("antigravity_permission_denied"),
+            "permission check failed for unsandboxed \"cargo test\"".into(),
+        ),
+        (
+            "tool_denied",
+            Outcome::Permanent("antigravity_permission_denied"),
+            "Rejected by policy".into(),
+        ),
+        (
+            "diagnostic_secret",
+            Outcome::Permanent("antigravity_permission_denied"),
+            "[REDACTED]".into(),
+        ),
+        (
+            "tool_secret",
+            Outcome::Permanent("antigravity_permission_denied"),
+            format!("{} [RED…", "0".repeat(494)),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), scenario, 5_000);
+        let (_stop, cancel) = watch::channel(false);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut run = run(dir.path());
+        run.secrets = meloetta::agent::SecretRedactor::new(["opaque!credential@value".into()]);
+        let (outcome, detail) = agent.run(run, cancel, events).await.into_parts();
+        assert_eq!(outcome, reason, "{scenario}");
+        assert_eq!(detail.unwrap().as_str(), expected, "{scenario}");
+    }
 }

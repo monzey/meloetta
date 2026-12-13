@@ -13,7 +13,7 @@ use meloetta::{
     },
     agent::{
         Agent, BlockedReport, MergeConflict, ReadyReview, ReviewCheck, ReviewOutcome, ReviewTarget,
-        Run, SessionEvent,
+        Run, SecretRedactor, SessionEvent,
     },
     dashboard,
     orchestrator::Orchestrator,
@@ -95,6 +95,7 @@ async fn main() -> ExitCode {
 }
 
 struct WorkflowAgents {
+    secrets: SecretRedactor,
     codex: Option<Codex>,
     antigravity: Option<Antigravity>,
     grok: Option<Grok>,
@@ -103,6 +104,10 @@ struct WorkflowAgents {
 }
 
 impl Agent for WorkflowAgents {
+    fn diagnostic_secrets(&self) -> SecretRedactor {
+        self.secrets.clone()
+    }
+
     fn supports_publication(&self, kind: AgentKind) -> bool {
         match kind {
             AgentKind::Codex => self
@@ -263,16 +268,25 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .then(|| Claude::new(&config.claude, tracker_secret))
         .transpose()?;
     let tracker_token = config.tracker.provider.token()?;
+    let extra_secrets: Vec<String> = [
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .collect();
+    let mut secrets = vec![tracker_token.clone()];
+    secrets.extend(extra_secrets.iter().cloned());
     let publisher = if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
-        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
+        secrets.push(token.clone());
+        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?
+            .with_log_secrets(extra_secrets);
         if let Some(review) = &publication.review {
-            publisher = publisher.with_review(review.clone()).with_log_secrets(
-                ["OPENAI_API_KEY", "XAI_API_KEY"]
-                    .into_iter()
-                    .filter_map(|name| std::env::var(name).ok()),
-            );
+            publisher = publisher.with_review(review.clone());
         }
         if let Some(blocked) = &publication.blocked {
             publisher = publisher.with_blocked(blocked.clone());
@@ -299,6 +313,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         workspaces,
         tracker,
         WorkflowAgents {
+            secrets: SecretRedactor::new(secrets),
             codex,
             antigravity,
             grok,

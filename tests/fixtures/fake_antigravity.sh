@@ -27,10 +27,16 @@ case "$scenario" in
         wait "$worker"
         ;;
     denied)
-        echo 'Headless mode: permission denied for write_to_file' >&2
+        echo 'permission check failed for unsandboxed "cargo test"' >&2
         ;;
     tool_denied)
         echo '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"Rejected by policy"}}}}'
+        ;;
+    diagnostic_secret)
+        echo 'AGY_ERROR: {"status":"PERMISSION_DENIED","short_error":"opaque!credential@value"}' >&2
+        ;;
+    tool_secret)
+        printf '{"event":"step_update","step_update":{"tool_info":{"error":{"type":"PERMISSION_DENIED","message":"%0494d opaque!credential@value"}}}}\n' 0
         ;;
     diagnostic_error)
         echo 'Error: the backend did not apply the change' >&2

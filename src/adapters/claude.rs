@@ -4,9 +4,9 @@ use crate::{
         publication, resolve_executable, terminate,
     },
     agent::{
-        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
-        extract_agent_tool_name, relative_path_summary, sanitize_blocked_excerpt, sanitize_summary,
-        sanitize_turn_summary,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, ErrorDetail, Outcome, Run,
+        SecretRedactor, SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
+        sanitize_summary, sanitize_turn_summary,
     },
     workflow::{AgentKind, ClaudeSettings},
 };
@@ -212,7 +212,8 @@ impl Agent for Claude {
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
                 result = refreshed => match result {
                     Ok(Ok(())) => completed,
-                    Ok(Err(Outcome::Transient(_))) if completed == Outcome::LocalHandoff => completed,
+                    Ok(Err(ref outcome)) if completed == Outcome::LocalHandoff
+                        && matches!(outcome.classification(), Outcome::Transient(_)) => completed,
                     Ok(Err(outcome)) => outcome,
                     Err(_) => Outcome::Cancelled,
                 }
@@ -236,7 +237,7 @@ async fn exchange(
             Ok(result)
         },
         read_stream(stdout, run, events),
-        read_diagnostics(stderr),
+        read_diagnostics(stderr, &run.secrets),
     )?;
     let status = child
         .wait()
@@ -249,7 +250,7 @@ async fn exchange(
     }
     if let Some(failure) = stream.failure {
         failure.emit(run.key, events);
-        return Err(failure.kind.outcome());
+        return Err(failure.kind.outcome().with_detail(failure.detail));
     }
     if prompt.is_err() {
         return Err(Outcome::Transient("claude_prompt_write_failed"));
@@ -335,8 +336,11 @@ impl Stream {
                         .into_iter()
                         .flatten()
                         .find_map(|block| block["text"].as_str());
-                    let failure =
-                        Failure::new(classify(error, detail, frame), detail.or(Some(error)));
+                    let failure = Failure::new(
+                        classify(error, detail, frame),
+                        detail.or(Some(error)),
+                        &run.secrets,
+                    );
                     Failure::keep(&mut self.failure, failure);
                 } else {
                     for block in blocks.into_iter().flatten() {
@@ -369,7 +373,11 @@ impl Stream {
                 if info["status"] == "rejected" {
                     Failure::keep(
                         &mut self.failure,
-                        Failure::new(FailureKind::Quota(quota_deadline(info, None)), None),
+                        Failure::new(
+                            FailureKind::Quota(quota_deadline(info, None)),
+                            None,
+                            &run.secrets,
+                        ),
                     );
                 }
             }
@@ -379,13 +387,17 @@ impl Stream {
                     .map(|name| format!("Action refusée : {name}"));
                 Failure::keep(
                     &mut self.failure,
-                    Failure::new(FailureKind::Permission, detail.as_deref()),
+                    Failure::new(FailureKind::Permission, detail.as_deref(), &run.secrets),
                 );
             }
             "auth_status" if frame["error"].is_string() => {
                 Failure::keep(
                     &mut self.failure,
-                    Failure::new(FailureKind::Authentication, frame["error"].as_str()),
+                    Failure::new(
+                        FailureKind::Authentication,
+                        frame["error"].as_str(),
+                        &run.secrets,
+                    ),
                 );
             }
             "error" => {
@@ -400,10 +412,10 @@ impl Stream {
                     .or_else(|| frame["message"].as_str());
                 Failure::keep(
                     &mut self.failure,
-                    Failure::new(classify(code, detail, frame), detail),
+                    Failure::new(classify(code, detail, frame), detail, &run.secrets),
                 );
             }
-            "result" => self.result(frame, key, events),
+            "result" => self.result(frame, run, events),
             _ => {}
         }
     }
@@ -414,9 +426,11 @@ impl Stream {
         run: &Run,
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) {
+        let mut activity = block.clone();
+        run.secrets.redact_fields(&mut activity);
         let step = match block["type"].as_str() {
-            Some("tool_use") => tool_step(block, &run.cwd),
-            Some("text") => block["text"]
+            Some("tool_use") => tool_step(&activity, &run.cwd),
+            Some("text") => activity["text"]
                 .as_str()
                 .and_then(|text| ActivityStep::new(ActivityKind::Message, text, None)),
             Some("thinking" | "redacted_thinking") => {
@@ -434,7 +448,8 @@ impl Stream {
         }
     }
 
-    fn result(&mut self, frame: &Value, key: u64, events: &mpsc::UnboundedSender<SessionEvent>) {
+    fn result(&mut self, frame: &Value, run: &Run, events: &mpsc::UnboundedSender<SessionEvent>) {
+        let key = run.key;
         let subtype = frame["subtype"].as_str().unwrap_or_default();
         let summary = frame["result"].as_str();
         let errors = frame["errors"]
@@ -467,7 +482,11 @@ impl Stream {
             let detail = format!("Action refusée : {tool}");
             Failure::keep(
                 &mut self.failure,
-                Failure::new(FailureKind::Permission, summary.or(Some(&detail))),
+                Failure::new(
+                    FailureKind::Permission,
+                    summary.or(Some(&detail)),
+                    &run.secrets,
+                ),
             );
         }
         if subtype != "success"
@@ -478,10 +497,11 @@ impl Stream {
         {
             for detail in errors.chain(summary).map(Some).chain([None]) {
                 let kind = classify(subtype, detail, frame);
-                Failure::keep(&mut self.failure, Failure::new(kind, detail));
+                Failure::keep(&mut self.failure, Failure::new(kind, detail, &run.secrets));
             }
         } else if self.failure.is_none()
-            && let Some(summary) = summary.and_then(sanitize_turn_summary)
+            && let Some(summary) =
+                summary.and_then(|text| sanitize_turn_summary(&run.secrets.redact(text)))
         {
             let step = ActivityStep::new(
                 ActivityKind::Message,
@@ -566,14 +586,14 @@ impl FailureKind {
 
 struct Failure {
     kind: FailureKind,
-    detail: Option<String>,
+    detail: Option<ErrorDetail>,
 }
 
 impl Failure {
-    fn new(kind: FailureKind, detail: Option<&str>) -> Self {
+    fn new(kind: FailureKind, detail: Option<&str>, secrets: &SecretRedactor) -> Self {
         Self {
             kind,
-            detail: detail.and_then(sanitize_blocked_excerpt),
+            detail: detail.and_then(|text| secrets.excerpt(text)),
         }
     }
 
@@ -601,16 +621,21 @@ impl Failure {
         if let Some(detail) = &self.detail {
             let step = ActivityStep::new(
                 ActivityKind::Lifecycle,
-                detail,
+                detail.as_str(),
                 Some(ActivityStatus::Failed),
             );
-            let _ = events.send(SessionEvent::activity_summary(key, step, detail.clone()));
+            let _ = events.send(SessionEvent::activity_summary(
+                key,
+                step,
+                detail.as_str().to_owned(),
+            ));
         }
     }
 }
 
 async fn read_diagnostics(
     mut stderr: impl AsyncBufRead + Unpin,
+    secrets: &SecretRedactor,
 ) -> Result<Option<Failure>, Outcome> {
     let mut buffer = Vec::new();
     let mut failure = None;
@@ -623,7 +648,7 @@ async fn read_diagnostics(
             } else {
                 kind
             };
-            Failure::keep(&mut failure, Failure::new(kind, Some(&line)));
+            Failure::keep(&mut failure, Failure::new(kind, Some(&line), secrets));
         }
     }
     Ok(failure)

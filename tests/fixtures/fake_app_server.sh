@@ -26,6 +26,15 @@ else
     case "$message" in *'"method":"turn/start"'*'"text":"fixture prompt"'*) ;; *) exit 2 ;; esac
 fi
 case "${1:-}" in
+    request_secret)
+        echo '{"id":"turn-1","error":{"code":-32000,"message":"opaque!credential@value"}}'
+        exit 0
+        ;;
+    turn_secret)
+        echo '{"id":"turn-1","result":{"turn":{"id":"fixture-turn"}}}'
+        printf '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"failed","error":{"message":"%0494d opaque!credential@value"}}}}\n' 0
+        exit 0
+        ;;
     usageLimitExceeded|request_quota|unauthorized|rateLimitExceeded|serverOverloaded)
         if [[ "$1" == request_quota ]]; then
             echo '{"id":"turn-1","error":{"code":-32000,"message":"Usage limit","data":{"codexErrorInfo":"usageLimitExceeded"}}}'

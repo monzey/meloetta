@@ -3,7 +3,9 @@ use crate::workflow::AgentKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -32,6 +34,144 @@ pub enum Outcome {
     Permanent(&'static str),
     QuotaExhausted(Option<OffsetDateTime>),
     Cancelled,
+    WithDetail(Box<Outcome>, ErrorDetail),
+}
+
+impl Outcome {
+    pub fn with_detail(self, detail: Option<ErrorDetail>) -> Self {
+        match (self, detail) {
+            (
+                outcome @ (Self::Transient(_) | Self::Permanent(_) | Self::QuotaExhausted(_)),
+                Some(detail),
+            ) => Self::WithDetail(Box::new(outcome), detail),
+            (outcome, _) => outcome,
+        }
+    }
+
+    pub fn into_parts(self) -> (Self, Option<ErrorDetail>) {
+        match self {
+            Self::WithDetail(outcome, detail) => (*outcome, Some(detail)),
+            outcome => (outcome, None),
+        }
+    }
+
+    pub fn classification(&self) -> &Self {
+        match self {
+            Self::WithDetail(outcome, _) => outcome,
+            outcome => outcome,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ErrorDetail(String);
+
+impl ErrorDetail {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub(crate) struct Diagnostic<K> {
+    pub kind: K,
+    pub detail: Option<ErrorDetail>,
+}
+
+impl<K: Ord> Diagnostic<K> {
+    pub fn keep(slot: &mut Option<Self>, kind: K, message: Option<&str>, secrets: &SecretRedactor) {
+        if slot.as_ref().is_some_and(|current| kind < current.kind) {
+            return;
+        }
+        let detail = message.and_then(|text| secrets.excerpt(text));
+        if slot.as_ref().is_none_or(|current| {
+            kind > current.kind || (current.detail.is_none() && detail.is_some())
+        }) {
+            *slot = Some(Self { kind, detail });
+        }
+    }
+
+    pub fn outcome(self, classify: impl FnOnce(K) -> Outcome) -> Outcome {
+        classify(self.kind).with_detail(self.detail)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SecretRedactor(Arc<[String]>);
+
+impl SecretRedactor {
+    pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
+        let mut secrets: Vec<_> = secrets
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect();
+        secrets.sort_unstable();
+        secrets.dedup();
+        Self(secrets.into())
+    }
+
+    pub(crate) fn redact<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        let mut ranges: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|secret| {
+                raw.match_indices(secret)
+                    .map(|(start, value)| (start, start + value.len()))
+            })
+            .collect();
+        if ranges.is_empty() {
+            return Cow::Borrowed(raw);
+        }
+        ranges.sort_unstable();
+        let mut redacted = String::new();
+        let (mut start, mut end) = ranges[0];
+        let mut written = 0;
+        for (next_start, next_end) in ranges.into_iter().skip(1) {
+            if next_start < end {
+                end = end.max(next_end);
+            } else {
+                redacted.push_str(&raw[written..start]);
+                redacted.push_str("[REDACTED]");
+                written = end;
+                (start, end) = (next_start, next_end);
+            }
+        }
+        redacted.push_str(&raw[written..start]);
+        redacted.push_str("[REDACTED]");
+        redacted.push_str(&raw[end..]);
+        Cow::Owned(redacted)
+    }
+
+    pub fn excerpt(&self, raw: &str) -> Option<ErrorDetail> {
+        // Match literal values before removing controls, then check the cleaned text as well.
+        let cleaned: String = self
+            .redact(raw)
+            .chars()
+            .filter(|ch| !ch.is_control() || ch.is_whitespace())
+            .collect();
+        let sanitized = sanitize_summary(&self.redact(&cleaned), usize::MAX)?;
+        let escaped = sanitized.replace("<!--", "&lt;!--");
+        Some(ErrorDetail(truncate_chars(
+            &escaped,
+            MAX_BLOCKED_EXCERPT_CHARS,
+        )))
+    }
+
+    pub(crate) fn redact_fields(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                if let Cow::Owned(redacted) = self.redact(text) {
+                    *text = redacted;
+                }
+            }
+            Value::Array(values) => values
+                .iter_mut()
+                .for_each(|value| self.redact_fields(value)),
+            Value::Object(fields) => fields
+                .values_mut()
+                .for_each(|value| self.redact_fields(value)),
+            _ => {}
+        }
+    }
 }
 
 pub struct Run {
@@ -41,6 +181,7 @@ pub struct Run {
     pub cwd: PathBuf,
     pub prompt: String,
     pub max_turns: u64,
+    pub secrets: SecretRedactor,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -226,13 +367,9 @@ pub fn sanitize_turn_summary(raw: &str) -> Option<String> {
 }
 
 pub fn sanitize_blocked_excerpt(raw: &str) -> Option<String> {
-    let sanitized = sanitize_turn_summary(raw)?;
-    let escaped = sanitized.replace("<!--", "&lt;!--");
-    let trimmed = escaped.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(truncate_chars(trimmed, MAX_BLOCKED_EXCERPT_CHARS))
+    SecretRedactor::default()
+        .excerpt(raw)
+        .map(|detail| detail.0)
 }
 
 pub fn relative_path_summary(raw: &str, cwd: Option<&Path>) -> Option<String> {
@@ -484,6 +621,10 @@ impl SessionEvent {
 }
 
 pub trait Agent {
+    fn diagnostic_secrets(&self) -> SecretRedactor {
+        SecretRedactor::default()
+    }
+
     fn supports_publication(&self, _kind: AgentKind) -> bool {
         false
     }
@@ -601,6 +742,34 @@ mod tests {
         assert_eq!(bounded.chars().count(), MAX_BLOCKED_EXCERPT_CHARS);
         assert!(bounded.ends_with('…'));
         assert_eq!(sanitize_blocked_excerpt("   \n\t "), None);
+    }
+
+    #[test]
+    fn diagnostic_redacts_exact_values_before_normalization_and_truncation() {
+        let secrets = SecretRedactor::new([
+            "".into(),
+            " opaque!credential@value ".into(),
+            "second\tvalue".into(),
+            "starts-with".into(),
+            "with-overlap".into(),
+        ]);
+        assert_eq!(
+            secrets
+                .excerpt(" opaque!credential@value ")
+                .unwrap()
+                .as_str(),
+            "[REDACTED]"
+        );
+        let raw = "second\tvalue\nstarts-with-overlap\u{1b}";
+        assert_eq!(
+            secrets.excerpt(raw).unwrap().as_str(),
+            "[REDACTED] [REDACTED]"
+        );
+        let raw = format!("{} opaque!credential@value ", "é".repeat(494));
+        let detail = secrets.excerpt(&raw).unwrap();
+        assert_eq!(detail.as_str(), format!("{}[REDA…", "é".repeat(494)));
+        assert_eq!(detail.as_str().chars().count(), MAX_BLOCKED_EXCERPT_CHARS);
+        assert!(detail.as_str().chars().all(|ch| !ch.is_control()));
     }
 
     #[test]

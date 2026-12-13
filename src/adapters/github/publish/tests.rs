@@ -531,6 +531,7 @@ impl Fixture {
                 cwd: self.cwd.clone(),
                 prompt: "fixture".into(),
                 max_turns: if expected == Outcome::HandedOff { 2 } else { 1 },
+                secrets: Default::default(),
                 ticket: review_ticket(true),
             },
             receiver,
@@ -2120,6 +2121,7 @@ async fn local_channel_reply(
         cwd: fixture.cwd.clone(),
         prompt: String::new(),
         max_turns: 1,
+        secrets: Default::default(),
         ticket: review_ticket(true),
     };
     let (events, mut receiver) = mpsc::unbounded_channel();
@@ -2502,6 +2504,54 @@ async fn report_blocked_is_noop_when_not_configured_or_inactive() {
             .unwrap();
         assert_eq!(api.state.lock().unwrap().requests, 0);
     }
+}
+
+#[tokio::test]
+async fn blocked_comment_redacts_lone_and_boundary_credentials_before_posting() {
+    use crate::{
+        agent::BlockedReport,
+        workflow::{AgentKind, GitHubBlockedSettings},
+    };
+
+    let (publisher, api) = blocked_publisher(
+        Some(GitHubBlockedSettings {
+            label: None,
+            comment: true,
+        }),
+        BlockedApiState {
+            issue_state: "open".into(),
+            ..Default::default()
+        },
+    );
+    let lone = "opaque!credential@value";
+    let publisher = publisher.with_log_secrets([lone.to_owned()]);
+    let ticket = review_ticket(true);
+    for (reason, raw) in [
+        ("antigravity_permission_denied", lone.to_owned()),
+        (
+            "max_failures_reached",
+            format!("{} {lone}", "é".repeat(494)),
+        ),
+    ] {
+        publisher
+            .report_blocked(
+                &ticket,
+                &BlockedReport {
+                    agent_kind: Some(AgentKind::Antigravity),
+                    reason: reason.into(),
+                    excerpt: Some(raw),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let state = api.state.lock().unwrap();
+    let comments = &state.comment_posts;
+    assert_eq!(comments.len(), 2);
+    assert!(comments[0].ends_with("> [REDACTED]"));
+    assert!(comments[1].ends_with(&format!("> {} [RED…", "é".repeat(494))));
+    assert!(comments.iter().all(|body| !body.contains("opaque!")));
 }
 
 #[tokio::test]
