@@ -358,6 +358,91 @@ sans redémarrer le service.
 La [recette sur un ticket de test](specs/012-antigravity-cli/quickstart.md)
 décrit la validation avec une installation authentifiée.
 
+### Permissions headless Antigravity
+
+En mode headless, `agy` ne peut pas afficher de demande d’approbation
+interactive. Configure les autorisations dans
+`~/.gemini/antigravity-cli/settings.json` (ou de façon interactive avec
+`/permissions` dans une session `agy`) avant de lancer Meloetta avec
+Antigravity.
+
+```json
+{
+  "agentMode": "accept-edits",
+  "toolPermission": "request-review",
+  "permissions": {
+    "allow": [
+      "command(regex:'/nix/store/[a-z0-9]{32}-meloetta[^'/]*/bin/(\\.meloetta-wrapped|meloetta)' agent-tool '/tmp/mlt-[A-Za-z0-9]+/rpc' (github_publish|github_review_feedback|github_handoff))",
+      "command(git status)",
+      "command(git diff)",
+      "command(git add)",
+      "command(git commit)",
+      "command(cargo test)"
+    ]
+  }
+}
+```
+
+- **Règle du pont `meloetta agent-tool`** : Meloetta invoque le pont de
+  publication avec le chemin absolu **quoté** du binaire courant et celui du
+  socket Unix temporaire (`'<chemin_meloetta>' agent-tool '<socket>' <outil> '<JSON>'`).
+  Sous Nix, ce chemin change à chaque build (et pointe vers
+  `bin/.meloetta-wrapped` avec le wrapper de `package.nix`, ou `bin/meloetta`
+  sans wrapper). Comme `command(regex:...)` évalue chaque jeton séparé par un
+  espace comme une expression régulière ancrée (`^(?:motif)$`), une règle basée
+  uniquement sur `meloetta` ou sur `.*meloetta agent-tool` (sans tenir compte
+  des apostrophes autour du chemin) ne matche pas. Pour un binaire installé à un
+  chemin fixe, remplace le premier jeton par ce chemin absolu quoté (par exemple
+  `'/home/<utilisateur>/\\.local/bin/meloetta'` dans `settings.json`). Si `TMPDIR` ne pointe pas
+  vers `/tmp`, adapte le préfixe du socket. Sans `github_publish.review`,
+  restreins le quatrième jeton à `github_publish`.
+- **Périmètre accordé et hors périmètre** ([Symphony §10.5](SPEC.md#105-approval-tool-calls-and-user-input-policy) ·
+  [§15.5](SPEC.md#155-harness-hardening-guidance)) : cette règle n’autorise que
+  l’appel du binaire `meloetta` du déploiement à la sous-commande `agent-tool`,
+  sur un socket `/tmp/mlt-.../rpc`, pour les opérations nécessaires du pont
+  (`github_publish`, `github_review_feedback`, `github_handoff`). Toute
+  opération hors de ce périmètre — une autre sous-commande de `meloetta`, un
+  autre socket Unix, un outil non listé, un binaire nommé `meloetta` hors du
+  chemin de déploiement (ex. `./meloetta` ou `/tmp/meloetta`), ou une commande
+  utilisant des substitutions shell non quotées (`$(...)`, backticks, `<(...)`,
+  qui désactivent la correspondance par préfixe) — reste soumise à la politique
+  effective et n’est pas auto-approuvée.
+- **Modes, `toolPermission`, sandbox Linux et priorité** : Antigravity évalue
+  les règles explicites dans l’ordre strict **`deny > ask > allow`** (une règle
+  `deny` ou `ask`, par exemple `command(*)` dans `ask`, prime toujours sur
+  `allow`). Pour les actions non couvertes par une règle explicite,
+  `antigravity.mode` dans `WORKFLOW.md` (`accept-edits` ou `auto`, transmis via
+  `--mode`) prime sur `agentMode` dans `settings.json`. Depuis `agy` v1.5.7,
+  sans mode configuré, la CLI headless choisit `auto` lorsqu’il est disponible
+  et `default` sinon. Le mode `accept-edits` approuve les créations et
+  modifications de fichiers dans le workspace tout en appliquant la politique
+  effective (`toolPermission` et règles explicites) aux commandes shell. Hors
+  `auto`, `toolPermission` vaut `request-review` par défaut ;
+  `proceed-in-sandbox` autorise les commandes confinées dans le sandbox et
+  demande une approbation en dehors ; `strict` et `always-proceed` priment sur
+  `auto`. Sur Linux, le sandbox terminal dépend des *user namespaces* non
+  privilégiés du noyau : s’ils sont indisponibles ou bloqués, le sandbox est
+  désactivé, `auto` n’est pas disponible (repli sur `default`) et
+  `proceed-in-sandbox` se comporte comme `request-review`, ce qui rend les
+  règles `permissions.allow` explicites indispensables. Voir
+  [les permissions de la CLI](https://antigravity.google/docs/agent-permissions/#execution-modes-and-the-terminal-sandbox)
+  et [le comportement headless](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode).
+- **Diagnostic d’un refus headless** : lorsqu’une action exige une approbation
+  indisponible en mode headless, `agy` peut la refuser (*soft-denied*), écrire
+  un avis sur `stderr` (outil refusé et règle suggérée), poursuivre le tour et
+  terminer avec un code de sortie `0`. Meloetta inspecte `stderr` et le flux
+  JSON et classe tout refus reconnu en échec définitif
+  `antigravity_permission_denied`.
+- **Sous-commandes du projet, wrappers et préfixes d’environnement** : autorise
+  uniquement les sous-commandes réellement nécessaires au workflow du dépôt
+  (par exemple `command(git status)`, `command(git diff)`, `command(git add)`,
+  `command(git commit)`, `command(cargo test)`, `command(cargo fmt)`, ou
+  `command(regex:npm --prefix dashboard (ci|run build))`) plutôt qu’un joker
+  global `command(*)`. Les wrappers ou hooks qui réécrivent une commande (comme
+  `rtk`) ainsi que les préfixes d’environnement (`VAR=val ...`) peuvent modifier
+  la forme effectivement évaluée par la CLI selon sa politique : vérifie la
+  commande refusée dans `stderr` si une règle ne matche pas comme prévu.
+
 ## Utiliser Grok CLI
 
 Installe la CLI **Grok Build (`grok`)** dans le `PATH` (ou configure son chemin
@@ -467,7 +552,12 @@ indiquent les agents concernés, le motif et l’échéance.
 
 Avec la publication activée, chaque agent configuré peut reprendre la PR à
 l’aide des outils du workflow, sous réserve de la politique headless
-d’Antigravity, de Claude ou de Grok. La CI exigée s’applique au SHA publié avant la remise en revue.
+d’Antigravity, de Claude ou de Grok. En particulier, lorsque `antigravity`
+figure dans `agent.fallback` (par exemple `fallback: [antigravity]`), configure
+au préalable les [permissions headless Antigravity](#permissions-headless-antigravity)
+(règle `meloetta agent-tool` et commandes du projet) afin d’éviter un blocage
+immédiat en `antigravity_permission_denied` dès le basculement. La CI exigée
+s’applique au SHA publié avant la remise en revue.
 
 ## Reprendre après un redémarrage
 
@@ -621,6 +711,38 @@ npm --prefix dashboard run build
 cargo run --locked -- --port 0
 ```
 
+### Dépannage des statuts courants
+
+- **`antigravity_permission_denied`** (« Action refusée par Antigravity ») :
+  une action n’a pas obtenu l’approbation requise en mode headless (y compris
+  lorsque `agy` signale le refus sur `stderr` et termine avec un code de sortie
+  `0`). Vérifie le diagnostic `stderr`, les règles explicites dans
+  `~/.gemini/antigravity-cli/settings.json` (ou via `/permissions`), le mode
+  effectif (`antigravity.mode`, `agentMode`, disponibilité du sandbox Linux) et
+  `toolPermission` (voir
+  [Permissions headless Antigravity](#permissions-headless-antigravity)). Retire
+  le label configuré sous `github_publish.blocked.label` sur l’issue GitHub s’il
+  est posé, puis relance depuis le panneau **Détails** ou via
+  `POST /api/v1/{issue_identifier}/retry`.
+- **`agent_quota_wait`** (« En attente de la disponibilité d’un agent ») : tous
+  les agents configurés dans `agent.kind` et `agent.fallback` sont en cooldown
+  après un épuisement de quota. Vérifie `agent.fallback` dans `WORKFLOW.md` et
+  consulte les journaux JSON `agent_suspended` (`agent_kind`, `due_at`,
+  `reset_announced`) pour connaître l’échéance de reprise.
+- **`issue_refresh_failed`** (« Lecture du ticket impossible ») : échec de
+  l’appel API GitHub lors du rafraîchissement du ticket (erreur réseau, jeton
+  `MELOETTA_GITHUB_TOKEN` invalide ou insuffisant, ou *rate limit* GitHub).
+  Vérifie le champ `reason` dans les journaux JSON `refresh_failed`, puis
+  contrôle la connectivité, le jeton ou l’échéance du quota GitHub (un cycle
+  immédiat peut être déclenché via `POST /api/v1/refresh`).
+- **`max_failures_reached`** (« Plafond d’échecs consécutifs atteint ») : le
+  ticket a atteint la limite configurée sous `agent.max_consecutive_failures` et
+  cesse d’être relancé automatiquement. Corrige la cause des échecs (panneau
+  **Détails**, journaux, lien CI ou commentaire de blocage), retire le label de
+  blocage `github_publish.blocked.label` s’il est posé, puis relance depuis le
+  panneau **Détails** ou via `POST /api/v1/{issue_identifier}/retry` (ce qui
+  remet le compteur d’échecs consécutifs à zéro sans redémarrer le service).
+
 ## Passer un ticket en revue
 
 Décommente `github_publish` dans le workflow et renseigne `base` avec la branche
@@ -643,7 +765,8 @@ La publication nécessite une identité Git locale pour créer les commits.
 Codex utilise les outils dynamiques expérimentaux de son app-server.
 Pour une tentative Antigravity, Grok ou Claude, Meloetta ajoute au prompt la
 commande `meloetta agent-tool` et le chemin du socket Unix. Autorise cette
-commande dans les permissions headless de l’agent. L’agent lit le lien ou le
+commande dans les permissions headless de l’agent (voir l’exemple pour
+[Antigravity](#permissions-headless-antigravity)). L’agent lit le lien ou le
 diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
 GitHub côté hôte avec son jeton dédié.
 
