@@ -250,7 +250,11 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
         if let Some(review) = &publication.review {
-            publisher = publisher.with_review(review.clone());
+            publisher = publisher.with_review(review.clone()).with_log_secrets(
+                ["OPENAI_API_KEY", "XAI_API_KEY"]
+                    .into_iter()
+                    .filter_map(|name| std::env::var(name).ok()),
+            );
         }
         if let Some(blocked) = &publication.blocked {
             publisher = publisher.with_blocked(blocked.clone());

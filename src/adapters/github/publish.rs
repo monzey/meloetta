@@ -5,7 +5,7 @@ use crate::{
     workflow::{GitHubBlockedSettings, GitHubReviewSettings},
     workspace::{WORKSPACE_BASE_REF, WorkspaceBaseSync},
 };
-use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration};
@@ -38,21 +38,35 @@ pub struct Publisher {
     api_repo: Url,
     remote: String,
     token: Arc<str>,
+    tracker_token: String,
+    additional_log_secrets: Vec<String>,
     api: Arc<dyn Api>,
     review: Option<GitHubReviewSettings>,
     blocked: Option<GitHubBlockedSettings>,
 }
 
 type ApiResult<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+type LogResult<'a> = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
 
 trait Api: Send + Sync {
     fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_>;
+    fn job_log(&self, url: Url) -> LogResult<'_>;
 }
 
 struct GitHubHttp {
     client: Client,
     token: Arc<str>,
     limit: Mutex<PublicationRateLimit>,
+}
+
+impl GitHubHttp {
+    fn authenticated(&self, method: Method, url: Url) -> RequestBuilder {
+        self.client
+            .request(method, url)
+            .bearer_auth(&*self.token)
+            .header("User-Agent", "meloetta")
+            .header("Accept", "application/vnd.github+json")
+    }
 }
 
 #[derive(Default)]
@@ -96,12 +110,7 @@ impl Api for GitHubHttp {
             if limit.until.is_some_and(|until| until > Instant::now()) {
                 return Err("GitHub rate limit still active".into());
             }
-            let mut request = self
-                .client
-                .request(method, url)
-                .bearer_auth(&*self.token)
-                .header("User-Agent", "meloetta")
-                .header("Accept", "application/vnd.github+json");
+            let mut request = self.authenticated(method, url);
             if let Some(payload) = payload {
                 request = request.json(&payload);
             }
@@ -115,6 +124,10 @@ impl Api for GitHubHttp {
             }
             body.map_err(|_| "invalid GitHub response".into())
         })
+    }
+
+    fn job_log(&self, url: Url) -> LogResult<'_> {
+        Box::pin(self.download_job_log(url))
     }
 }
 
@@ -253,6 +266,8 @@ impl Publisher {
             api_repo,
             remote: format!("https://github.com/{repository}.git"),
             token,
+            tracker_token: tracker_token.into(),
+            additional_log_secrets: Vec::new(),
             api,
             review: None,
             blocked: None,
@@ -261,6 +276,11 @@ impl Publisher {
 
     pub fn with_review(mut self, review: GitHubReviewSettings) -> Self {
         self.review = Some(review);
+        self
+    }
+
+    pub fn with_log_secrets(mut self, secrets: impl IntoIterator<Item = String>) -> Self {
+        self.additional_log_secrets.extend(secrets);
         self
     }
 
