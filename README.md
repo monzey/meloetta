@@ -242,7 +242,7 @@ codex:
   supplémentaires dans `tracker.provider` sont préservées par la couche de
   configuration cœur tout en conservant la validation stricte de `repository` et
   `token` (`$VAR`). En revanche, les sections gérées par Meloetta (`tracker`,
-  `workspace`, `hooks`, `polling`, `agent`, `codex`, `antigravity`, `grok`,
+  `workspace`, `hooks`, `polling`, `agent`, `codex`, `antigravity`, `grok`, `claude`,
   `github_publish`, `server`) rejettent explicitement les clés inconnues et les
   valeurs invalides ou mal typées.
 - **Choix d’implémentation et durcissements conservés (`SPEC.md` §5.2, §5.3.1, §5.3.3, §15.5)** :
@@ -272,7 +272,7 @@ antigravity:
   stall_timeout_ms: 300000
 ```
 
-`agent.kind` accepte `codex`, `antigravity` et `grok`. Sa valeur par défaut est
+`agent.kind` accepte `codex`, `antigravity`, `grok` et `claude`. Sa valeur par défaut est
 `codex`. L’exécutable Antigravity accepte un nom sur le `PATH` ou un chemin
 absolu. Les valeurs Antigravity de l’exemple sont les défauts. Le délai
 d’inactivité peut être désactivé avec une valeur négative ou nulle. Un
@@ -350,6 +350,49 @@ localement dans `~/.grok`). Avec `github_publish` activé, autorise la commande
 réussie applique la même remise locale persistante (`.git/meloetta-local-handoff`)
 qu’Antigravity.
 
+## Utiliser Claude Code CLI
+
+Installe [Claude Code](https://code.claude.com/docs/en/setup) et rends `claude`
+accessible dans le `PATH` du service. Sous le compte qui exécute Meloetta,
+connecte-toi avec `claude auth login`, ou fournis `ANTHROPIC_API_KEY` ou un
+`CLAUDE_CODE_OAUTH_TOKEN` généré avec `claude setup-token` dans l’environnement
+du service. [Authentification Claude Code](https://code.claude.com/docs/en/authentication)
+
+```yaml
+agent:
+  kind: claude
+  fallback: [antigravity, grok]
+claude:
+  executable: claude
+  turn_timeout_ms: 3600000
+  stall_timeout_ms: 300000
+  # model: claude-sonnet-4-6
+  # permission_mode: dontAsk
+```
+
+Le bloc `claude` est optionnel. L’exécutable accepte un nom sur le `PATH` ou
+un chemin absolu. Le délai absolu doit être positif. Un seuil d’inactivité
+inférieur ou égal à zéro désactive ce contrôle. Meloetta valide la configuration
+et l’exécutable au démarrage et à chaque rechargement dès que Claude est
+sélectionné, y compris dans `agent.fallback`.
+
+Avec `permission_mode` omis, Claude applique sa politique locale. Pour un
+service sans interface, configure des autorisations ciblées pour les commandes
+nécessaires. Avec `dontAsk`, Claude refuse les actions nécessitant une
+approbation et applique les règles d’autorisation configurées. Le mode
+`bypassPermissions` supprime les demandes d’approbation et doit être réservé
+aux environnements isolés prévus à cet effet. Les autres modes acceptés sont
+`default`, `manual`, `acceptEdits`, `plan` et `auto`, selon la version et la
+politique Claude Code installées. [Modes de permission de la CLI](https://code.claude.com/docs/en/cli-reference#cli-flags)
+
+Meloetta lance Claude dans la copie du ticket, transmet le prompt sur l’entrée
+standard et lit le flux JSON pour le suivi d’activité et les métriques par
+agent. Les variables GitHub du service restent dans Meloetta. Avec
+`github_publish` activé, autorise la commande `meloetta agent-tool` pour
+la publication et, avec la revue activée, la lecture des retours et la remise
+de la PR après validation de la CI. Sans `github_publish`, une tentative
+réussie enregistre la remise locale dans `.git/meloetta-local-handoff`.
+
 ## Reprendre un ticket après épuisement d’un quota
 
 Liste les agents de secours dans l’ordre souhaité. `kind` désigne le premier
@@ -359,7 +402,7 @@ agent.
 ```yaml
 agent:
   kind: codex
-  fallback: [antigravity, grok]
+  fallback: [antigravity, claude, grok]
 ```
 
 Configure chaque agent listé. Quand un agent signale un quota épuisé,
@@ -374,7 +417,7 @@ indiquent les agents concernés, le motif et l’échéance.
 
 Avec la publication activée, chaque agent configuré peut reprendre la PR à
 l’aide des outils du workflow, sous réserve de la politique headless
-d’Antigravity ou de Grok. La CI exigée s’applique au SHA publié avant la remise en revue.
+d’Antigravity, de Claude ou de Grok. La CI exigée s’applique au SHA publié avant la remise en revue.
 
 ## Reprendre après un redémarrage
 

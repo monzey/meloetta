@@ -51,6 +51,7 @@ struct Running<T> {
     last_activity: Instant,
     last_excerpt: Option<String>,
     reported_tokens: TokenUsage,
+    reported_duration: Option<Duration>,
     stop: watch::Sender<bool>,
     stop_reason: Option<StopReason>,
     handing_off: bool,
@@ -814,6 +815,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             let timeout_ms = match run.agent_kind {
                 AgentKind::Antigravity => settings.antigravity.stall_timeout_ms,
                 AgentKind::Grok => settings.grok.stall_timeout_ms,
+                AgentKind::Claude => settings.claude.stall_timeout_ms,
                 _ => settings.codex.stall_timeout_ms,
             };
             let idle = run.last_activity.elapsed();
@@ -1071,6 +1073,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 last_activity: started_at,
                 last_excerpt: None,
                 reported_tokens: TokenUsage::default(),
+                reported_duration: None,
                 stop,
                 stop_reason: None,
                 handing_off: false,
@@ -1123,6 +1126,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             SessionEvent::Activity { key, .. }
             | SessionEvent::Started { key, .. }
             | SessionEvent::Metrics { key, .. }
+            | SessionEvent::ReportedDuration { key, .. }
             | SessionEvent::HandoffStarted { key, .. }
             | SessionEvent::HandoffFailed { key }
             | SessionEvent::TrackReview { key, .. }
@@ -1156,7 +1160,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 {
                     if let Some(step) = step {
                         dashboard.record_activity(&run.ticket, step);
-                    } else if matches!(run.agent_kind, AgentKind::Antigravity | AgentKind::Grok) {
+                    } else if matches!(
+                        run.agent_kind,
+                        AgentKind::Antigravity | AgentKind::Grok | AgentKind::Claude
+                    ) {
                         dashboard.record(&run.ticket, "agent_activity", None, false);
                     }
                     if let Some(summary) = turn_summary {
@@ -1185,6 +1192,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
                 self.metrics
                     .log(&self.running[&key], self.active_runtime(now));
+            }
+            SessionEvent::ReportedDuration { duration, .. } => {
+                run.reported_duration = Some(duration)
             }
             SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::TrackReview { target, .. } => {
@@ -1293,6 +1303,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     }
                     (_, Outcome::PublicationPending) => Outcome::Transient(match run.agent_kind {
                         AgentKind::Grok => "grok_publication_pending",
+                        AgentKind::Claude => "claude_publication_pending",
                         _ => "antigravity_publication_pending",
                     }),
                     (_, outcome) => outcome,
@@ -1322,7 +1333,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
                     session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome,
-                    duration_seconds = duration.as_secs_f64());
+                    duration_seconds = duration.as_secs_f64(),
+                    reported_duration_seconds = run.reported_duration.map(|duration| duration.as_secs_f64()));
                 let totals = self.metrics.by_agent.entry(run.agent_kind).or_default();
                 totals.runtime = totals.runtime.saturating_add(duration);
                 self.metrics.log(&run, self.active_runtime(finished_at));

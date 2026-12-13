@@ -2284,15 +2284,31 @@ async fn antigravity_resumes_codex_publication_after_quota_and_hands_off_only_af
 
 #[tokio::test]
 async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
+    local_agent_publishes_reads_review_feedback_and_hands_off_after_ci(
+        crate::workflow::AgentKind::Grok,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_publishes_reads_review_feedback_and_hands_off_after_ci() {
+    local_agent_publishes_reads_review_feedback_and_hands_off_after_ci(
+        crate::workflow::AgentKind::Claude,
+    )
+    .await;
+}
+
+async fn local_agent_publishes_reads_review_feedback_and_hands_off_after_ci(
+    agent: crate::workflow::AgentKind,
+) {
     let mut fixture = Fixture::new();
     fixture.enable_review();
     let publisher = fake_publisher(&fixture.github, true);
     let mut session = PublicationSession::default();
-    let grok = crate::workflow::AgentKind::Grok;
 
     let feedback = local_channel_reply(
         &fixture,
-        grok,
+        agent,
         &publisher,
         &mut session,
         FEEDBACK_TOOL,
@@ -2306,7 +2322,7 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
     });
     let published = local_channel_reply(
         &fixture,
-        grok,
+        agent,
         &publisher,
         &mut session,
         TOOL_NAME,
@@ -2322,7 +2338,7 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
     let handoff = json!({"commit": fixture.commit});
     let pending = local_channel_reply(
         &fixture,
-        grok,
+        agent,
         &publisher,
         &mut session,
         HANDOFF_TOOL,
@@ -2335,7 +2351,7 @@ async fn grok_publishes_reads_review_feedback_and_hands_off_after_ci() {
     fixture.github.state.lock().unwrap().ci = Some("success");
     let ready = local_channel_reply(
         &fixture,
-        grok,
+        agent,
         &publisher,
         &mut session,
         HANDOFF_TOOL,
@@ -2568,6 +2584,22 @@ async fn report_blocked_adds_label_and_deduplicates_sanitized_comments_across_pa
         assert!(!body.contains("Extrait :"));
     }
 
+    let claude = BlockedReport {
+        agent_kind: Some(AgentKind::Claude),
+        reason: "claude_permission_denied".into(),
+        excerpt: Some("Bash denied sk-ant-example-token".into()),
+    };
+    publisher.report_blocked(&ticket, &claude).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.comment_posts.len(), 3);
+        let body = &state.comment_posts[2];
+        assert!(body.contains("Claude (`claude`)"));
+        assert!(body.contains("Action refusée par Claude (`claude_permission_denied`)"));
+        assert!(body.contains("Bash denied [REDACTED]"));
+        assert!(!body.contains("sk-ant-example-token"));
+    }
+
     // max_failures_reached formats its dedicated French label and marker.
     let limit = BlockedReport {
         agent_kind: Some(AgentKind::Codex),
@@ -2577,8 +2609,8 @@ async fn report_blocked_adds_label_and_deduplicates_sanitized_comments_across_pa
     publisher.report_blocked(&ticket, &limit).await.unwrap();
     {
         let state = api.state.lock().unwrap();
-        assert_eq!(state.comment_posts.len(), 3);
-        let body = &state.comment_posts[2];
+        assert_eq!(state.comment_posts.len(), 4);
+        let body = &state.comment_posts[3];
         assert!(body.contains("<!-- meloetta:blocked reason=max_failures_reached -->"));
         assert!(body.contains("Plafond d’échecs consécutifs atteint (`max_failures_reached`)"));
         assert!(body.contains("https://github.com/monzey/meloetta/actions/runs/99"));

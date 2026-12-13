@@ -666,3 +666,53 @@ fn hooks_default_to_sixty_seconds_and_validate_scripts_and_timeout() {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn claude_is_selectable_and_uses_validated_settings() {
+    use meloetta::workflow::AgentKind;
+    let defaults = Workflow::parse(&format!("{}\n", CONFIG))
+        .unwrap()
+        .settings
+        .claude;
+    assert_eq!(defaults.executable, std::path::Path::new("claude"));
+    assert_eq!(defaults.turn_timeout_ms, 3_600_000);
+    assert_eq!(defaults.stall_timeout_ms, 300_000);
+    assert!(defaults.model.is_none() && defaults.permission_mode.is_none());
+
+    let selection =
+        |extra: &str| Workflow::parse(&CONFIG.replacen("\n---\n", &format!("\n{extra}---\n"), 1));
+    let parsed = selection(
+        "agent:\n  kind: codex\n  fallback: [antigravity, claude, grok]\nclaude:\n  executable: /opt/claude\n  turn_timeout_ms: 12\n  stall_timeout_ms: -1\n  model: sonnet\n  permission_mode: dontAsk\n",
+    )
+    .unwrap()
+    .settings;
+    assert_eq!(
+        parsed.agent.preference().collect::<Vec<_>>(),
+        [
+            AgentKind::Codex,
+            AgentKind::Antigravity,
+            AgentKind::Claude,
+            AgentKind::Grok
+        ]
+    );
+    assert_eq!(
+        parsed.claude.executable,
+        std::path::Path::new("/opt/claude")
+    );
+    assert_eq!(parsed.claude.turn_timeout_ms, 12);
+    assert_eq!(parsed.claude.stall_timeout_ms, -1);
+    assert_eq!(parsed.claude.model.as_deref(), Some("sonnet"));
+    assert_eq!(parsed.claude.permission_mode.as_deref(), Some("dontAsk"));
+    for (field, value) in [
+        ("turn_timeout_ms", "0"),
+        ("model", "' '"),
+        ("permission_mode", "invalid"),
+    ] {
+        for agent in ["  kind: claude\n", "  fallback: [claude]\n"] {
+            let error = selection(&format!("agent:\n{agent}claude:\n  {field}: {value}\n"))
+                .err()
+                .unwrap();
+            assert!(error.contains(&format!("claude.{field}")), "{error}");
+        }
+    }
+}

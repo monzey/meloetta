@@ -2,7 +2,10 @@ use crate::tracker::Ticket;
 use crate::workflow::AgentKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -423,6 +426,10 @@ pub enum SessionEvent {
         key: u64,
         usage: TokenUsage,
         rate_limits: Option<Map<String, Value>>,
+    },
+    ReportedDuration {
+        key: u64,
+        duration: Duration,
     },
     HandoffStarted {
         key: u64,

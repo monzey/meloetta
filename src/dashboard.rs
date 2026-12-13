@@ -478,6 +478,7 @@ fn agent_label(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "Codex",
         AgentKind::Antigravity => "Antigravity",
         AgentKind::Grok => "Grok",
+        AgentKind::Claude => "Claude",
         AgentKind::Unknown => "Agent",
     }
 }
