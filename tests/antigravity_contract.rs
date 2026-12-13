@@ -7,7 +7,7 @@ use meloetta::{
     workflow::{AntigravitySettings, Workflow},
 };
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
+use std::{fs, os::unix::fs::symlink, path::Path, process::Command, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
@@ -15,8 +15,15 @@ use tokio::{
 
 fn fake(directory: &Path, scenario: &str, turn_timeout_ms: u64) -> Antigravity {
     let executable = directory.join("fake agy");
-    fs::write(&executable, include_str!("fixtures/fake_antigravity.sh")).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    // Keep the spaced name without writing the executable before spawn.
+    symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fake_antigravity.sh"
+        ),
+        &executable,
+    )
+    .unwrap();
     fs::write(directory.join("scenario.txt"), scenario).unwrap();
     Antigravity::new(
         &AntigravitySettings {

@@ -2325,14 +2325,50 @@ Use the same validation profiles as Section 17:
   exposes the baseline endpoints/error semantics in Section 13.7 if shipped.
 - Provider-native agent tools, when shipped, execute through the app-server session using
   host-side configured adapter auth without passing tracker secrets to the child.
-- Meloetta persists retry deadlines, quota suspensions, and attempt recovery context across process
-  restarts as described in Section 8.4.
-- Meloetta restores cumulative agent metrics and up to 50 recent ticket results
-  from a separate observability snapshot as described in Section 13.5.
 - TODO: Make observability settings configurable in workflow front matter without prescribing UI
   implementation details.
 - TODO: Extract common semantic helper tools only after multiple adapters demonstrate real
   duplication; do not preemptively replace provider-native tools with generic CRUD.
+
+#### Meloetta extensions and profile restrictions
+
+The following entries describe the Meloetta implementation of this specification.
+
+- **Agent selection and quota failover** ([#28](https://github.com/monzey/meloetta/issues/28)).
+  `agent.kind` and the ordered `agent.fallback` list select from `codex`, `antigravity`,
+  `grok`, and `claude`. A replacement attempt can reuse the same workspace after an
+  explicit quota signal as described in Section 8.4. The three CLI integrations inherit
+  provider-specific headless policies. See the [trust and security posture](README.md#posture-de-confiance-et-de-sécurité).
+- **Recovery persistence** ([#33](https://github.com/monzey/meloetta/issues/33)).
+  Retry deadlines, quota suspensions, and attempt recovery context survive service
+  restarts as described in Section 8.4.
+- **Observability persistence** ([#72](https://github.com/monzey/meloetta/issues/72)).
+  Meloetta restores cumulative agent metrics and up to 50 recent ticket results
+  from a separate observability snapshot as described in Section 13.5.
+- **Operator retry** ([#69](https://github.com/monzey/meloetta/issues/69)).
+  The local same-origin `POST /api/v1/{identifier}/retry` can rearm a blocked ticket,
+  a scheduled retry, or a local handoff under the normal dispatch rules.
+  [Retry endpoint contract](specs/GH-69-dashboard-ticket-retry/contracts/retry-api.md)
+- **GitHub blocked reporting** ([#70](https://github.com/monzey/meloetta/issues/70)).
+  Optional `github_publish.blocked` reports a permanent failure on the open issue
+  with a configured label, a deduplicated comment, or both. The routing label is
+  preserved and the configured blocked label prevents automatic dispatch.
+  [Blocked reporting contract](specs/GH-70-blocked-issue-reporting/contracts/blocked-reporting.md)
+- **Consecutive failure limit** ([#71](https://github.com/monzey/meloetta/issues/71)).
+  The optional positive `agent.max_consecutive_failures` caps consecutive
+  execution and tracked CI failures per ticket. Reaching it blocks automatic
+  retries. Omitting it leaves retries uncapped by this setting.
+  [Failure limit configuration](README.md#plafond-déchecs-consécutifs)
+- **GitHub adapter profile**. The [profile](docs/github-adapter-profile.md) documents
+  the configuration, normalization, error mapping, and provider-native tools
+  for Sections 10.5 and 11.2–11.4.
+
+Meloetta requires explicit YAML front matter, `workspace.root`, `workspace.source`,
+and a non-empty `tracker.required_labels` list. These are restrictions of this
+profile under Sections 5.2, 5.3.1, 5.3.3, and 15.5. The Codex defaults,
+pass-through overrides, and headless refusals from
+[#82](https://github.com/monzey/meloetta/issues/82) are described in Sections
+5.3.6 and 15.5 and in the [Codex configuration guide](README.md#configuration-codex).
 
 ### 18.3 Operational Validation Before Production (RECOMMENDED)
 
