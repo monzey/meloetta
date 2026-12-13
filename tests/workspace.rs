@@ -355,14 +355,16 @@ async fn git_overview_reads_branch_commits_files_safely_and_handles_absent_or_cl
 
     // Plant an executable hook and repo-local fsmonitor/diff config AFTER setup
     // to verify git_overview never executes repository hooks or external helpers.
-    let hook_marker = dir.path().join("hook-ran");
     let hook = copy.join(".git/hooks/fsmonitor-watchman");
-    fs::write(
+    let hook_marker = hook.with_file_name("hook-ran");
+    symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mark_hook_run.sh"
+        ),
         &hook,
-        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
     )
     .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &copy,
         &[

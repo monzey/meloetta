@@ -4,7 +4,7 @@ use meloetta::{
     tracker::Ticket,
     workflow::{AgentKind, GrokSettings, Workflow},
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
+use std::{fs, os::unix::fs::symlink, path::Path, process::Command, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
@@ -12,8 +12,11 @@ use tokio::{
 
 fn fake(directory: &Path, scenario: &str, settings: GrokSettings) -> Grok {
     let executable = directory.join("fake grok");
-    fs::write(&executable, include_str!("fixtures/fake_grok.sh")).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_grok.sh"),
+        &executable,
+    )
+    .unwrap();
     fs::write(directory.join("scenario.txt"), scenario).unwrap();
     Grok::new(
         &GrokSettings {
