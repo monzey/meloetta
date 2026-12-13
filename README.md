@@ -239,8 +239,16 @@ la tentative.
 Le bloc optionnel `codex` accepte les champs de Symphony (§5.3.6 et §6.4).
 La commande par défaut est `codex app-server`. Les délais par défaut sont de
 `5000` ms pour `read_timeout_ms`, `3600000` ms pour `turn_timeout_ms` et
-`300000` ms pour `stall_timeout_ms`. Les valeurs de sécurité ci-dessous
-s’appliquent séparément à chaque champ omis ou `null`.
+`300000` ms pour `stall_timeout_ms`.
+
+Le champ optionnel `codex.model` choisit le modèle à l’ouverture du fil
+(`thread/start`) pour toute la session. Par exemple, ajoute `model: gpt-5.4`
+sous `codex`. La valeur doit être une chaîne qui contient au moins un
+caractère autre qu’un blanc. Si le champ est omis ou vaut `null`, Codex
+résout son modèle par défaut à partir de sa configuration locale.
+
+Les valeurs de sécurité ci-dessous s’appliquent séparément à chaque champ
+omis ou `null`.
 
 | Champ | Défaut et transmission |
 | --- | --- |
@@ -248,9 +256,10 @@ s’appliquent séparément à chaque champ omis ou `null`.
 | `codex.thread_sandbox` | `workspace-write` envoyé dans `sandbox` sur `thread/start`. Une surcharge est une chaîne non vide sur une ligne. |
 | `codex.turn_sandbox_policy` | Objet `sandboxPolicy` sur `turn/start`, de type `workspaceWrite` avec `networkAccess: false`, `excludeSlashTmp: true` et `excludeTmpdirEnvVar: true`. Les racines inscriptibles incluent `<cwd>` et, avec `github_publish`, `<cwd>/.git` pour les commits locaux. Une surcharge est un objet portant un `type` non vide et transmis tel quel. Si `writableRoots` est présent, il doit être une liste de chaînes non vides. |
 
-Meloetta valide la forme de base des surcharges au chargement et au
-rechargement. Une modification valide s’applique aux tentatives suivantes.
-Une édition invalide conserve la dernière configuration active.
+Meloetta valide le modèle et la forme des surcharges au chargement et au
+rechargement. Une modification valide s’applique aux tentatives suivantes
+sans redémarrage. Une édition invalide conserve la dernière configuration
+active et suspend les nouveaux départs jusqu’à correction.
 [Protocole Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
 ### Durcissement en production

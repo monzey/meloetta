@@ -378,6 +378,8 @@ impl ClaudeSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct CodexSettings {
     pub command: String,
+    #[serde(deserialize_with = "optional_strict_string")]
+    pub model: Option<String>,
     pub approval_policy: Option<Value>,
     #[serde(deserialize_with = "optional_strict_string")]
     pub thread_sandbox: Option<String>,
@@ -402,6 +404,7 @@ impl Default for CodexSettings {
     fn default() -> Self {
         Self {
             command: "codex app-server".into(),
+            model: None,
             approval_policy: None,
             thread_sandbox: None,
             turn_sandbox_policy: None,
@@ -416,7 +419,14 @@ fn valid_codex_text(value: &str) -> bool {
     !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
-fn validate_codex_policies(codex: &CodexSettings) -> Result<(), String> {
+fn validate_codex_options(codex: &CodexSettings) -> Result<(), String> {
+    if codex
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err("codex.model must be nonempty".into());
+    }
     if let Some(policy) = &codex.approval_policy {
         let valid = match policy {
             Value::String(text) => valid_codex_text(text),
@@ -677,7 +687,7 @@ impl Workflow {
                 _ => {}
             }
         }
-        validate_codex_policies(&settings.codex)?;
+        validate_codex_options(&settings.codex)?;
         if let Some(review) = settings
             .github_publish
             .as_mut()

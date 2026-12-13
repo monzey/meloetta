@@ -360,6 +360,9 @@ impl Session<'_> {
             "sandbox": thread_sandbox,
             "ephemeral": true
         });
+        if let Some(model) = &settings.model {
+            thread_params["model"] = json!(model);
+        }
         let mut writable_roots = vec![run.cwd.clone()];
         if let Some(publisher) = publisher {
             let mut tools = vec![Publisher::tool_spec()];

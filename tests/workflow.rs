@@ -130,6 +130,43 @@ fn ignores_unknown_top_level_keys_and_preserves_provider_extras() {
 }
 
 #[test]
+fn codex_model_is_optional_and_requires_a_nonempty_string() {
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+
+    for (extra, expected) in [
+        ("", None),
+        ("codex: {}\n", None),
+        ("codex:\n  model: null\n", None),
+        ("codex:\n  model: gpt-5.4\n", Some("gpt-5.4")),
+        (
+            "codex:\n  model: ' provider/custom-model '\n",
+            Some(" provider/custom-model "),
+        ),
+    ] {
+        assert_eq!(
+            parse(extra).unwrap().settings.codex.model.as_deref(),
+            expected,
+            "{extra}"
+        );
+    }
+
+    for model in ["''", "'   '", "\"\\t\\n\""] {
+        let config = format!("agent:\n  kind: grok\ncodex:\n  model: {model}\n");
+        assert_eq!(
+            parse(&config).err().as_deref(),
+            Some("codex.model must be nonempty"),
+            "{config}"
+        );
+    }
+
+    for model in ["123", "true", "[gpt-5.4]", "{name: gpt-5.4}"] {
+        let config = format!("codex:\n  model: {model}\n");
+        assert!(parse(&config).is_err(), "{config}");
+    }
+}
+
+#[test]
 fn codex_policies_default_to_none_and_validate_pass_through_shapes() {
     let parse =
         |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
