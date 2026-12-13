@@ -1,6 +1,8 @@
 use meloetta::{
     adapters::grok::Grok,
-    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage, TurnDecision,
+    },
     tracker::Ticket,
     workflow::{AgentKind, GrokSettings, Workflow},
 };
@@ -95,7 +97,9 @@ async fn delivers_prompt_file_outside_copy_without_github_secrets_and_cleans_up(
     while let Some(event) = receiver.recv().await {
         match event {
             SessionEvent::Activity { key: 9, .. } => activity += 1,
-            SessionEvent::TurnCompleted { key: 9, reply } => reply.send(Ok(())).unwrap(),
+            SessionEvent::TurnCompleted { key: 9, reply } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
             _ => panic!("unexpected session event"),
         }
     }
@@ -165,7 +169,9 @@ async fn reports_intermediate_and_terminal_token_usage() {
                         },
                     rate_limits: None,
                 } => reported.push((input_tokens, output_tokens, total_tokens)),
-                SessionEvent::TurnCompleted { key: 9, reply } => reply.send(Ok(())).unwrap(),
+                SessionEvent::TurnCompleted { key: 9, reply } => {
+                    reply.send(Ok(TurnDecision::Continue)).unwrap()
+                }
                 SessionEvent::Started { key: 9, .. } | SessionEvent::Activity { key: 9, .. } => {}
                 _ => panic!("unexpected session event"),
             }
@@ -363,7 +369,9 @@ async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
                     summaries.push(summary);
                 }
             }
-            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            SessionEvent::TurnCompleted { reply, .. } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
             _ => {}
         }
     }

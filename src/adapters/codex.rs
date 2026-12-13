@@ -5,7 +5,7 @@ use crate::{
     },
     agent::{
         ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SecretRedactor,
-        SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
+        SessionEvent, TokenUsage, TurnDecision, extract_agent_tool_name, relative_path_summary,
         sanitize_turn_summary,
     },
     workflow::{AgentKind, CodexSettings},
@@ -458,8 +458,11 @@ impl Session<'_> {
                     reply,
                 })
                 .map_err(|_| Outcome::Cancelled)?;
-            refreshed.await.map_err(|_| Outcome::Cancelled)??;
-            if self.publication.handed_off.is_some() || self.publication.review_retry.is_some() {
+            let decision = refreshed.await.map_err(|_| Outcome::Cancelled)??;
+            if decision == TurnDecision::Finish
+                || self.publication.handed_off.is_some()
+                || self.publication.review_retry.is_some()
+            {
                 break;
             }
         }

@@ -17,7 +17,7 @@ use meloetta::{
         Run, SecretRedactor, SessionEvent,
     },
     dashboard,
-    orchestrator::{Notifier, Orchestrator},
+    orchestrator::{DrainHandle, Notifier, Orchestrator},
     tracker::Ticket,
     workflow::{AgentKind, Workflow},
     workspace::Workspaces,
@@ -29,11 +29,13 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
 };
 
 const USAGE: &str = "Usage: meloetta [<workflow-path> | --workflow <path>] [--port <0..65535>]";
@@ -372,6 +374,26 @@ fn dashboard_listener(
     }
 }
 
+fn listen_for_signals(
+    drain: DrainHandle,
+    shutdown: watch::Sender<bool>,
+) -> io::Result<JoinHandle<()>> {
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigusr1 = signal(SignalKind::user_defined1())?;
+    Ok(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = sigint.recv() => break,
+                _ = sigterm.recv() => break,
+                _ = sigusr1.recv() => drain.request(),
+            }
+        }
+        let _ = shutdown.send(true);
+    }))
+}
+
 async fn run() -> Result<(), String> {
     let mut command_line = std::env::args_os().skip(1).peekable();
     if command_line
@@ -399,27 +421,40 @@ async fn run() -> Result<(), String> {
         return Ok(());
     };
     let mut orchestrator = Orchestrator::from_workflow_with_notifier(args.workflow, configure)?;
+    let drain = orchestrator.drain_handle();
+    let (shutdown, mut receiver) = watch::channel(false);
+    let listener =
+        listen_for_signals(drain.clone(), shutdown).map_err(|error| error.to_string())?;
     let http = dashboard::bind(args.port.or(orchestrator.dashboard_port())).await;
-    let mut sigint = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
-    let (shutdown, receiver) = watch::channel(false);
-    let listener = tokio::spawn(async move {
-        tokio::select! { _ = sigint.recv() => {}, _ = sigterm.recv() => {} }
-        let _ = shutdown.send(true);
-    });
     let server = if let Some((http, address)) = dashboard_listener(http) {
         let router = orchestrator.enable_dashboard().router();
+        let (stop_http, stopped) = oneshot::channel();
         tracing::info!(event = "dashboard_listening", url = %format_args!("http://{address}"));
-        Some(tokio::spawn(async move {
-            if let Err(error) = axum::serve(http, router).await {
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(http, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+            {
                 tracing::error!(event = "dashboard_failed", %error);
             }
-        }))
+        });
+        Some((stop_http, task))
     } else {
         None
     };
-    orchestrator.run(receiver).await;
-    if let Some(server) = server {
+    orchestrator.run(receiver.clone()).await;
+    if let Some((stop_http, mut server)) = server {
+        if drain.is_requested() && !*receiver.borrow() {
+            // Let the idle drain's HTTP acknowledgement reach the client.
+            let _ = stop_http.send(());
+            tokio::select! {
+                biased;
+                _ = receiver.wait_for(|requested| *requested) => {}
+                _ = tokio::time::timeout(Duration::from_secs(1), &mut server) => {}
+            }
+        }
         server.abort();
     }
     listener.abort();

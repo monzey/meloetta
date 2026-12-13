@@ -229,7 +229,7 @@ impl Agent for Claude {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
                 result = refreshed => match result {
-                    Ok(Ok(())) => completed,
+                    Ok(Ok(_)) => completed,
                     Ok(Err(ref outcome)) if completed == Outcome::LocalHandoff
                         && matches!(outcome.classification(), Outcome::Transient(_)) => completed,
                     Ok(Err(outcome)) => outcome,

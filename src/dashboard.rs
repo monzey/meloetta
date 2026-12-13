@@ -5,6 +5,7 @@ use crate::{
         ActivityKind, ActivityStatus, ActivityStep, CiStatus, ReviewObservation, TokenUsage,
         redact_secrets, sanitize_turn_summary,
     },
+    orchestrator::DrainHandle,
     tracker::Ticket,
     workflow::AgentKind,
     workspace::{GitOverview, Workspaces},
@@ -290,6 +291,7 @@ pub(crate) struct Retry {
 #[derive(Default, PartialEq)]
 struct Projection {
     issues: BTreeMap<String, Issue>,
+    draining: Option<usize>,
     pub running: Vec<Active>,
     pub retrying: Vec<Retry>,
     pub retryable: HashSet<String>,
@@ -355,14 +357,19 @@ impl Dashboard {
     #[cfg(test)]
     fn with_commands(commands: Option<mpsc::Sender<OperatorCommand>>) -> (Self, DashboardState) {
         let dashboard = Self::projection();
-        let state = dashboard.subscribe(commands);
+        let state = dashboard.subscribe(commands, None);
         (dashboard, state)
     }
 
-    pub fn subscribe(&self, commands: Option<mpsc::Sender<OperatorCommand>>) -> DashboardState {
+    pub fn subscribe(
+        &self,
+        commands: Option<mpsc::Sender<OperatorCommand>>,
+        drain: Option<DrainHandle>,
+    ) -> DashboardState {
         DashboardState {
             projection: self.sender.subscribe(),
             commands,
+            drain,
             refresh_pending: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -584,6 +591,7 @@ impl Dashboard {
 
     pub fn publish(
         &self,
+        draining: Option<usize>,
         running: Vec<Active>,
         retrying: Vec<Retry>,
         retryable: HashSet<String>,
@@ -592,6 +600,7 @@ impl Dashboard {
     ) {
         let projection = Projection {
             issues: self.issues.clone(),
+            draining,
             running,
             retrying,
             retryable,
@@ -885,6 +894,7 @@ impl Projection {
             .collect();
         json!({
             "generated_at": date(OffsetDateTime::now_utc()),
+            "draining": self.draining.is_some(),
             "counts": { "running": running.len(), "retrying": retrying.len() },
             "running": running,
             "retrying": retrying,
@@ -902,6 +912,7 @@ impl Projection {
 pub struct DashboardState {
     projection: watch::Receiver<Arc<Projection>>,
     commands: Option<mpsc::Sender<OperatorCommand>>,
+    drain: Option<DrainHandle>,
     refresh_pending: Arc<AtomicBool>,
 }
 
@@ -914,7 +925,11 @@ impl DashboardState {
             .route("/api/v1/events", get(events))
             .route(
                 "/api/v1/refresh",
-                post(refresh).fallback(refresh_method_not_allowed),
+                post(refresh).fallback(operator_method_not_allowed),
+            )
+            .route(
+                "/api/v1/drain",
+                post(drain).fallback(operator_method_not_allowed),
             )
             .route("/api/v1/{identifier}", get(issue))
             .route("/api/v1/{identifier}/retry", post(retry_issue))
@@ -1120,7 +1135,7 @@ fn error_response(status: StatusCode, code: &'static str, message: &str) -> Resp
     .into_response()
 }
 
-async fn refresh_method_not_allowed() -> Response {
+async fn operator_method_not_allowed() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [
@@ -1137,8 +1152,24 @@ async fn refresh_method_not_allowed() -> Response {
         .into_response()
 }
 
-async fn refresh(
-    State(state): State<DashboardState>,
+async fn empty_operator_body(body: Body) -> bool {
+    let Ok(bytes) = to_bytes(body, MAX_OPERATOR_BODY_BYTES).await else {
+        return false;
+    };
+    bytes.iter().all(|b| b.is_ascii_whitespace())
+        || matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(map)) if map.is_empty())
+}
+
+fn orchestrator_unavailable() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "orchestrator_unavailable",
+        "Orchestrator is unavailable",
+    )
+}
+
+async fn drain(
+    State(mut state): State<DashboardState>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1146,22 +1177,46 @@ async fn refresh(
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden_origin",
+            "Cross-origin drain requests are forbidden",
+        );
+    }
+    if !empty_operator_body(body).await {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid drain request body",
+        );
+    }
+    let Some(drain) = state.drain.as_ref() else {
+        return orchestrator_unavailable();
+    };
+    drain.request();
+    let Ok(projection) = state
+        .projection
+        .wait_for(|state| state.draining.is_some())
+        .await
+    else {
+        return orchestrator_unavailable();
+    };
+    no_store((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "draining": true,
+            "active_attempts": projection.draining.expect("confirmed drain"),
+        })),
+    ))
+    .into_response()
+}
+
+async fn refresh(State(state): State<DashboardState>, headers: HeaderMap, body: Body) -> Response {
+    if !verify_same_origin(&headers) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
             "Cross-origin refresh requests are forbidden",
         );
     }
-    let bytes = match to_bytes(body, MAX_OPERATOR_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Invalid refresh request body",
-            );
-        }
-    };
-    if !bytes.iter().all(|b| b.is_ascii_whitespace())
-        && !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(map)) if map.is_empty())
-    {
+    if !empty_operator_body(body).await {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -1169,37 +1224,25 @@ async fn refresh(
         );
     }
     let Some(commands) = state.commands.as_ref() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "orchestrator_unavailable",
-            "Orchestrator is unavailable",
-        );
+        return orchestrator_unavailable();
     };
     if commands.is_closed() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "orchestrator_unavailable",
-            "Orchestrator is unavailable",
-        );
+        return orchestrator_unavailable();
     }
     let coalesced = state.refresh_pending.swap(true, Ordering::AcqRel);
     if !coalesced {
         let guard = RefreshGuard {
             pending: Arc::clone(&state.refresh_pending),
         };
-        if commands.send(OperatorCommand::Refresh(guard)).await.is_err() {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "orchestrator_unavailable",
-                "Orchestrator is unavailable",
-            );
+        if commands
+            .send(OperatorCommand::Refresh(guard))
+            .await
+            .is_err()
+        {
+            return orchestrator_unavailable();
         }
     } else if commands.is_closed() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "orchestrator_unavailable",
-            "Orchestrator is unavailable",
-        );
+        return orchestrator_unavailable();
     }
     no_store((
         StatusCode::ACCEPTED,
@@ -1473,7 +1516,7 @@ mod tests {
         };
         for event in ["attempt_launched", "turn_completed", "failed"] {
             dashboard.record(&ticket, event, None, true);
-            dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+            dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
         }
         let mut reconnect = get(&router, "/api/v1/events")
             .await
@@ -1503,14 +1546,14 @@ mod tests {
             Some("Commande refusée [REDACTED]"),
         );
         dashboard.record(&ticket, "retry_scheduled", None, false);
-        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+        dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
         let response = get(&router, "/api/v1/GH-1").await;
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let detail: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(detail["last_error"], "Commande refusée [REDACTED]");
 
         dashboard.record(&ticket, "completed", None, true);
-        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+        dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
         let response = get(&router, "/api/v1/GH-1").await;
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let detail: Value = serde_json::from_slice(&body).unwrap();
@@ -1593,7 +1636,7 @@ mod tests {
             &ticket,
             format!("Résumé final TOKEN=ghp_1234567890abcdef {}", "x".repeat(2500)),
         );
-        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+        dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
 
         let state_body = to_bytes(get(&router, "/api/v1/state").await.into_body(), 1024 * 1024)
             .await
@@ -1650,6 +1693,7 @@ mod tests {
             true,
         );
         dashboard.publish(
+            None,
             vec![],
             vec![],
             HashSet::from([String::from("69")]),
@@ -2160,6 +2204,7 @@ mod tests {
 
         let started = Instant::now();
         dashboard.publish(
+            None,
             vec![Active {
                 issue_id: "81".into(),
                 state: "In Progress".into(),
@@ -2236,6 +2281,7 @@ mod tests {
         .unwrap()
         .clone();
         dashboard.publish(
+            None,
             vec![Active {
                 issue_id: "81".into(),
                 state: "open".into(),

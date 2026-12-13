@@ -549,6 +549,12 @@ fn is_known_secret_value(value: &str) -> bool {
         .any(|prefix| value.starts_with(prefix) && value.len() >= prefix.len() + 6)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnDecision {
+    Continue,
+    Finish,
+}
+
 pub enum SessionEvent {
     Activity {
         key: u64,
@@ -585,7 +591,7 @@ pub enum SessionEvent {
     },
     TurnCompleted {
         key: u64,
-        reply: oneshot::Sender<Result<(), Outcome>>,
+        reply: oneshot::Sender<Result<TurnDecision, Outcome>>,
     },
     Finished {
         key: u64,

@@ -79,6 +79,27 @@ d’environnement `$VAR`.
 Le [profil de l’adaptateur GitHub](docs/github-adapter-profile.md) décrit le
 routage, les lectures et quotas, les diagnostics et les outils natifs.
 
+### Arrêt progressif avant maintenance
+
+Envoie `SIGUSR1` au processus Meloetta pour demander un arrêt progressif, par
+exemple avec `kill -USR1 "$pid"` en remplaçant `$pid` par son PID. Si le
+tableau de bord est activé, tu peux aussi envoyer une requête locale
+`curl -X POST http://127.0.0.1:8080/api/v1/drain` en adaptant le port.
+La réponse HTTP `202` contient `draining: true` et le nombre de tentatives
+encore actives dans `active_attempts`.
+
+Meloetta suspend les nouveaux lancements et les relances. Les agents terminent
+leur tour en cours. Les contrôles d’inactivité et d’éligibilité des tickets
+continuent à s’appliquer. Quand la dernière tentative se termine, Meloetta
+sauvegarde l’état de reprise et d’observabilité puis quitte avec le code `0`.
+Les relances en attente et les suivis de CI reprennent au prochain démarrage.
+
+Les journaux signalent la demande et la fin avec `drain_requested` et
+`drain_completed`. Le champ `draining` est également disponible dans l’état
+HTTP et le flux SSE. Une demande répétée laisse le drain en cours se poursuivre.
+`SIGTERM` et `SIGINT` déclenchent toujours l’arrêt immédiat et la sauvegarde
+des tentatives interrompues, y compris pendant le drain.
+
 ### Dépendances d’issues GitHub
 
 Meloetta lit les dépendances natives « bloquée par » des issues actives qui

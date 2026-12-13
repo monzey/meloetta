@@ -3,14 +3,15 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use futures_util::StreamExt;
 use meloetta::{
     adapters::{antigravity::Antigravity, claude::Claude, codex::Codex},
     agent::{
         Agent, CiObservation, CiStatus, MergeConflict, Outcome, ReadyReview, ReviewCheck,
         ReviewObservation, ReviewOutcome, ReviewTarget, Run, SecretRedactor, SessionEvent,
-        TokenUsage,
+        TokenUsage, TurnDecision,
     },
-    orchestrator::{NotificationEvent, NotificationKind, Notifier, Orchestrator},
+    orchestrator::{DrainHandle, NotificationEvent, NotificationKind, Notifier, Orchestrator},
     tracker::{Blocker, Routing, Ticket, Tracker, normalized},
     workflow::{
         AgentKind, AntigravitySettings, ClaudeSettings, CodexSettings, HooksSettings, Workflow,
@@ -302,6 +303,7 @@ struct Fixture {
     tracker: FakeTracker,
     launches: mpsc::UnboundedReceiver<Launch>,
     shutdown: watch::Sender<bool>,
+    drain: DrainHandle,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -447,6 +449,7 @@ impl Fixture {
         runner: Orchestrator<FakeTracker, FakeAgent>,
     ) -> Self {
         let (shutdown, receiver) = watch::channel(false);
+        let drain = runner.drain_handle();
         let task = tokio::spawn(runner.run(receiver));
         Self {
             _temp: temp,
@@ -454,6 +457,7 @@ impl Fixture {
             tracker,
             launches,
             shutdown,
+            drain,
             task,
         }
     }
@@ -712,6 +716,235 @@ async fn dashboard_json(router: &Router, path: &str) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
 
+async fn request_drain(
+    router: &Router,
+    method: &str,
+    origin: &str,
+    body: &str,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri("/api/v1/drain")
+                .header("host", "127.0.0.1:8000")
+                .header("origin", origin)
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_at_idle_exits_without_waiting_for_a_poll() {
+    let fixture = Fixture::new(vec![]);
+    step(0).await;
+    let reads = fixture.tracker.0.lock().unwrap().reads;
+    fixture.drain.request();
+    fixture.drain.request();
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.tracker.0.lock().unwrap().reads, reads);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_finishes_active_turns_and_preserves_due_retries() {
+    let (mut fixture, router) = Fixture::concurrent(
+        vec![ticket("retry", 1), ticket("a", 2), ticket("b", 3)],
+        "  max_concurrent_agents: 2",
+    );
+    let mut active = Vec::new();
+    for _ in 0..2 {
+        let launch = fixture.launch().await;
+        if launch.run.ticket.id == "retry" {
+            launch.finish.send(Outcome::Completed).unwrap();
+        } else {
+            active.push(launch);
+        }
+    }
+    step(100).await;
+    active.push(fixture.launch().await);
+    {
+        let mut tracker = fixture.tracker.0.lock().unwrap();
+        tracker.tickets.push(ticket("new", 4));
+    }
+    fixture.drain.request();
+    step(0).await;
+    assert_eq!(
+        dashboard_json(&router, "/api/v1/state").await["draining"],
+        true
+    );
+    let first = active.pop().unwrap();
+    let (reply, result) = oneshot::channel();
+    first
+        .events
+        .send(SessionEvent::TurnCompleted {
+            key: first.run.key,
+            reply,
+        })
+        .unwrap();
+    assert_eq!(result.await.unwrap(), Ok(TurnDecision::Finish));
+    assert!(!*first.stop.borrow());
+    first.finish.send(Outcome::Completed).unwrap();
+    step(2000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    let last = active.pop().unwrap();
+    assert!(!*last.stop.borrow());
+    assert!(!fixture.task.is_finished());
+    last.finish.send(Outcome::Completed).unwrap();
+    let recovery = fixture.recovery_file();
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(recovery).unwrap()).unwrap();
+    let retries = saved["retries"].as_array().unwrap();
+    assert_eq!(retries.len(), 3);
+    assert!(
+        retries
+            .iter()
+            .any(|entry| entry["ticket"]["id"] == "retry" && entry["reason"] == "continuation")
+    );
+    let state = dashboard_json(&router, "/api/v1/state").await;
+    assert_eq!(state["counts"]["running"], 0);
+    assert_eq!(state["counts"]["retrying"], 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_shutdown_interrupts_a_drain_and_persists_recovery() {
+    let mut fixture = Fixture::new(vec![ticket("first", 1)]);
+    let mut launch = fixture.launch().await;
+    fixture.drain.request();
+    step(0).await;
+    assert!(!*launch.stop.borrow());
+    fixture.shutdown.send(true).unwrap();
+    launch.stop.wait_for(|requested| *requested).await.unwrap();
+    launch.finish.send(Outcome::Cancelled).unwrap();
+    let recovery = fixture.recovery_file();
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(recovery).unwrap()).unwrap();
+    assert_eq!(saved["retries"][0]["ticket"]["id"], "first");
+    assert_eq!(saved["retries"][0]["reason"], "attempt_interrupted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_still_stops_stalled_and_withdrawn_attempts() {
+    for stalled in [true, false] {
+        let mut fixture =
+            Fixture::with_stall_timeout(vec![ticket("first", 1)], stalled.then_some(200));
+        let mut launch = fixture.launch().await;
+        fixture.drain.request();
+        if !stalled {
+            fixture.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+        }
+        step(300).await;
+        timeout(
+            Duration::from_secs(1),
+            launch.stop.wait_for(|requested| *requested),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        launch.finish.send(Outcome::Cancelled).unwrap();
+        let recovery = fixture.recovery_file();
+        timeout(Duration::from_secs(2), fixture.task)
+            .await
+            .unwrap()
+            .unwrap();
+        if stalled {
+            let saved: Value = serde_json::from_slice(&std::fs::read(recovery).unwrap()).unwrap();
+            assert_eq!(saved["retries"][0]["reason"], "agent_stalled");
+        } else {
+            assert!(!launch.run.cwd.exists());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_drain_applies_method_origin_and_body_checks_and_accepts_at_idle() {
+    let (fixture, router) = Fixture::concurrent(vec![], "  max_concurrent_agents: 1");
+    let local = "http://127.0.0.1:8000";
+    for (method, origin, body, expected) in [
+        ("GET", local, "", 405),
+        ("OPTIONS", local, "", 405),
+        ("POST", "http://127.0.0.1:9000", "", 403),
+        ("POST", "https://example.test", "", 403),
+        ("POST", local, "[]", 400),
+        ("POST", local, "{", 400),
+        ("POST", local, r#"{"force":true}"#, 400),
+    ] {
+        let response = request_drain(&router, method, origin, body).await;
+        assert_eq!(response.status(), expected);
+        if expected == 405 {
+            assert_eq!(response.headers()["allow"], "POST");
+        }
+    }
+    let huge = " ".repeat(1025);
+    assert_eq!(
+        request_drain(&router, "POST", local, &huge).await.status(),
+        400
+    );
+    assert_eq!(
+        dashboard_json(&router, "/api/v1/state").await["draining"],
+        false
+    );
+    let response = request_drain(&router, "POST", local, "").await;
+    assert_eq!(response.status(), 202);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body, json!({"draining": true, "active_attempts": 0}));
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_drain_reports_active_count_and_streams_the_transition() {
+    let (mut fixture, router) =
+        Fixture::concurrent(vec![ticket("first", 1)], "  max_concurrent_agents: 1");
+    let launch = fixture.launch().await;
+    step(0).await;
+    let mut stream = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let initial = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&initial).contains(r#""draining":false"#));
+
+    for body in ["{}", ""] {
+        let response = request_drain(&router, "POST", "http://127.0.0.1:8000", body).await;
+        assert_eq!(response.status(), 202);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"draining": true, "active_attempts": 1}));
+    }
+    let updated = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&updated).contains(r#""draining":true"#));
+    assert!(!*launch.stop.borrow());
+    launch.finish.send(Outcome::Completed).unwrap();
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 const CI_RUN: &str = "https://github.com/test/project/actions/runs/50";
 
 fn review_target() -> ReviewTarget {
@@ -797,6 +1030,45 @@ async fn track_published(launch: Launch) {
         .send(Outcome::Transient("review_handoff_pending"))
         .unwrap();
     step(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_preserves_a_ci_followup_that_becomes_due() {
+    let (mut fixture, dashboard, checks) = review_fixture(
+        vec![ticket("first", 1), ticket("second", 2)],
+        [review_check(ReviewOutcome::Waiting, None)],
+    );
+    track_published(fixture.launch().await).await;
+    step(100).await;
+    let active = fixture.launch().await;
+    fixture.drain.request();
+    step(30_000).await;
+    assert_eq!(checks.lock().unwrap().len(), 1);
+    active.finish.send(Outcome::Completed).unwrap();
+    timeout(Duration::from_millis(10), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "ci_waiting");
+    let recovery = fixture
+        ._temp
+        .path()
+        .join("workspaces")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".meloetta-recovery-")
+        })
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(recovery).unwrap()).unwrap();
+    assert!(saved["retries"].as_array().unwrap().iter().any(|entry| {
+        entry["ticket"]["id"] == "first" && entry["review"]["target"]["commit"] == "a".repeat(40)
+    }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -7076,9 +7348,8 @@ async fn notifications_hot_reload_applies_valid_changes_and_retains_last_good_on
     let (temp, workspaces, _) = workspace_fixture(100, 1);
     let path = temp.path().join("WORKFLOW.md");
     let base_config = std::fs::read_to_string(&path).unwrap();
-    let with_events = |section: &str| {
-        base_config.replacen("\n---\n", &format!("\n{section}---\n"), 1)
-    };
+    let with_events =
+        |section: &str| base_config.replacen("\n---\n", &format!("\n{section}---\n"), 1);
     std::fs::write(
         &path,
         with_events(

@@ -1,6 +1,8 @@
 use meloetta::{
     adapters::{codex::Codex, github::publish::Publisher},
-    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage, TurnDecision,
+    },
     orchestrator::Orchestrator,
     tracker::{Routing, Ticket, Tracker},
     workflow::CodexSettings,
@@ -105,7 +107,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
         let Some(SessionEvent::TurnCompleted { key: 4, reply }) = received.recv().await else {
             panic!("missing tracker refresh request");
         };
-        reply.send(Ok(())).unwrap();
+        reply.send(Ok(TurnDecision::Continue)).unwrap();
     });
     assert_eq!(result, Outcome::Completed);
     assert_eq!(
@@ -143,6 +145,51 @@ async fn returns_transient_timeout_and_terminates_process() {
         )
         .await;
     assert_eq!(result, Outcome::Transient("agent_request_timeout"));
+}
+
+#[tokio::test]
+async fn finishes_the_session_after_the_current_turn_when_continuation_is_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let agent = Codex::new(
+        CodexSettings {
+            command: format!("bash '{script}'"),
+            ..CodexSettings::default()
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    );
+    let (_stop, receiver) = watch::channel(false);
+    let (events, mut received) = mpsc::unbounded_channel();
+    let attempt = agent.run(
+        Run {
+            key: 4,
+            cwd: dir.path().to_path_buf(),
+            prompt: "fixture prompt".into(),
+            max_turns: 3,
+            agent_kind: meloetta::workflow::AgentKind::Codex,
+            ticket: Default::default(),
+            secrets: Default::default(),
+        },
+        receiver,
+        events,
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(attempt, async {
+            while let Some(event) = received.recv().await {
+                if let SessionEvent::TurnCompleted { reply, .. } = event {
+                    reply.send(Ok(TurnDecision::Finish)).unwrap();
+                }
+            }
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Outcome::Completed);
+    let requests = std::fs::read_to_string(dir.path().join("fixture-turn-requests")).unwrap();
+    assert_eq!(requests.lines().count(), 1);
 }
 
 #[tokio::test]
@@ -294,7 +341,9 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
                         summaries.push(summary);
                     }
                 }
-                SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+                SessionEvent::TurnCompleted { reply, .. } => {
+                    reply.send(Ok(TurnDecision::Continue)).unwrap()
+                }
                 _ => {}
             }
         }
@@ -384,7 +433,7 @@ async fn run_recorded_codex(
     let (result, ()) = tokio::join!(attempt, async {
         while let Some(event) = received.recv().await {
             if let SessionEvent::TurnCompleted { reply, .. } = event {
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(TurnDecision::Continue));
             }
         }
     });
