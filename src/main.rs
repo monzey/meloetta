@@ -300,10 +300,7 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
     .filter_map(|name| std::env::var(name).ok())
     .collect();
     if let Some(ntfy) = &resolved_ntfy {
-        extra_secrets.push(ntfy.url.clone());
-        if let Some(token) = &ntfy.token {
-            extra_secrets.push(token.clone());
-        }
+        extra_secrets.extend(NtfyNotifier::secret_values(ntfy));
     }
     let notifier: Option<Arc<dyn Notifier>> = resolved_ntfy
         .map(|ntfy| NtfyNotifier::new(ntfy).map(|notifier| Arc::new(notifier) as Arc<dyn Notifier>))

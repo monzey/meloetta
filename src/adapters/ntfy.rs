@@ -45,22 +45,7 @@ impl NtfyNotifier {
             .build()
             .map_err(|_| "cannot initialize ntfy HTTP client".to_string())?;
 
-        let mut redactions = vec![settings.url.clone(), parsed.as_str().to_owned()];
-        let mut without_query = parsed.clone();
-        without_query.set_query(None);
-        without_query.set_fragment(None);
-        redactions.push(without_query.as_str().to_owned());
-        if !parsed.username().is_empty() {
-            redactions.push(parsed.username().to_owned());
-        }
-        if let Some(password) = parsed.password()
-            && !password.is_empty()
-        {
-            redactions.push(password.to_owned());
-        }
-        if let Some(token) = &settings.token {
-            redactions.push(token.clone());
-        }
+        let redactions = Self::secret_values(&settings);
 
         Ok(Self {
             client,
@@ -70,6 +55,29 @@ impl NtfyNotifier {
             timeout: settings.timeout,
             secrets: SecretRedactor::new(redactions),
         })
+    }
+
+    pub fn secret_values(settings: &ResolvedNtfySettings) -> Vec<String> {
+        let mut redactions = vec![settings.url.clone()];
+        if let Ok(parsed) = Url::parse(&settings.url) {
+            redactions.push(parsed.as_str().to_owned());
+            let mut without_query = parsed.clone();
+            without_query.set_query(None);
+            without_query.set_fragment(None);
+            redactions.push(without_query.as_str().to_owned());
+            if !parsed.username().is_empty() {
+                redactions.push(parsed.username().to_owned());
+            }
+            if let Some(password) = parsed.password()
+                && !password.is_empty()
+            {
+                redactions.push(password.to_owned());
+            }
+        }
+        if let Some(token) = &settings.token {
+            redactions.push(token.clone());
+        }
+        redactions
     }
 
     pub fn prepare(event: &NotificationEvent) -> PreparedNotification {

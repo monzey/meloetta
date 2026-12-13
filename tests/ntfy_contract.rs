@@ -188,13 +188,22 @@ fn ntfy_subscribes_only_to_configured_events() {
 
 #[test]
 fn ntfy_diagnostics_redact_token_embedded_credentials_and_full_topic_url() {
-    let notifier = NtfyNotifier::new(ResolvedNtfySettings {
+    let settings = ResolvedNtfySettings {
         url: "https://alice:topsecretpw@ntfy.example/meloetta-private-topic?priority=high".into(),
         token: Some("tk_ntfy_secret_42".into()),
         events: vec![NotificationKind::PrPublished],
         timeout: Duration::from_secs(5),
-    })
-    .unwrap();
+    };
+    let secret_values = NtfyNotifier::secret_values(&settings);
+    assert!(secret_values.iter().any(|value| value == "alice"));
+    assert!(secret_values.iter().any(|value| value == "topsecretpw"));
+    assert!(secret_values.iter().any(|value| value == "tk_ntfy_secret_42"));
+    assert!(
+        secret_values
+            .iter()
+            .any(|value| value == "https://alice:topsecretpw@ntfy.example/meloetta-private-topic")
+    );
+    let notifier = NtfyNotifier::new(settings).unwrap();
 
     let raw_reqwest_like = "error sending request for url (https://alice:topsecretpw@ntfy.example/meloetta-private-topic?priority=high): tcp connect failed with Authorization: Bearer tk_ntfy_secret_42 and mirror https://ntfy.example/meloetta-private-topic";
     let sanitized = notifier.sanitize_error(raw_reqwest_like);

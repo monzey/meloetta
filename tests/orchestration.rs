@@ -7002,6 +7002,8 @@ async fn notifications_hot_reload_applies_valid_changes_and_retains_last_good_on
     fixture.replace_workflow(&with_events(
         "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: 0\n",
     ));
+    // Trigger a poll tick so the orchestrator actually attempts and rejects the invalid reload
+    step(100).await;
     r3.finish
         .send(Outcome::Permanent("after_invalid_reload"))
         .unwrap();

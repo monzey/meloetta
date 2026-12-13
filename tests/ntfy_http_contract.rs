@@ -135,7 +135,12 @@ async fn ntfy_delivers_headers_bearer_auth_and_body_over_http() {
         requests[1].title.as_deref(),
         Some("GH-50 — PR prête pour revue")
     );
+    assert_eq!(
+        requests[1].click.as_deref(),
+        Some("https://github.com/monzey/meloetta/pull/150")
+    );
     assert!(requests[1].authorization.is_none());
+    assert!(requests[1].body.contains("deadbee"));
 
     server.abort();
 }
@@ -170,14 +175,14 @@ async fn ntfy_http_status_timeout_and_connection_errors_redact_topic_url_and_tok
     let (slow_url, _captured, slow_server) = spawn_ntfy_server(
         "/secret-topic-timeout",
         StatusCode::OK,
-        Duration::from_secs(2),
+        Duration::from_secs(5),
     )
     .await;
     let slow_notifier = NtfyNotifier::new(ResolvedNtfySettings {
         url: slow_url.clone(),
         token: Some("tk_secret_timeout".into()),
         events: vec![NotificationKind::PrPublished],
-        timeout: Duration::from_millis(80),
+        timeout: Duration::from_millis(150),
     })
     .unwrap();
     let error = slow_notifier
