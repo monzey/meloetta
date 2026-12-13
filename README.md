@@ -270,17 +270,34 @@ antigravity:
   executable: agy
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
+  # mode: auto
+  # model: gemini-3.1-pro-high
 ```
 
 `agent.kind` accepte `codex`, `antigravity`, `grok` et `claude`. Sa valeur par défaut est
 `codex`. L’exécutable Antigravity accepte un nom sur le `PATH` ou un chemin
-absolu. Les valeurs Antigravity de l’exemple sont les défauts. Le délai
-d’inactivité peut être désactivé avec une valeur négative ou nulle. Un
-rechargement valide applique le choix du moteur aux futures tentatives.
+absolu. Les valeurs non commentées sont les défauts. Le délai d’inactivité peut
+être désactivé avec une valeur négative ou nulle. Un rechargement valide applique
+le choix du moteur, du mode et du modèle aux futures tentatives.
+
+- `antigravity.mode` accepte `accept-edits` et `auto`. La valeur explicite est
+  transmise via `--mode` et prime sur le réglage local `agentMode`. Si le champ
+  est omis, la CLI choisit le mode selon ses réglages et ses valeurs par défaut,
+  ce qui permet notamment d’utiliser le mode local `default`.
+  [Permissions en mode headless](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode)
+- `auto` exige le sandbox terminal et un compte éligible. Il est disponible à
+  partir d’Antigravity CLI 1.3.5 sur Linux et macOS et de la version 1.4.4 sur
+  Windows. Les comptes Gemini Enterprise en sont exclus. Si `auto` est
+  indisponible, la CLI utilise le mode `default`.
+  [Modes d’exécution](https://antigravity.google/docs/cli/modes/)
+- `antigravity.model` accepte une chaîne non vide, transmise via `--model`.
+  Si le champ est omis, la CLI choisit le modèle. Utilise `agy models` pour
+  lister les modèles disponibles.
+  [Options de la CLI](https://antigravity.google/docs/cli/reference/#command-line-flags)
 
 Antigravity traite un prompt rendu par tentative dans le répertoire du ticket.
-La CLI applique ses [permissions locales](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode).
-Les actions nécessitant une approbation peuvent être refusées en mode headless.
+La CLI applique ses règles de permissions locales. Les actions nécessitant une
+approbation peuvent être refusées en mode headless.
 Le tableau de bord affiche l’activité, les motifs d’échec, la durée de la
 tentative et les compteurs de tokens transmis par Antigravity. Les jetons GitHub
 du service restent dans Meloetta.
