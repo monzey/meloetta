@@ -1493,6 +1493,23 @@ Runtime accounting:
   or cancellation/termination).
 - Continuous background ticking of runtime totals is not REQUIRED.
 
+Meloetta restores cumulative token counts and ended-session runtime by agent
+from a private, versioned JSON snapshot under `workspace.root`. Global totals
+are derived from those counters. The snapshot also records the 50 most recent
+distinct ticket results with their last event and latest observed review and CI
+status. Collection runs with or without the HTTP dashboard.
+
+The canonical workflow path and tracker repository identify the snapshot.
+Meloetta writes it using a temporary file, file synchronization, atomic rename
+and directory synchronization. It stores filtered ticket metadata and
+structured results. Credentials, environment variables, free-form diagnostics,
+agent output and command logs stay outside the snapshot.
+
+An absent, unreadable, corrupt, incompatible or out-of-scope snapshot produces
+an `observability_read_failed` warning and an empty observability state. Write
+failures produce an `observability_write_failed` warning. The separate
+orchestration recovery described in Section 8.4 proceeds independently.
+
 Rate-limit tracking:
 
 - Track the latest rate-limit payload seen in any agent update.
@@ -2310,6 +2327,8 @@ Use the same validation profiles as Section 17:
   host-side configured adapter auth without passing tracker secrets to the child.
 - Meloetta persists retry deadlines, quota suspensions, and attempt recovery context across process
   restarts as described in Section 8.4.
+- Meloetta restores cumulative agent metrics and up to 50 recent ticket results
+  from a separate observability snapshot as described in Section 13.5.
 - TODO: Make observability settings configurable in workflow front matter without prescribing UI
   implementation details.
 - TODO: Extract common semantic helper tools only after multiple adapters demonstrate real

@@ -2652,12 +2652,15 @@ async fn local_handoff_survives_restart(kind: AgentKind, name: &str) {
     task.await.unwrap();
     tracker.0.lock().unwrap().tickets.truncate(1);
 
-    let (task, shutdown, mut launches, _) = start();
+    let (task, shutdown, mut launches, router) = start();
     step(5000).await;
     assert!(matches!(
         launches.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+    let detail = dashboard_json(&router, &format!("/api/v1/{issue}")).await;
+    assert_eq!(detail["last_result"]["event"], "local_handoff");
+    assert!(detail["git"].is_object());
     std::fs::remove_file(copy.join(".git/meloetta-local-handoff")).unwrap();
     step(100).await;
     let resumed = wait_for_launch(&mut launches).await;
@@ -3415,12 +3418,16 @@ async fn workspace_base_failure_retries_after_backoff_without_starting_hooks_or_
             .unwrap()
             .contains("fake-sensitive-fetch-error")
     );
-    let remaining = std::fs::read_dir(copy.parent().unwrap())
+    let mut remaining = std::fs::read_dir(copy.parent().unwrap())
         .unwrap()
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(remaining, [fixture.recovery_file()]);
+    remaining.sort();
+    assert_eq!(
+        remaining,
+        [observability_file(&fixture), fixture.recovery_file()]
+    );
     assert!(!marker.exists());
     assert!(fixture.launches.try_recv().is_err());
     assert_eq!(base.0.load(Ordering::SeqCst), 1);
@@ -5932,5 +5939,301 @@ async fn dashboard_exposes_rate_limits_session_id_and_tracker_state() {
     assert!(*launch.stop.borrow());
 
     launch.finish.send(Outcome::Cancelled).unwrap();
+    fixture.stop().await;
+}
+
+// The first run deliberately has no dashboard subscriber.
+#[tokio::test(start_paused = true)]
+async fn observability_restores_headless_results_and_accumulates_across_agents() {
+    let mut issue = ticket("first-result", 1);
+    issue.title = "Titre du ticket GITHUB_TOKEN=fixture-title-secret".into();
+    issue.url = Some("https://example.test/issues/1?access_token=fixture-issue-secret".into());
+    let mut fixture = Fixture::new(vec![issue]);
+    let first = fixture.launch().await;
+    first
+        .events
+        .send(SessionEvent::Metrics {
+            key: first.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(11),
+                output_tokens: Some(4),
+                total_tokens: Some(15),
+            },
+            rate_limits: Some(
+                json!({"raw":"fixture-rate-limit-secret"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        })
+        .unwrap();
+    first
+        .events
+        .send(SessionEvent::ReviewObserved {
+            key: first.run.key,
+            observation: ReviewObservation {
+                pull_url: "https://example.test/pull/42?token=fixture-pull-secret".into(),
+                commit: "a".repeat(40),
+                awaiting_review: true,
+                ci: Some(CiObservation {
+                    status: CiStatus::Failed,
+                    observed_at: time::OffsetDateTime::now_utc(),
+                    run_url: Some("https://example.test/actions/runs/99#fixture-ci-secret".into()),
+                }),
+            },
+        })
+        .unwrap();
+    step(250).await;
+    first
+        .finish
+        .send(Outcome::Permanent("fixture-result-secret"))
+        .unwrap();
+    step(0).await;
+    fixture.tracker.0.lock().unwrap().tickets.clear();
+    fixture.task.abort();
+
+    let (mut fixture, dashboard) = fixture
+        .reboot(
+            |workflow| workflow.settings.agent.kind = AgentKind::Grok,
+            None,
+        )
+        .await;
+    step(0).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["metrics_by_agent"]["codex"], state["agent_totals"]);
+    assert_eq!(state["agent_totals"]["input_tokens"], 11);
+    assert_eq!(state["agent_totals"]["output_tokens"], 4);
+    assert_eq!(state["agent_totals"]["total_tokens"], 15);
+    assert!(state["agent_totals"]["seconds_running"].as_f64().unwrap() >= 0.25);
+    assert_eq!(state["rate_limits"], Value::Null);
+    let restored = &state["issues"][0];
+    assert_eq!(restored["issue_id"], "first-result");
+    assert_eq!(restored["issue_identifier"], "first-result");
+    assert_eq!(
+        restored["issue_title"],
+        "Titre du ticket GITHUB_TOKEN=[REDACTED]"
+    );
+    assert_eq!(restored["issue_url"], "https://example.test/issues/1");
+    assert_eq!(restored["last_event"]["event"], "failed");
+    assert_eq!(restored["last_result"]["event"], "failed");
+    assert_eq!(restored["last_result"]["reason"], Value::Null);
+    assert_eq!(
+        restored["review"]["pull_url"],
+        "https://example.test/pull/42"
+    );
+    assert_eq!(restored["review"]["ci"]["status"], "failed");
+    assert_eq!(
+        restored["review"]["ci"]["run_url"],
+        "https://example.test/actions/runs/99"
+    );
+    assert_eq!(
+        dashboard_json(&dashboard, "/api/v1/first-result").await["last_result"],
+        restored["last_result"],
+    );
+    let snapshot = std::fs::read_to_string(observability_file(&fixture)).unwrap();
+    assert!(!snapshot.contains("-secret"), "{snapshot}");
+
+    fixture.tracker.0.lock().unwrap().tickets = vec![ticket("second-result", 1)];
+    step(100).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.agent_kind, AgentKind::Grok);
+    second
+        .events
+        .send(SessionEvent::Metrics {
+            key: second.run.key,
+            usage: TokenUsage {
+                input_tokens: Some(7),
+                output_tokens: Some(2),
+                total_tokens: Some(9),
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    step(300).await;
+    second.finish.send(Outcome::Completed).unwrap();
+    step(0).await;
+    fixture.tracker.0.lock().unwrap().tickets.clear();
+    let before = dashboard_json(&dashboard, "/api/v1/state").await;
+    let (fixture, dashboard) = fixture.reboot(|_| {}, None).await;
+    step(0).await;
+    let after = dashboard_json(&dashboard, "/api/v1/state").await;
+    for field in ["agent_totals", "metrics_by_agent"] {
+        assert_eq!(before[field], after[field]);
+    }
+    assert_eq!(after["agent_totals"]["input_tokens"], 18);
+    assert_eq!(after["agent_totals"]["output_tokens"], 6);
+    assert_eq!(after["agent_totals"]["total_tokens"], 24);
+    assert!(after["agent_totals"]["seconds_running"].as_f64().unwrap() >= 0.55);
+    assert_eq!(after["issues"].as_array().unwrap().len(), 2);
+    fixture.stop().await;
+}
+
+fn observability_file(fixture: &Fixture) -> PathBuf {
+    std::fs::read_dir(fixture.recovery_file().parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".meloetta-observability-")
+        })
+        .expect("observability snapshot")
+}
+
+#[tokio::test(start_paused = true)]
+async fn observability_failures_do_not_prevent_restoring_retry_and_quota() {
+    let capture = capture_logs();
+    let mut fixture = Fixture::new(vec![ticket("retry-observability", 1)]);
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::Transient("fixture_retry"))
+        .unwrap();
+    step(0).await;
+    edit_recovery(&fixture, |state| {
+        state["quotas"] = json!([{
+            "agent": "codex",
+            "due_at": (time::OffsetDateTime::now_utc() + time::Duration::minutes(1))
+                .format(&time::format_description::well_known::Rfc3339).unwrap(),
+        }]);
+    });
+    let path = observability_file(&fixture);
+    let valid: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for reason in [
+        "missing",
+        "unreadable",
+        "invalid_json",
+        "unsupported_version",
+        "scope_mismatch",
+    ] {
+        match reason {
+            "missing" => {}
+            "unreadable" => std::os::unix::fs::symlink(fixture.recovery_file(), &path).unwrap(),
+            "invalid_json" => std::fs::write(&path, b"{").unwrap(),
+            _ => {
+                let mut invalid = valid.clone();
+                if reason == "unsupported_version" {
+                    invalid["version"] = json!(999);
+                } else {
+                    invalid["scope"] = json!("another-scope");
+                }
+                std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            }
+        }
+        let (restarted, dashboard) = fixture.reboot(|_| {}, None).await;
+        step(0).await;
+        let state = dashboard_json(&dashboard, "/api/v1/state").await;
+        assert_eq!(
+            state["retrying"][0]["issue_id"], "retry-observability",
+            "{reason}"
+        );
+        assert_eq!(state["retrying"][0]["reason"], "fixture_retry", "{reason}");
+        assert_eq!(state["agent_totals"]["total_tokens"], 0, "{reason}");
+        assert_eq!(state["issues"][0]["last_result"], Value::Null, "{reason}");
+        let recovery: Value =
+            serde_json::from_slice(&std::fs::read(restarted.recovery_file()).unwrap()).unwrap();
+        assert_eq!(recovery["quotas"][0]["agent"], "codex", "{reason}");
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.lines().any(|line| {
+                line.contains("observability_read_failed")
+                    && line.contains(path.to_str().unwrap())
+                    && line.contains(reason)
+                    && line.contains("WARN")
+            }),
+            "{reason}"
+        );
+        if reason != "missing" {
+            std::fs::remove_file(&path).unwrap();
+        }
+        fixture = restarted;
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn observability_reload_isolates_repositories_with_the_same_workflow_and_root() {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first-project", 1), ticket("old-run", 2)];
+    let original = tracker.clone();
+    let (sender, launches) = mpsc::unbounded_channel();
+    let mut runner = Orchestrator::from_workflow(path, move |workflow| {
+        let settings = &workflow.settings;
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| error.to_string())?;
+        let tracker = if settings.tracker.provider.repository == "test/project" {
+            original.clone()
+        } else {
+            FakeTracker::default()
+        };
+        Ok((
+            workspaces,
+            tracker,
+            FakeAgent {
+                launches: sender.clone(),
+                announce_session: false,
+                review: None,
+            },
+        ))
+    })
+    .unwrap();
+    let dashboard = runner.enable_dashboard().router();
+    let mut fixture = Fixture::spawn(temp, workspaces, tracker, launches, runner);
+    let first = fixture.launch().await;
+    first
+        .events
+        .send(SessionEvent::Metrics {
+            key: first.run.key,
+            usage: TokenUsage {
+                total_tokens: Some(23),
+                ..TokenUsage::default()
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    first.finish.send(Outcome::Permanent("done")).unwrap();
+    step(100).await;
+    let old_run = fixture.launch().await;
+    assert_eq!(old_run.run.ticket.id, "old-run");
+
+    fixture.replace_workflow(&config.replace("test/project", "test/other"));
+    step(100).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["issues"], json!([]));
+    assert_eq!(state["agent_totals"]["total_tokens"], 0);
+
+    old_run
+        .events
+        .send(SessionEvent::Metrics {
+            key: old_run.run.key,
+            usage: TokenUsage {
+                total_tokens: Some(42),
+                ..TokenUsage::default()
+            },
+            rate_limits: None,
+        })
+        .unwrap();
+    old_run
+        .finish
+        .send(Outcome::Permanent("old_run_finished"))
+        .unwrap();
+    step(0).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["issues"], json!([]));
+    assert_eq!(state["agent_totals"]["total_tokens"], 0);
+    assert_eq!(state["agent_totals"]["seconds_running"], 0.0);
+
+    fixture.tracker.0.lock().unwrap().tickets.clear();
+    fixture.replace_workflow(&config);
+    step(100).await;
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["issues"][0]["issue_id"], "first-project");
+    assert_eq!(state["agent_totals"]["total_tokens"], 23);
     fixture.stop().await;
 }

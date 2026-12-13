@@ -1,4 +1,4 @@
-use super::{Cooldown, Resume, Retry, RetryContext, ReviewRecovery, ReviewWait};
+use super::{Cooldown, Resume, Retry, RetryContext, ReviewRecovery, ReviewWait, snapshot};
 use crate::{
     tracker::{Ticket, parse_date},
     workflow::{AgentKind, GitHubPublishSettings},
@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, BufReader, BufWriter, Write},
+    fs::OpenOptions,
+    io::{self, BufReader},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -110,21 +110,13 @@ impl State {
             state: &'a State,
         }
 
-        let root = path.parent().expect("recovery file in workspace root");
-        let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-        let mut writer = BufWriter::new(temporary.as_file_mut());
-        serde_json::to_writer(
-            &mut writer,
+        snapshot::write(
+            path,
             &Snapshot {
                 version: VERSION,
                 state: self,
             },
-        )?;
-        writer.flush()?;
-        drop(writer);
-        temporary.as_file().sync_all()?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        File::open(root)?.sync_all()
+        )
     }
 }
 
