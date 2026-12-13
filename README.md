@@ -211,9 +211,11 @@ avec les droits du compte du service.
 
 Renseigne `tracker.provider.token` par une référence `$VAR`. Le service résout
 cette variable et conserve le jeton de lecture ainsi que
-`MELOETTA_GITHUB_PUBLISH_TOKEN` côté hôte. Les quatre agents reçoivent un
-environnement filtré. Les hooks héritent de l’environnement du service avec
-ces deux variables de jetons retirées. Garde les jetons hors du dépôt, des
+`MELOETTA_GITHUB_PUBLISH_TOKEN` et les variables `$VAR` déclarées dans
+`notifications` côté hôte. Les quatre agents reçoivent un
+environnement filtré dont ces variables sensibles sont explicitement exclues.
+Les hooks héritent de l’environnement du service avec
+ces variables de jetons et de notification retirées. Garde les jetons hors du dépôt, des
 fichiers lus au démarrage des shells et des magasins d’identifiants
 accessibles aux agents. Les outils GitHub utilisent le jeton côté hôte dans
 le [périmètre du ticket](docs/github-adapter-profile.md#outils-natifs).
@@ -284,7 +286,7 @@ active et suspend les nouveaux départs jusqu’à correction.
   configuration cœur tout en conservant la validation stricte de `repository` et
   `token` (`$VAR`). En revanche, les sections gérées par Meloetta (`tracker`,
   `workspace`, `hooks`, `polling`, `agent`, `codex`, `antigravity`, `grok`, `claude`,
-  `github_publish`, `server`) rejettent explicitement les clés inconnues et les
+  `github_publish`, `notifications`, `server`) rejettent explicitement les clés inconnues et les
   valeurs invalides ou mal typées.
 - **Choix d’implémentation et durcissements conservés (`SPEC.md` §5.2, §5.3.1, §5.3.3, §15.5)** :
   - le front matter YAML délimité par `---` est obligatoire (pas de démarrage sur
@@ -870,6 +872,61 @@ Lors d’un blocage définitif sur une issue encore ouverte :
 [Contrat de revue](specs/007-resume-pull-review/contracts/github-review.md) ·
 [Signalement des blocages](specs/GH-70-blocked-issue-reporting/contracts/blocked-reporting.md) ·
 [Commande Antigravity](specs/013-antigravity-publication/contracts/command.md)
+
+## Recevoir des notifications via ntfy
+
+Pour être prévenu lorsque Meloetta tourne en arrière-plan (en local ou sur un
+VPS), ajoute la section top-level optionnelle `notifications` dans `WORKFLOW.md`
+(distincte de `hooks`, qui reste dédiée au cycle de vie des workspaces) :
+
+```yaml
+notifications:
+  ntfy:
+    url: $MELOETTA_NTFY_URL          # URL complète du topic (obligatoire si ntfy activé, $VAR recommandé)
+    token: $MELOETTA_NTFY_TOKEN      # optionnel (envoyé en Authorization: Bearer ...)
+    events: [pr_published, review_ready]  # défaut ; accepte aussi ci_failed, attempt_failed, quota_wait
+    timeout_ms: 10000                # défaut 10000, strictement positif
+```
+
+- **Optionnel et sans outil externe** : sans section `notifications` (ou sans
+  fournisseur activé), aucune notification n’est envoyée et aucun prérequis
+  supplémentaire n’est exigé. L’adaptateur `ntfy` utilise le client HTTP intégré
+  de Meloetta avec les redirections désactivées.
+- **Validation et variables d’environnement** : `url` et `token` résolvent les
+  références `$VAR_NAME` (une variable absente ou vide est traitée comme
+  manquante : erreur de validation pour `url`, absence d’en-tête `Authorization`
+  pour `token`). `url` doit être une URL HTTP(S) valide avec un chemin de topic
+  non vide, `timeout_ms` doit être strictement positif, et seuls les événements
+  connus (`pr_published`, `review_ready`, `ci_failed`, `attempt_failed`,
+  `quota_wait`) sont acceptés.
+- **Événements et déduplication** :
+  - `pr_published` et `review_ready` sont actifs par défaut, avec déduplication
+    indépendante par `(issue_id, commit)` pour chaque type d’événement (un même
+    SHA peut produire `pr_published` puis `review_ready`, un rejeu ne duplique
+    pas, et un nouveau SHA déclenche une nouvelle notification) ;
+  - `ci_failed` (échec définitif d’une vérification CI suivie, lien `Click` vers
+    le run CI si disponible), `attempt_failed` (échec définitif incluant
+    `review_pull_blocked` et `max_failures_reached`, lien `Click` vers l’issue ou
+    la PR) et `quota_wait` (tous les agents configurés suspendus pour quota
+    épuisé avec au moins un ticket en attente, dédupliqué par échéance `due_at`)
+    sont désactivés par défaut et activables dans `events`.
+- **Asynchrone, borné et non bloquant** : les envois s’exécutent en arrière-plan
+  dans une file FIFO bornée (32 notifications en attente ou en vol par défaut).
+  En cas de saturation, les notifications excédentaires sont immédiatement
+  abandonnées sans attendre (`event = "notification_dropped"`). Les erreurs
+  réseau, les statuts HTTP non-2xx et les délais dépassés produisent un
+  avertissement structuré (`event = "notification_failed"`) sans interrompre ni
+  retarder l’orchestration.
+- **Confidentialité et rechargement à chaud** : toutes les variables `$VAR_NAME`
+  déclarées dans `notifications` sont retirées de l’environnement des hooks
+  workspace et des quatre agents (`codex`, `antigravity`, `grok`, `claude`). Le
+  jeton et l’URL complète du topic sont expurgés de tous les diagnostics, y
+  compris lorsque la bibliothèque HTTP inclut l’URL dans son erreur. Les
+  modifications valides dans `WORKFLOW.md` s’appliquent à chaud ; une
+  configuration invalide est rejetée en conservant la dernière configuration
+  valide.
+
+[Contrat des notifications](specs/GH-50-ntfy-notifications/contracts/notifications.md)
 
 ## Publier une version
 

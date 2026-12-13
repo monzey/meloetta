@@ -251,3 +251,52 @@ async fn uses_the_same_sanitized_detail_for_activity_and_the_outcome() {
         )));
     }
 }
+
+#[tokio::test]
+async fn claude_excludes_declared_notification_env_vars() {
+    const TEST: &str = "claude_excludes_declared_notification_env_vars";
+    if std::env::var_os("MELOETTA_CLAUDE_NTFY_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_CLAUDE_NTFY_TEST_CHILD", "1")
+            .env("MELOETTA_NTFY_URL", "https://ntfy.example/secret-topic")
+            .env("MELOETTA_NTFY_TOKEN", "tk_secret_claude_token")
+            .env("SSL_CERT_FILE", "/tmp/secret-cert-as-ntfy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let executable =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check_notification_env.sh");
+    let cwd = tempfile::tempdir().unwrap();
+    let canonical = cwd.path().canonicalize().unwrap();
+    let agent = Claude::new(
+        &ClaudeSettings {
+            executable,
+            ..Default::default()
+        },
+        "LANG",
+    )
+    .unwrap()
+    .with_removed_envs([
+        "MELOETTA_NTFY_URL".into(),
+        "MELOETTA_NTFY_TOKEN".into(),
+        "SSL_CERT_FILE".into(),
+    ]);
+    let run = Run {
+        key: 7,
+        agent_kind: AgentKind::Claude,
+        ticket: Ticket::default(),
+        cwd: canonical.clone(),
+        prompt: "GH-50\n".into(),
+        max_turns: 1,
+        secrets: Default::default(),
+    };
+    let _ = attempt(agent, run).await;
+    assert_eq!(
+        fs::read_to_string(canonical.join("notification_env.txt")).unwrap(),
+        "||"
+    );
+}

@@ -31,6 +31,7 @@ use tokio::{
 pub struct Claude {
     executable: PathBuf,
     tracker_secret: Arc<str>,
+    removed_env: Vec<String>,
     turn_timeout: Duration,
     model: Option<Arc<str>>,
     permission_mode: Option<Arc<str>>,
@@ -48,11 +49,27 @@ impl Claude {
                 )
             })?,
             tracker_secret: tracker_secret.into(),
+            removed_env: Vec::new(),
             turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
             model: settings.model.as_deref().map(Arc::from),
             permission_mode: settings.permission_mode.as_deref().map(Arc::from),
             publisher: None,
         })
+    }
+
+    pub fn with_removed_env(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !name.is_empty() && !self.removed_env.contains(&name) {
+            self.removed_env.push(name);
+        }
+        self
+    }
+
+    pub fn with_removed_envs(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        for name in names {
+            self = self.with_removed_env(name);
+        }
+        self
     }
 
     pub fn with_publisher(mut self, publisher: impl Into<Arc<Publisher>>) -> Self {
@@ -105,6 +122,7 @@ impl Claude {
             "DBUS_SESSION_BUS_ADDRESS",
         ] {
             if name != &*self.tracker_secret
+                && !self.removed_env.iter().any(|secret| secret == name)
                 && let Some(value) = env::var_os(name)
             {
                 command.env(name, value);

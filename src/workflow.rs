@@ -30,7 +30,271 @@ pub struct Settings {
     pub claude: ClaudeSettings,
     pub github_publish: Option<GitHubPublishSettings>,
     #[serde(default)]
+    pub notifications: Option<NotificationsSettings>,
+    #[serde(default)]
     pub server: ServerSettings,
+}
+
+impl Settings {
+    pub fn notification_secret_envs(&self) -> Vec<String> {
+        self.notifications
+            .as_ref()
+            .map_or_else(Vec::new, NotificationsSettings::secret_env_names)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    PrPublished,
+    ReviewReady,
+    CiFailed,
+    AttemptFailed,
+    QuotaWait,
+}
+
+impl NotificationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrPublished => "pr_published",
+            Self::ReviewReady => "review_ready",
+            Self::CiFailed => "ci_failed",
+            Self::AttemptFailed => "attempt_failed",
+            Self::QuotaWait => "quota_wait",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsSettings {
+    pub ntfy: Option<NtfySettings>,
+}
+
+impl NotificationsSettings {
+    pub fn secret_env_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(ntfy) = &self.ntfy {
+            for name in ntfy.declared_env_vars() {
+                if !names.iter().any(|existing: &String| existing == name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NtfySettings {
+    #[serde(deserialize_with = "required_strict_string")]
+    pub url: String,
+    #[serde(default, deserialize_with = "optional_strict_string")]
+    pub token: Option<String>,
+    #[serde(default = "default_notification_events")]
+    pub events: Vec<NotificationKind>,
+    #[serde(default = "default_ntfy_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedNtfySettings {
+    pub url: String,
+    pub token: Option<String>,
+    pub events: Vec<NotificationKind>,
+    pub timeout: Duration,
+}
+
+fn default_notification_events() -> Vec<NotificationKind> {
+    vec![NotificationKind::PrPublished, NotificationKind::ReviewReady]
+}
+
+fn default_ntfy_timeout_ms() -> u64 {
+    10_000
+}
+
+fn required_strict_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(text) => Ok(text),
+        _ => Err(serde::de::Error::custom("expected string")),
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn validate_ntfy_url(raw: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err("notifications.ntfy.url must not contain control characters".into());
+    }
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|_| "notifications.ntfy.url must be a valid HTTP(S) topic URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(|host| host.is_empty())
+        || parsed.path().trim_matches('/').is_empty()
+    {
+        return Err("notifications.ntfy.url must be a valid HTTP(S) topic URL".into());
+    }
+    Ok(())
+}
+
+impl NtfySettings {
+    pub fn declared_env_vars(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for candidate in [Some(self.url.as_str()), self.token.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = candidate.strip_prefix('$')
+                && is_valid_env_var_name(name)
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    pub fn resolve(&self) -> Result<ResolvedNtfySettings, String> {
+        self.resolve_with(|name| env::var(name).ok())
+    }
+
+    pub fn resolve_with<F>(&self, lookup: F) -> Result<ResolvedNtfySettings, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let url = if let Some(name) = self.url.strip_prefix('$') {
+            if !is_valid_env_var_name(name) {
+                return Err(
+                    "notifications.ntfy.url must use a valid $VARIABLE reference or HTTP(S) URL"
+                        .into(),
+                );
+            }
+            let raw = lookup(name)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "notifications.ntfy.url is missing (environment variable ${name} is unset or empty)"
+                    )
+                })?;
+            let trimmed = raw.trim();
+            validate_ntfy_url(trimmed)?;
+            trimmed.to_owned()
+        } else {
+            let trimmed = self.url.trim();
+            validate_ntfy_url(trimmed)?;
+            trimmed.to_owned()
+        };
+
+        let token = match self.token.as_deref() {
+            None => None,
+            Some(raw) => {
+                if let Some(name) = raw.strip_prefix('$') {
+                    if !is_valid_env_var_name(name) {
+                        return Err(
+                            "notifications.ntfy.token must use a valid $VARIABLE reference or nonempty token"
+                                .into(),
+                        );
+                    }
+                    match lookup(name).filter(|value| !value.trim().is_empty()) {
+                        None => None,
+                        Some(resolved) => {
+                            if resolved.chars().any(char::is_control) {
+                                return Err(
+                                    "notifications.ntfy.token must not contain control characters"
+                                        .into(),
+                                );
+                            }
+                            Some(resolved.trim().to_owned())
+                        }
+                    }
+                } else {
+                    if raw.chars().any(char::is_control) {
+                        return Err(
+                            "notifications.ntfy.token must not contain control characters".into(),
+                        );
+                    }
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err("notifications.ntfy.token must be nonempty".into());
+                    }
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
+
+        if self.timeout_ms == 0 {
+            return Err("notifications.ntfy.timeout_ms must be positive".into());
+        }
+
+        Ok(ResolvedNtfySettings {
+            url,
+            token,
+            events: self.events.clone(),
+            timeout: Duration::from_millis(self.timeout_ms),
+        })
+    }
+
+    fn validate(&mut self) -> Result<(), String> {
+        if self.timeout_ms == 0 {
+            return Err("notifications.ntfy.timeout_ms must be positive".into());
+        }
+        if self.url.chars().any(char::is_control) {
+            return Err("notifications.ntfy.url must not contain control characters".into());
+        }
+        let url_trimmed = self.url.trim();
+        if url_trimmed.is_empty() {
+            return Err("notifications.ntfy.url must be nonempty".into());
+        }
+        if let Some(name) = url_trimmed.strip_prefix('$') {
+            if !is_valid_env_var_name(name) {
+                return Err(
+                    "notifications.ntfy.url must use a valid $VARIABLE reference or HTTP(S) URL"
+                        .into(),
+                );
+            }
+        } else {
+            validate_ntfy_url(url_trimmed)?;
+        }
+        self.url = url_trimmed.to_owned();
+
+        if let Some(token) = self.token.as_mut() {
+            if token.chars().any(char::is_control) {
+                return Err("notifications.ntfy.token must not contain control characters".into());
+            }
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                return Err("notifications.ntfy.token must be nonempty".into());
+            }
+            if let Some(name) = trimmed.strip_prefix('$')
+                && !is_valid_env_var_name(name)
+            {
+                return Err(
+                    "notifications.ntfy.token must use a valid $VARIABLE reference or nonempty token"
+                        .into(),
+                );
+            }
+            *token = trimmed.to_owned();
+        }
+
+        let mut deduped = Vec::with_capacity(self.events.len());
+        for kind in &self.events {
+            if !deduped.contains(kind) {
+                deduped.push(*kind);
+            }
+        }
+        self.events = deduped;
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -754,6 +1018,13 @@ impl Workflow {
             return Err("hooks.timeout_ms must be positive".into());
         }
         settings.hooks.normalize();
+        if let Some(ntfy) = settings
+            .notifications
+            .as_mut()
+            .and_then(|notifications| notifications.ntfy.as_mut())
+        {
+            ntfy.validate()?;
+        }
         if settings.agent.max_consecutive_failures == Some(0) {
             return Err("agent.max_consecutive_failures must be positive".into());
         }

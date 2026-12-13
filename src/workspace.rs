@@ -262,6 +262,13 @@ impl Workspaces {
         self
     }
 
+    pub fn with_removed_envs(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        for name in names {
+            self = self.with_removed_env(name);
+        }
+        self
+    }
+
     fn validate_workspace_dir(&self, path: &Path) -> io::Result<()> {
         if !path.is_absolute() || !path.starts_with(&self.root) || path == self.root {
             return Err(failure("workspace path is outside workspace root"));

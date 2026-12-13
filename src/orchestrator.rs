@@ -1,6 +1,12 @@
+mod notifications;
 mod observability;
 mod recovery;
 mod snapshot;
+
+pub use crate::workflow::NotificationKind;
+pub use notifications::{DEFAULT_NOTIFICATION_CAPACITY, NotificationEvent, Notifier};
+
+use self::notifications::NotificationQueue;
 
 use crate::{
     agent::{
@@ -44,6 +50,7 @@ struct Running<T> {
     publication_started: bool,
     publication_settings: Option<GitHubPublishSettings>,
     review_target: Option<ReviewTarget>,
+    last_publication: Option<(String, String)>,
     scope: String,
     tracker: Arc<T>,
     session: Option<String>,
@@ -209,7 +216,8 @@ impl<T> Running<T> {
     }
 }
 
-type Configure<T, A> = dyn Fn(&Workflow) -> Result<(Workspaces, T, A), String> + Send;
+type Configure<T, A> =
+    dyn Fn(&Workflow) -> Result<(Workspaces, T, A, Option<Arc<dyn Notifier>>), String> + Send;
 
 struct WorkflowSource<T, A> {
     path: PathBuf,
@@ -224,6 +232,8 @@ pub struct Orchestrator<T, A> {
     workspaces: Workspaces,
     tracker: Arc<T>,
     agent: A,
+    notifier: Option<Arc<dyn Notifier>>,
+    notifications: NotificationQueue,
     running: BTreeMap<u64, Running<T>>,
     metrics: SessionMetrics,
     dashboard: Dashboard,
@@ -257,6 +267,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             workspaces,
             tracker: Arc::new(tracker),
             agent,
+            notifier: None,
+            notifications: NotificationQueue::default(),
             running: BTreeMap::new(),
             metrics: SessionMetrics::default(),
             dashboard: Dashboard::projection(),
@@ -278,14 +290,37 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
+    pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    pub fn with_notification_capacity(mut self, capacity: usize) -> Self {
+        self.notifications.set_capacity(capacity);
+        self
+    }
+
     pub fn from_workflow(
         path: PathBuf,
         configure: impl Fn(&Workflow) -> Result<(Workspaces, T, A), String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::from_workflow_with_notifier(path, move |workflow| {
+            let (workspaces, tracker, agent) = configure(workflow)?;
+            Ok((workspaces, tracker, agent, None))
+        })
+    }
+
+    pub fn from_workflow_with_notifier(
+        path: PathBuf,
+        configure: impl Fn(&Workflow) -> Result<(Workspaces, T, A, Option<Arc<dyn Notifier>>), String>
+            + Send
+            + 'static,
+    ) -> Result<Self, String> {
         let content = Workflow::read(&path)?;
         let workflow = Workflow::parse_at(&path, &content)?;
-        let (workspaces, tracker, agent) = configure(&workflow)?;
+        let (workspaces, tracker, agent, notifier) = configure(&workflow)?;
         let mut orchestrator = Self::new(workflow, workspaces, tracker, agent);
+        orchestrator.notifier = notifier;
         let identity = path.canonicalize().map_err(|error| error.to_string())?;
         orchestrator.recovery_path =
             recovery::path(orchestrator.workspaces.root(), Some(&identity));
@@ -403,7 +438,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         };
         match reload() {
             Ok(None) => true,
-            Ok(Some((content, workflow, (workspaces, tracker, agent)))) => {
+            Ok(Some((content, workflow, (workspaces, tracker, agent, notifier)))) => {
                 let settings = &workflow.settings.tracker;
                 let previous = &self.workflow.settings.tracker;
                 let scope_changed = !settings.matches_scope(previous.scope());
@@ -423,6 +458,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     self.handed_off.clear();
                     self.local_handoffs.clear();
                     self.cleanup_pending.clear();
+                    self.notifications.clear_dedup();
                 } else {
                     if root_changed {
                         self.observability = next_observability;
@@ -502,6 +538,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 self.recovery_dirty = true;
                 self.workspaces = workspaces;
                 self.agent = agent;
+                self.notifier = notifier;
                 tracing::info!(event = "workflow_reloaded", path = %source.path.display());
                 true
             }
@@ -900,6 +937,84 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         workspaces
             .with_hooks(self.workflow.settings.hooks.clone())
             .with_removed_env(self.workflow.settings.tracker.provider.token_name())
+            .with_removed_envs(self.workflow.settings.notification_secret_envs())
+    }
+
+    fn notify(&mut self, event: NotificationEvent) {
+        if let Some(notifier) = &self.notifier {
+            let secrets = self.agent.diagnostic_secrets();
+            self.notifications.enqueue(notifier, event, secrets);
+        }
+    }
+
+    fn notify_pr_published(
+        &mut self,
+        ticket: &Ticket,
+        pull_url: Option<String>,
+        commit: Option<String>,
+    ) {
+        let mut event = NotificationEvent::for_ticket(NotificationKind::PrPublished, ticket);
+        event.pull_url = pull_url;
+        event.commit = commit;
+        self.notify(event);
+    }
+
+    fn notify_review_ready(
+        &mut self,
+        ticket: &Ticket,
+        pull_url: Option<String>,
+        commit: Option<String>,
+    ) {
+        let mut event = NotificationEvent::for_ticket(NotificationKind::ReviewReady, ticket);
+        event.pull_url = pull_url;
+        event.commit = commit;
+        self.notify(event);
+    }
+
+    fn notify_ci_failed(
+        &mut self,
+        ticket: &Ticket,
+        pull_url: String,
+        commit: String,
+        run_url: Option<String>,
+    ) {
+        let mut event = NotificationEvent::for_ticket(NotificationKind::CiFailed, ticket);
+        event.pull_url = Some(pull_url);
+        event.commit = Some(commit);
+        event.run_url = run_url;
+        event.reason = Some("ci_failed".into());
+        self.notify(event);
+    }
+
+    fn notify_attempt_failed(
+        &mut self,
+        ticket: &Ticket,
+        reason: &str,
+        pull_url: Option<String>,
+        commit: Option<String>,
+        run_url: Option<String>,
+    ) {
+        let mut event = NotificationEvent::for_ticket(NotificationKind::AttemptFailed, ticket);
+        event.reason = Some(reason.to_owned());
+        event.pull_url = pull_url;
+        event.commit = commit;
+        event.run_url = run_url;
+        self.notify(event);
+    }
+
+    fn all_agents_quota_due_at(&self, now: Instant) -> Option<String> {
+        let mut earliest: Option<&Cooldown> = None;
+        let mut count = 0usize;
+        for kind in self.workflow.settings.agent.preference() {
+            count += 1;
+            let quota = self.quota.get(&kind).filter(|quota| quota.due > now)?;
+            if earliest.is_none_or(|previous| quota.due < previous.due) {
+                earliest = Some(quota);
+            }
+        }
+        (count > 0)
+            .then(|| earliest.map(|quota| quota.due_at.clone()))
+            .flatten()
     }
 
     fn failure_limit_reached(&self, consecutive_failures: u64) -> Option<u64> {
@@ -967,6 +1082,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             return;
         }
         if let Some((kind, quota)) = next {
+            let all_suspended_due_at = self.all_agents_quota_due_at(now);
             let retry = Retry {
                 ticket,
                 context,
@@ -979,10 +1095,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 review: None,
             };
             self.enqueue(retry, None);
+            if let Some(due_at) = all_suspended_due_at {
+                self.notify(NotificationEvent::quota_wait(due_at));
+            }
         } else {
             let reason = "publication_agent_unavailable";
             tracing::error!(event = "attempt_blocked", issue_id = %ticket.id, reason);
             self.dashboard.record(&ticket, "failed", Some(reason), true);
+            self.notify_attempt_failed(&ticket, reason, None, None, None);
             let id = ticket.id.clone();
             self.report_blocked(&ticket, None, reason, None).await;
             self.blocked.insert(
@@ -1010,6 +1130,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 tracing::error!(event = "attempt_blocked", issue_id = %ticket.id, %reason);
                 self.dashboard
                     .record(&ticket, "failed", Some("prompt_render_failed"), true);
+                self.notify_attempt_failed(&ticket, "prompt_render_failed", None, None, None);
                 let id = ticket.id.clone();
                 self.report_blocked(&ticket, Some(agent_kind), "prompt_render_failed", None)
                     .await;
@@ -1097,6 +1218,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 publication_started: false,
                 publication_settings: self.workflow.settings.github_publish.clone(),
                 review_target: None,
+                last_publication: None,
                 scope: self.workflow.settings.tracker.scope().into(),
                 tracker: self.tracker.clone(),
                 session: None,
@@ -1235,8 +1357,19 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             SessionEvent::TurnCompleted { .. } => {}
             SessionEvent::TrackReview { target, .. } => {
                 run.publication_started = true;
+                run.last_publication = Some((target.pull_url.clone(), target.commit.clone()));
+                let notify = (same_scope && run.stop_reason.is_none()).then(|| {
+                    (
+                        run.ticket.clone(),
+                        target.pull_url.clone(),
+                        target.commit.clone(),
+                    )
+                });
                 run.review_target = Some(target);
                 self.recovery_dirty = true;
+                if let Some((ticket, pull_url, commit)) = notify {
+                    self.notify_pr_published(&ticket, Some(pull_url), Some(commit));
+                }
             }
             SessionEvent::HandoffStarted { ready, .. } => {
                 if run.stop_reason.is_none() && !ready.is_closed() {
@@ -1264,6 +1397,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
             }
             SessionEvent::ReviewObserved { observation, .. } => {
+                run.last_publication =
+                    Some((observation.pull_url.clone(), observation.commit.clone()));
                 if same_scope {
                     self.dashboard.observe(&run.ticket, observation);
                 }
@@ -1521,10 +1656,34 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         );
                     }
                     Outcome::HandedOff => {
+                        let (pull_url, commit) = run
+                            .review_target
+                            .as_ref()
+                            .map(|target| (Some(target.pull_url.clone()), Some(target.commit.clone())))
+                            .or_else(|| {
+                                run.last_publication
+                                    .as_ref()
+                                    .map(|(url, commit)| (Some(url.clone()), Some(commit.clone())))
+                            })
+                            .unwrap_or((None, None));
+                        self.notify_pr_published(&run.ticket, pull_url, commit);
                         self.handed_off.insert(run.ticket.id);
                     }
                     Outcome::Permanent(reason) => {
                         if !shutting_down {
+                            let (pull_url, commit) = run
+                                .review_target
+                                .as_ref()
+                                .map(|target| {
+                                    (Some(target.pull_url.clone()), Some(target.commit.clone()))
+                                })
+                                .or_else(|| {
+                                    run.last_publication.as_ref().map(|(url, commit)| {
+                                        (Some(url.clone()), Some(commit.clone()))
+                                    })
+                                })
+                                .unwrap_or((None, None));
+                            self.notify_attempt_failed(&run.ticket, reason, pull_url, commit, None);
                             self.report_blocked(
                                 &run.ticket,
                                 Some(run.agent_kind),
@@ -1556,6 +1715,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         );
                     }
                     Outcome::ReviewReady => {
+                        let (pull_url, commit) = run
+                            .review_target
+                            .as_ref()
+                            .map(|target| (Some(target.pull_url.clone()), Some(target.commit.clone())))
+                            .or_else(|| {
+                                run.last_publication
+                                    .as_ref()
+                                    .map(|(url, commit)| (Some(url.clone()), Some(commit.clone())))
+                            })
+                            .unwrap_or((None, None));
+                        self.notify_review_ready(&run.ticket, pull_url, commit);
                         self.pending.remove(&run.ticket.id);
                         self.blocked.remove(&run.ticket.id);
                         self.local_handoffs.remove(&run.ticket.id);
@@ -1766,6 +1936,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     path = %workspaces.path(ticket).display(), %error);
                 self.dashboard
                     .record(ticket, "failed", Some("workspace_handoff_failed"), true);
+                self.notify_attempt_failed(ticket, "workspace_handoff_failed", None, None, None);
                 self.blocked.insert(
                     ticket.id.clone(),
                     ParkedTicket {
@@ -2232,11 +2403,23 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 tracing::info!(event = "review_ready", issue_id = %retry.ticket.id, commit = %target.commit, url = %target.pull_url);
                 self.dashboard
                     .record(&retry.ticket, "review_ready", None, true);
+                self.notify_review_ready(
+                    &retry.ticket,
+                    Some(target.pull_url.clone()),
+                    Some(target.commit.clone()),
+                );
                 return;
             }
             ReviewOutcome::Blocked => {
                 self.dashboard
                     .record(&retry.ticket, "failed", Some("review_pull_blocked"), true);
+                self.notify_attempt_failed(
+                    &retry.ticket,
+                    "review_pull_blocked",
+                    Some(target.pull_url.clone()),
+                    Some(target.commit.clone()),
+                    None,
+                );
                 let excerpt = self.agent.diagnostic_secrets().excerpt(&target.pull_url);
                 self.report_blocked(
                     &retry.ticket,
@@ -2266,7 +2449,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 return;
             }
             ReviewOutcome::Changed => "review_publication_changed",
-            ReviewOutcome::Failed => "ci_failed",
+            ReviewOutcome::Failed => {
+                self.notify_ci_failed(
+                    &retry.ticket,
+                    target.pull_url.clone(),
+                    target.commit.clone(),
+                    ci_run_url.clone(),
+                );
+                "ci_failed"
+            }
         };
         if let Some(limit) = failure_limit {
             tracing::error!(
@@ -2280,6 +2471,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             );
             self.dashboard
                 .record(&retry.ticket, "failed", Some(MAX_FAILURES_REACHED), true);
+            self.notify_attempt_failed(
+                &retry.ticket,
+                MAX_FAILURES_REACHED,
+                Some(target.pull_url.clone()),
+                Some(target.commit.clone()),
+                ci_run_url.clone(),
+            );
             let excerpt = self
                 .agent
                 .diagnostic_secrets()
@@ -2487,6 +2685,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     );
                     self.dashboard
                         .record(&ticket, "failed", Some(MAX_FAILURES_REACHED), true);
+                    self.notify_attempt_failed(&ticket, MAX_FAILURES_REACHED, None, None, None);
                     self.report_blocked(&ticket, None, MAX_FAILURES_REACHED, None)
                         .await;
                     let id = ticket.id.clone();
