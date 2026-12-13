@@ -1,4 +1,4 @@
-name: Release Linux x86_64
+name: Release Linux
 
 on:
   push:
@@ -14,18 +14,31 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RUST_TARGET: x86_64-unknown-linux-musl
+      ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
 
     steps:
       - name: Validate release tag
@@ -64,6 +77,8 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo +stable build --release --locked --target "$RUST_TARGET"
 
       - name: Verify and package
@@ -76,7 +91,7 @@ jobs:
             exit 1
           fi
 
-          archive="meloetta-$RELEASE_TAG-linux-x86_64-musl.tar.gz"
+          archive="meloetta-$RELEASE_TAG-linux-$ARCH-musl.tar.gz"
           mkdir -p dist
           tar -czf "dist/$archive" -C "$(dirname "$binary")" meloetta
           (
@@ -90,10 +105,33 @@ jobs:
           tar -xzf "dist/$archive" -C "$unpacked"
           "$unpacked/meloetta" --help
 
+      - name: Upload verified assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}-musl
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*-musl
+          path: dist/
+          merge-multiple: true
+
       - name: Publish assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          archive="dist/meloetta-$RELEASE_TAG-linux-x86_64-musl.tar.gz"
-          gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" \
+          x86_64="dist/meloetta-$RELEASE_TAG-linux-x86_64-musl.tar.gz"
+          aarch64="dist/meloetta-$RELEASE_TAG-linux-aarch64-musl.tar.gz"
+          gh release create "$RELEASE_TAG" "$x86_64" "$x86_64.sha256" "$aarch64" "$aarch64.sha256" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
