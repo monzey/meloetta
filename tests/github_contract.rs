@@ -1,5 +1,6 @@
 use meloetta::{
     adapters::github::GitHub,
+    agent::TurnDecision,
     tracker::{Routing, Tracker},
 };
 use std::sync::LazyLock;
@@ -49,6 +50,120 @@ fn response(status: &str, headers: &str, body: &str) -> String {
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
         body.len()
     )
+}
+
+#[tokio::test]
+async fn idle_drain_exits_via_signal_without_dashboard_and_via_http() {
+    use serde_json::{Value, json};
+    use std::{process::Stdio, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+        time::timeout,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&source)
+                .args(args)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(temp.path().join("WORKFLOW.md"),
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $MELOETTA_DRAIN_TEST_TOKEN\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: source\n---\n"
+    ).unwrap();
+
+    for use_http in [false, true] {
+        // Keep the startup tracker request local and pending until the drain cancels it.
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meloetta"));
+        command
+            .current_dir(temp.path())
+            .env("MELOETTA_DRAIN_TEST_TOKEN", "fixture-token")
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .kill_on_drop(true)
+            .stderr(Stdio::piped());
+        if use_http {
+            command.args(["--port", "0"]);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+
+        timeout(Duration::from_secs(8), async {
+            let _tracker_connection = if use_http {
+                let url = loop {
+                    let line = logs
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .expect("Meloetta exited before opening HTTP");
+                    let entry: Value = serde_json::from_str(&line).unwrap();
+                    if entry["fields"]["event"] == "dashboard_listening" {
+                        break entry["fields"]["url"].as_str().unwrap().to_owned();
+                    }
+                };
+                let response = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .post(format!("{url}/api/v1/drain"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 202);
+                assert_eq!(
+                    response.json::<Value>().await.unwrap(),
+                    json!({"draining": true, "active_attempts": 0})
+                );
+                None
+            } else {
+                let (connection, _) = proxy.accept().await.unwrap();
+                let pid = child.id().unwrap().try_into().unwrap();
+                // The startup tracker request starts after the signal listeners are installed.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+                Some(connection)
+            };
+            assert!(child.wait().await.unwrap().success());
+            let mut drain_events = Vec::new();
+            while let Some(line) = logs.next_line().await.unwrap() {
+                let entry: Value = serde_json::from_str(&line).unwrap();
+                if let Some(event) = entry["fields"]["event"]
+                    .as_str()
+                    .filter(|event| event.starts_with("drain_"))
+                {
+                    drain_events.push(event.to_owned());
+                }
+            }
+            assert_eq!(drain_events, ["drain_requested", "drain_completed"]);
+        })
+        .await
+        .expect("Meloetta did not complete the idle drain");
+    }
 }
 
 #[tokio::test]
@@ -446,7 +561,7 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     let outcome = timeout(Duration::from_secs(10), async {
         while let Some(event) = receiver.recv().await {
             if let SessionEvent::TurnCompleted { reply, .. } = event {
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(TurnDecision::Continue)).unwrap();
             }
         }
         session.await.unwrap()
@@ -535,7 +650,7 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
     let outcome = timeout(Duration::from_secs(10), async {
         while let Some(event) = receiver.recv().await {
             if let SessionEvent::TurnCompleted { reply, .. } = event {
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(TurnDecision::Continue)).unwrap();
             }
         }
         session.await.unwrap()
@@ -987,7 +1102,9 @@ async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
     let outcome = timeout(Duration::from_secs(10), async {
         while let Some(event) = receiver.recv().await {
             match event {
-                SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+                SessionEvent::TurnCompleted { reply, .. } => {
+                    reply.send(Ok(TurnDecision::Continue)).unwrap()
+                }
                 SessionEvent::HandoffStarted { ready, .. } => ready.send(()).unwrap(),
                 _ => {}
             }

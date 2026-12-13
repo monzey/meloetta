@@ -225,7 +225,7 @@ impl Agent for Antigravity {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Outcome::Cancelled,
                 result = refreshed => match result {
-                    Ok(Ok(())) => completed,
+                    Ok(Ok(_)) => completed,
                     // A tracker read failure after local success cannot undo the work.
                     Ok(Err(ref outcome)) if completed == Outcome::LocalHandoff
                         && matches!(outcome.classification(), Outcome::Transient(_)) => completed,

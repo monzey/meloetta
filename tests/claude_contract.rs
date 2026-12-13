@@ -1,6 +1,8 @@
 use meloetta::{
     adapters::claude::Claude,
-    agent::{ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage},
+    agent::{
+        ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage, TurnDecision,
+    },
     tracker::Ticket,
     workflow::{AgentKind, ClaudeSettings},
 };
@@ -48,7 +50,7 @@ async fn attempt(agent: Claude, run: Run) -> (Outcome, Vec<SessionEvent>) {
         let mut received = Vec::new();
         while let Some(event) = receiver.recv().await {
             if let SessionEvent::TurnCompleted { reply, .. } = event {
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(TurnDecision::Continue)).unwrap();
             } else {
                 received.push(event);
             }

@@ -548,7 +548,9 @@ impl Fixture {
                         if stop_after_turn {
                             stop.send(true).unwrap();
                         } else {
-                            reply.send(Ok(())).unwrap();
+                            reply
+                                .send(Ok(crate::agent::TurnDecision::Continue))
+                                .unwrap();
                         }
                         return;
                     }

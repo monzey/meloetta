@@ -8,11 +8,34 @@ Ce contrat étend le [contrat HTTP/SSE](../../011-live-dashboard/contracts/dashb
 | --- | --- |
 | `GET /` | Document HTML Solid compilé |
 | `GET /assets/{name}` | Ressources JavaScript et CSS embarquées |
-| `GET /api/v1/state` | Instantané global JSON (`generated_at`, `counts`, `running`, `retrying`, `issues`, `agent_totals`, `metrics_by_agent`, `codex_totals`, `rate_limits`) |
+| `GET /api/v1/state` | Instantané global JSON (`generated_at`, `draining`, `counts`, `running`, `retrying`, `issues`, `agent_totals`, `metrics_by_agent`, `codex_totals`, `rate_limits`) |
 | `GET /api/v1/events` | Flux SSE `event: state` portant le même format JSON que `GET /api/v1/state` |
 | `POST /api/v1/refresh` | Déclenche un cycle immédiat `poll` + `reconcile` (same-origin `127.0.0.1`, corps vide ou `{}`, `202 Accepted` avec coalescing, `405` sur autre méthode) |
+| `POST /api/v1/drain` | Demande un arrêt progressif et renvoie `202 Accepted` avec le nombre de tentatives restantes |
 | `GET /api/v1/{issue_identifier}` | Détail JSON du ticket avec `activity`, `last_turn_summary`, `git`, `running` et `retry` (ou 404 JSON si inconnu) |
 | `POST /api/v1/{issue_identifier}/retry` | Relance ciblée d’un ticket bloqué, en relance planifiée ou en remise locale (voir [contrat de relance](../../GH-69-dashboard-ticket-retry/contracts/retry-api.md)) |
+
+## Arrêt progressif
+
+`POST /api/v1/drain` est disponible sur l’interface locale `127.0.0.1`. Il
+utilise la même vérification d’origine que `POST /api/v1/refresh`. Une demande
+cross-origin reçoit `403 Forbidden`. Les autres méthodes reçoivent
+`405 Method Not Allowed` avec `Allow: POST`. Seuls un corps vide (espaces
+autorisés) ou un objet JSON vide `{}` sont acceptés, dans la limite de
+1024 octets. Tout autre corps reçoit `400 Bad Request`.
+
+L’orchestrateur confirme le drain avec `202 Accepted` et une réponse JSON
+telle que `{"draining":true,"active_attempts":2}`. `active_attempts` compte
+toutes les tentatives encore en cours au moment de la confirmation et peut
+valoir zéro. Répéter la demande renvoie le compte courant. Si l’orchestrateur
+est indisponible avant la confirmation, la route répond `503 Service Unavailable`.
+
+Les instantanés `GET /api/v1/state` et les événements SSE `state` ajoutent
+le booléen `draining`, initialement `false`. Le drain suspend les nouveaux
+lancements, les relances et les tours de continuation. Il conserve les
+réconciliations et les contrôles d’inactivité. Quand les tentatives actives
+sont terminées, le service sauvegarde son état et quitte avec le code 0.
+Le signal Unix `SIGUSR1` offre la même commande sans serveur HTTP.
 
 ## Champs ajoutés aux projections de tickets
 

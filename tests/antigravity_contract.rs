@@ -2,6 +2,7 @@ use meloetta::{
     adapters::antigravity::Antigravity,
     agent::{
         ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        TurnDecision,
     },
     orchestrator::Orchestrator,
     tracker::{Routing, Ticket, Tracker},
@@ -82,7 +83,9 @@ async fn activity_events(scenario: &str) -> Vec<(Option<ActivityStep>, Option<St
             SessionEvent::Activity {
                 step, turn_summary, ..
             } if step.is_some() || turn_summary.is_some() => activity.push((step, turn_summary)),
-            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            SessionEvent::TurnCompleted { reply, .. } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
             _ => {}
         }
     }
@@ -124,7 +127,9 @@ async fn sends_rendered_prompt_and_runs_without_secrets_or_usage() {
     while let Some(event) = receiver.recv().await {
         match event {
             SessionEvent::Activity { key: 7, .. } => activity += 1,
-            SessionEvent::TurnCompleted { key: 7, reply } => reply.send(Ok(())).unwrap(),
+            SessionEvent::TurnCompleted { key: 7, reply } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
             _ => panic!("unexpected session event"),
         }
     }
@@ -169,7 +174,7 @@ async fn passes_only_configured_mode_and_model_to_agy() {
         let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
         while let Some(event) = receiver.recv().await {
             if let SessionEvent::TurnCompleted { reply, .. } = event {
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(TurnDecision::Continue)).unwrap();
             }
         }
         assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
@@ -354,7 +359,9 @@ async fn reports_partial_step_usage_and_terminal_totals() {
                         },
                     rate_limits: None,
                 } => reported.push((input_tokens, output_tokens, total_tokens)),
-                SessionEvent::TurnCompleted { key: 7, reply } => reply.send(Ok(())).unwrap(),
+                SessionEvent::TurnCompleted { key: 7, reply } => {
+                    reply.send(Ok(TurnDecision::Continue)).unwrap()
+                }
                 SessionEvent::Started { key: 7, .. } | SessionEvent::Activity { key: 7, .. } => {}
                 _ => panic!("unexpected session event"),
             }
@@ -515,7 +522,9 @@ async fn extracts_normalized_activity_and_final_summary_from_stream_json() {
                     summaries.push(summary);
                 }
             }
-            SessionEvent::TurnCompleted { reply, .. } => reply.send(Ok(())).unwrap(),
+            SessionEvent::TurnCompleted { reply, .. } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
             _ => {}
         }
     }

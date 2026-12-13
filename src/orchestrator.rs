@@ -11,7 +11,7 @@ use self::notifications::NotificationQueue;
 use crate::{
     agent::{
         ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, ReadyReview, ReviewOutcome,
-        ReviewTarget, Run, SecretRedactor, SessionEvent, TokenUsage,
+        ReviewTarget, Run, SecretRedactor, SessionEvent, TokenUsage, TurnDecision,
     },
     dashboard::{self, Dashboard, DashboardState, OperatorCommand, RetryCommandResult, Totals},
     tracker::{Routing, Ticket, Tracker, normalized},
@@ -226,6 +226,24 @@ struct WorkflowSource<T, A> {
     configure: Box<Configure<T, A>>,
 }
 
+/// A one-way request to stop scheduling and let active attempts finish.
+#[derive(Clone)]
+pub struct DrainHandle(watch::Sender<bool>);
+
+impl DrainHandle {
+    pub fn request(&self) {
+        self.0.send_if_modified(|requested| {
+            let first = !*requested;
+            *requested = true;
+            first
+        });
+    }
+
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
 pub struct Orchestrator<T, A> {
     source: Option<WorkflowSource<T, A>>,
     workflow: Workflow,
@@ -234,6 +252,8 @@ pub struct Orchestrator<T, A> {
     agent: A,
     notifier: Option<Arc<dyn Notifier>>,
     notifications: NotificationQueue,
+    drain: DrainHandle,
+    draining: bool,
     running: BTreeMap<u64, Running<T>>,
     metrics: SessionMetrics,
     dashboard: Dashboard,
@@ -269,6 +289,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             agent,
             notifier: None,
             notifications: NotificationQueue::default(),
+            drain: DrainHandle(watch::Sender::new(false)),
+            draining: false,
             running: BTreeMap::new(),
             metrics: SessionMetrics::default(),
             dashboard: Dashboard::projection(),
@@ -343,7 +365,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     pub fn enable_dashboard(&mut self) -> DashboardState {
-        self.dashboard.subscribe(Some(self.command_sender.clone()))
+        self.dashboard
+            .subscribe(Some(self.command_sender.clone()), Some(self.drain_handle()))
+    }
+
+    pub fn drain_handle(&self) -> DrainHandle {
+        self.drain.clone()
     }
 
     fn publish_dashboard(&mut self) {
@@ -387,6 +414,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .cloned()
             .collect();
         self.dashboard.publish(
+            self.draining.then_some(self.running.len()),
             self.running
                 .values()
                 .filter(|run| tracker.matches_scope(&run.scope))
@@ -550,13 +578,18 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        let mut drain = self.drain.0.subscribe();
         tokio::select! {
             biased;
             _ = cancelled(&mut shutdown) => return,
             _ = async {
                 self.restore_observability();
                 self.restore_recovery().await;
-                self.cleanup_terminal_workspaces().await;
+                tokio::select! {
+                    biased;
+                    _ = cancelled(&mut drain) => {}
+                    _ = self.cleanup_terminal_workspaces() => {}
+                }
             } => {}
         }
         self.persist_recovery();
@@ -567,7 +600,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let mut dispatch_allowed = true;
         loop {
             // An overdue retry would wake the loop continuously until a poll validates the workflow.
-            let due = if dispatch_allowed {
+            let due = if dispatch_allowed && !self.draining {
                 self.pending.values().map(|retry| retry.due).min()
             } else {
                 None
@@ -576,6 +609,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             tokio::select! {
                 biased;
                 _ = cancelled(&mut shutdown) => break,
+                _ = cancelled(&mut drain), if !self.draining => {
+                    self.draining = true;
+                    tracing::info!(event = "drain_requested", active_attempts = self.running.len());
+                },
                 Some(event) = self.receiver.recv() => match event {
                     SessionEvent::TurnCompleted { key, reply } => {
                         if let Some(run) = self.running.get(&key).filter(|run| run.stop_reason.is_none()) {
@@ -588,7 +625,13 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                                 _ = cancelled(&mut shutdown) => break,
                                 result = self.refresh_running(key) => result,
                             };
-                            let _ = reply.send(result);
+                            let _ = reply.send(result.map(|()| {
+                                if self.drain.is_requested() {
+                                    TurnDecision::Finish
+                                } else {
+                                    TurnDecision::Continue
+                                }
+                            }));
                         }
                     }
                     event => {
@@ -630,6 +673,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                                 self.pending.insert(retry.ticket.id.clone(), retry);
                                 break;
                             }
+                            _ = cancelled(&mut drain) => {
+                                self.pending.insert(retry.ticket.id.clone(), retry);
+                            }
                             _ = self.retry_due(retry.clone()) => self.recovery_dirty = true,
                         }
                     }
@@ -643,6 +689,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             self.persist_observability();
             self.publish_dashboard();
             drop(refresh_guard);
+            if self.draining && self.running.is_empty() {
+                tracing::info!(event = "drain_completed");
+                return;
+            }
             let period = self.workflow.poll_interval();
             if ticks.period() != period {
                 ticks = time::interval_at(Instant::now() + period, period);
@@ -732,22 +782,28 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         for key in running {
             let _ = self.refresh_running(key).await;
         }
-        if !dispatch_allowed {
+        if !dispatch_allowed || self.drain.is_requested() {
             return;
         }
+        let mut drain = self.drain.0.subscribe();
         if Instant::now() >= self.next_review_scan {
-            self.scan_ready_reviews().await;
+            tokio::select! {
+                biased;
+                _ = cancelled(&mut drain) => return,
+                _ = self.scan_ready_reviews() => {}
+            }
             self.next_review_scan = Instant::now() + CI_POLL_INTERVAL;
         }
         if !self.has_global_slot() {
             return;
         }
         let routing = self.workflow.settings.tracker.routing();
-        match self
-            .tracker
-            .issues_by_states(routing.active_states, routing)
-            .await
-        {
+        let tickets = tokio::select! {
+            biased;
+            _ = cancelled(&mut drain) => return,
+            tickets = self.tracker.issues_by_states(routing.active_states, routing) => tickets,
+        };
+        match tickets {
             Ok(tickets) => {
                 let mut candidates: Vec<_> = tickets
                     .into_iter()
@@ -763,8 +819,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         resume: None,
                         review_recovery: None,
                     };
-                    self.dispatch(ticket, 0, 0, context).await;
-                    if !self.has_global_slot() {
+                    if !self.dispatch(ticket, 0, 0, context).await || !self.has_global_slot() {
                         break;
                     }
                 }
@@ -1025,20 +1080,27 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .filter(|&limit| consecutive_failures >= limit)
     }
 
+    /// Returns false when a drain defers the dispatch.
     async fn dispatch(
         &mut self,
         ticket: Ticket,
         attempt: u32,
         consecutive_failures: u64,
         mut context: RetryContext,
-    ) {
+    ) -> bool {
+        if self.drain.is_requested() {
+            return false;
+        }
         if self.running.values().any(|run| run.ticket.id == ticket.id)
             || self.pending.contains_key(&ticket.id)
             || self.blocked.contains_key(&ticket.id)
             || self.handed_off.contains(&ticket.id)
             || !self.can_start(&ticket, &context.workspaces).await
         {
-            return;
+            return true;
+        }
+        if self.drain.is_requested() {
+            return false;
         }
         let publication_only = context
             .resume
@@ -1079,7 +1141,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 context,
             )
             .await;
-            return;
+            return true;
         }
         if let Some((kind, quota)) = next {
             let all_suspended_due_at = self.all_agents_quota_due_at(now);
@@ -1114,6 +1176,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 },
             );
         }
+        true
     }
 
     async fn start(
@@ -1659,7 +1722,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         let (pull_url, commit) = run
                             .review_target
                             .as_ref()
-                            .map(|target| (Some(target.pull_url.clone()), Some(target.commit.clone())))
+                            .map(|target| {
+                                (Some(target.pull_url.clone()), Some(target.commit.clone()))
+                            })
                             .or_else(|| {
                                 run.last_publication
                                     .as_ref()
@@ -1718,7 +1783,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         let (pull_url, commit) = run
                             .review_target
                             .as_ref()
-                            .map(|target| (Some(target.pull_url.clone()), Some(target.commit.clone())))
+                            .map(|target| {
+                                (Some(target.pull_url.clone()), Some(target.commit.clone()))
+                            })
                             .or_else(|| {
                                 run.last_publication
                                     .as_ref()
@@ -1843,6 +1910,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
             }
         }
+        let mut drain = self.drain.0.subscribe();
         for saved in recovery::entries::<recovery::SavedRetry>(state.retries, "retry") {
             if !self.workflow.settings.tracker.matches_scope(&saved.scope) {
                 tracing::info!(event = "recovery_entry_ignored", kind = "retry",
@@ -1870,8 +1938,14 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     issue_id = %retry.ticket.id, reason = "invalid_tracker_reference");
                 continue;
             }
-            match self.reconcile_retry(&retry).await {
-                Ok(Some(ticket)) => {
+            let reconciled = tokio::select! {
+                biased;
+                _ = cancelled(&mut drain) => None,
+                result = self.reconcile_retry(&retry) => Some(result),
+            };
+            match reconciled {
+                None => {}
+                Some(Ok(Some(ticket))) => {
                     retry.ticket = ticket;
                     if let Some(review) = &retry.review {
                         self.dashboard
@@ -1881,8 +1955,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         issue_identifier = %retry.ticket.identifier, attempt = retry.attempt,
                         reason = %retry.reason, due_at = %retry.due_at);
                 }
-                Ok(None) => continue,
-                Err(error) => {
+                Some(Ok(None)) => continue,
+                Some(Err(error)) => {
                     tracing::warn!(event = "recovery_refresh_failed", issue_id = %retry.ticket.id, %error);
                     // Retain the claim until the tracker can validate it. A global candidate read
                     // must not bypass a failed per-ticket refresh.
@@ -2701,13 +2775,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     if retry.context.resume.is_none() && retry.next_agent.is_none() {
                         retry.context.workspaces = self.workspaces.clone();
                     }
-                    self.dispatch(
-                        ticket,
-                        retry.attempt,
-                        retry.consecutive_failures,
-                        retry.context,
-                    )
-                    .await;
+                    if !self
+                        .dispatch(
+                            ticket,
+                            retry.attempt,
+                            retry.consecutive_failures,
+                            retry.context.clone(),
+                        )
+                        .await
+                    {
+                        self.pending.insert(retry.ticket.id.clone(), retry);
+                    }
                 } else {
                     self.queue(
                         ticket,
