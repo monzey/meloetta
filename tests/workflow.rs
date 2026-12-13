@@ -5,6 +5,61 @@ use std::{fs, os::unix::fs::symlink};
 const CONFIG: &str = "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [Meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\n---\n";
 
 #[test]
+fn antigravity_mode_and_model_are_optional() {
+    let defaults = Workflow::parse(CONFIG).unwrap().settings.antigravity;
+    assert_eq!(defaults.mode, None);
+    assert_eq!(defaults.model, None);
+
+    for mode in ["accept-edits", "auto"] {
+        let config = CONFIG.replace(
+            "workspace:",
+            &format!("agent:\n  kind: antigravity\nantigravity:\n  mode: {mode}\nworkspace:"),
+        );
+        let antigravity = Workflow::parse(&config).unwrap().settings.antigravity;
+        assert_eq!(antigravity.mode.as_deref(), Some(mode));
+        assert_eq!(antigravity.model, None);
+    }
+
+    let config = CONFIG.replace(
+        "workspace:",
+        "agent:\n  fallback: [antigravity]\nantigravity:\n  model: 'custom model'\nworkspace:",
+    );
+    let antigravity = Workflow::parse(&config).unwrap().settings.antigravity;
+    assert_eq!(antigravity.mode, None);
+    assert_eq!(antigravity.model.as_deref(), Some("custom model"));
+}
+
+#[test]
+fn antigravity_rejects_invalid_mode_and_model() {
+    for (field, values) in [
+        (
+            "mode",
+            &[
+                "", "null", "''", "'  '", "default", "plan", "unknown", "' auto '",
+            ][..],
+        ),
+        ("model", &["", "null", "''", "'  '"][..]),
+    ] {
+        for value in values {
+            let config = CONFIG.replace(
+                "workspace:",
+                &format!("antigravity:\n  {field}: {value}\nworkspace:"),
+            );
+            let error = Workflow::parse(&config).err().unwrap();
+            assert!(error.contains(&format!("antigravity.{field}")), "{error}");
+        }
+
+        for value in ["true", "42", "[custom]"] {
+            let config = CONFIG.replace(
+                "workspace:",
+                &format!("antigravity:\n  {field}: {value}\nworkspace:"),
+            );
+            assert!(Workflow::parse(&config).is_err(), "{field}: {value}");
+        }
+    }
+}
+
+#[test]
 fn dashboard_port_is_optional_and_accepts_zero() {
     assert_eq!(Workflow::parse(CONFIG).unwrap().settings.server.port, None);
     for port in [0, 4100, u16::MAX] {

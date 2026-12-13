@@ -285,6 +285,10 @@ pub struct AntigravitySettings {
     pub executable: PathBuf,
     pub turn_timeout_ms: u64,
     pub stall_timeout_ms: i64,
+    #[serde(deserialize_with = "present_strict_string")]
+    pub mode: Option<String>,
+    #[serde(deserialize_with = "present_strict_string")]
+    pub model: Option<String>,
 }
 
 impl Default for AntigravitySettings {
@@ -293,6 +297,8 @@ impl Default for AntigravitySettings {
             executable: "agy".into(),
             turn_timeout_ms: 3_600_000,
             stall_timeout_ms: 300_000,
+            mode: None,
+            model: None,
         }
     }
 }
@@ -398,6 +404,15 @@ where
         Some(Value::String(text)) => Ok(Some(text)),
         Some(_) => Err(serde::de::Error::custom("expected string")),
     }
+}
+
+fn present_strict_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Let workflow validation name the field when its YAML value is blank.
+    let text = optional_strict_string(deserializer)?.unwrap_or_default();
+    Ok(Some(text))
 }
 
 impl Default for CodexSettings {
@@ -620,6 +635,22 @@ impl Workflow {
             })
         {
             return Err("agent.kind and agent.fallback must list distinct agents".into());
+        }
+        if settings
+            .antigravity
+            .mode
+            .as_deref()
+            .is_some_and(|mode| !matches!(mode, "accept-edits" | "auto"))
+        {
+            return Err("antigravity.mode must be one of accept-edits or auto".into());
+        }
+        if settings
+            .antigravity
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err("antigravity.model must be nonempty".into());
         }
         for kind in settings.agent.preference() {
             match kind {

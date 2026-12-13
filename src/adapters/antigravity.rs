@@ -34,6 +34,8 @@ pub struct Antigravity {
     executable: PathBuf,
     tracker_secret: Arc<str>,
     turn_timeout: Duration,
+    mode: Option<String>,
+    model: Option<String>,
     publisher: Option<Arc<Publisher>>,
 }
 
@@ -49,6 +51,8 @@ impl Antigravity {
             })?,
             tracker_secret: tracker_secret.into(),
             turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
+            mode: settings.mode.clone(),
+            model: settings.model.clone(),
             publisher: None,
         })
     }
@@ -74,6 +78,12 @@ impl Antigravity {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        if let Some(mode) = &self.mode {
+            command.args(["--mode", mode]);
+        }
+        if let Some(model) = &self.model {
+            command.args(["--model", model]);
+        }
         for name in [
             "PATH",
             "HOME",

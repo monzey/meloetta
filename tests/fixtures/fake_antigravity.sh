@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -eu
-[[ "$*" == '--input-format stream-json --output-format stream-json' ]]
+[[ "$1" == --input-format && "$2" == stream-json && "$3" == --output-format && "$4" == stream-json ]]
+printf '%s\0' "$@" > argv.bin
 [[ ! -t 0 && ! -t 1 && ! -t 2 ]]
 [[ -z "${MELOETTA_GITHUB_TOKEN+x}${MELOETTA_GITHUB_PUBLISH_TOKEN+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${CODEX_HOME+x}" ]]
 [[ "${LANG-}" != custom-tracker-secret ]]

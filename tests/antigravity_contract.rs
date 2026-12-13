@@ -3,8 +3,10 @@ use meloetta::{
     agent::{
         ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
     },
-    tracker::Ticket,
+    orchestrator::Orchestrator,
+    tracker::{Routing, Ticket, Tracker},
     workflow::{AntigravitySettings, Workflow},
+    workspace::Workspaces,
 };
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink, path::Path, process::Command, time::Duration};
@@ -13,27 +15,39 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-fn fake(directory: &Path, scenario: &str, turn_timeout_ms: u64) -> Antigravity {
+const FAKE_AGY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/fake_antigravity.sh"
+);
+const STREAM_ARGS: [&str; 4] = [
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+];
+
+fn fake_settings(directory: &Path, scenario: &str, turn_timeout_ms: u64) -> AntigravitySettings {
     let executable = directory.join("fake agy");
     // Keep the spaced name without writing the executable before spawn.
-    symlink(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/fake_antigravity.sh"
-        ),
-        &executable,
-    )
-    .unwrap();
+    symlink(FAKE_AGY, &executable).unwrap();
     fs::write(directory.join("scenario.txt"), scenario).unwrap();
-    Antigravity::new(
-        &AntigravitySettings {
-            executable,
-            turn_timeout_ms,
-            ..Default::default()
-        },
-        "LANG",
-    )
-    .unwrap()
+    AntigravitySettings {
+        executable,
+        turn_timeout_ms,
+        ..Default::default()
+    }
+}
+
+fn fake(directory: &Path, scenario: &str, turn_timeout_ms: u64) -> Antigravity {
+    Antigravity::new(&fake_settings(directory, scenario, turn_timeout_ms), "LANG").unwrap()
+}
+
+fn assert_argv(cwd: &Path, extra: &[&str]) {
+    let argv = fs::read_to_string(cwd.join("argv.bin")).unwrap();
+    assert_eq!(
+        argv.split_terminator('\0').collect::<Vec<_>>(),
+        [STREAM_ARGS.as_slice(), extra].concat(),
+    );
 }
 
 fn run(cwd: &Path) -> Run {
@@ -128,6 +142,183 @@ async fn sends_rendered_prompt_and_runs_without_secrets_or_usage() {
             .unwrap(),
         json!({"event": "user", "message": {"content": prompt}})
     );
+}
+
+#[tokio::test]
+async fn passes_only_configured_mode_and_model_to_agy() {
+    for (mode, model, expected) in [
+        (None, None, &[][..]),
+        (Some("accept-edits"), None, &["--mode", "accept-edits"][..]),
+        (None, Some("custom model"), &["--model", "custom model"][..]),
+        (
+            Some("auto"),
+            Some("gemini-test"),
+            &["--mode", "auto", "--model", "gemini-test"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AntigravitySettings {
+            mode: mode.map(str::to_owned),
+            model: model.map(str::to_owned),
+            ..fake_settings(dir.path(), "success", 5_000)
+        };
+        let agent = Antigravity::new(&settings, "LANG").unwrap();
+        let (_stop, cancel) = watch::channel(false);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+        while let Some(event) = receiver.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                reply.send(Ok(())).unwrap();
+            }
+        }
+        assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+        assert_argv(dir.path(), expected);
+    }
+}
+
+#[derive(Clone)]
+struct ReloadTracker(watch::Receiver<Vec<Ticket>>);
+
+impl Tracker for ReloadTracker {
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        _: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
+        Ok(self
+            .0
+            .borrow()
+            .iter()
+            .filter(|ticket| states.contains(&ticket.state))
+            .cloned()
+            .collect())
+    }
+
+    async fn refresh(&self, ticket: &Ticket, _: Routing<'_>) -> Result<Option<Ticket>, String> {
+        Ok(self
+            .0
+            .borrow()
+            .iter()
+            .find(|current| current.id == ticket.id)
+            .cloned())
+    }
+}
+
+#[tokio::test]
+async fn reloads_agy_options_and_keeps_reconciling_an_invalid_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("scenario.txt"), "wait").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "scenario.txt"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let workspaces = Workspaces::new(&dir.path().join("copies"), &source).unwrap();
+    let path = dir.path().join("WORKFLOW.md");
+    let replace_workflow = |mode: &str, model: &str| {
+        let contents = format!(
+            "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $LANG\n  required_labels: [test]\nworkspace:\n  source: {}\n  root: copies\npolling:\n  interval_ms: 20\nagent:\n  kind: antigravity\nantigravity:\n  executable: {}\n  mode: {mode}\n  model: {model}\n---\n",
+            json!(source),
+            json!(FAKE_AGY),
+        );
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, contents).unwrap();
+        fs::rename(replacement, &path).unwrap();
+    };
+    replace_workflow("accept-edits", "old-model");
+    let ticket = |id: &str| Ticket {
+        id: id.into(),
+        identifier: id.into(),
+        title: id.into(),
+        state: "open".into(),
+        labels: vec!["test".into()],
+        dispatchable: true,
+        ..Default::default()
+    };
+    let mut first = ticket("first");
+    let second = ticket("second");
+    let first_cwd = workspaces.path(&first);
+    let second_cwd = workspaces.path(&second);
+    let (tickets, tracked) = watch::channel(vec![first.clone()]);
+    let tracker = ReloadTracker(tracked);
+    let (configured, mut configurations) = mpsc::unbounded_channel();
+    let runner = Orchestrator::from_workflow(path.clone(), move |workflow| {
+        let settings = &workflow.settings;
+        let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
+            .map_err(|error| error.to_string())?;
+        let agent = Antigravity::new(&settings.antigravity, "LANG")?;
+        configured.send(()).unwrap();
+        Ok((workspaces, tracker.clone(), agent))
+    })
+    .unwrap();
+    assert_eq!(configurations.try_recv(), Ok(()));
+    let (shutdown, stop) = watch::channel(false);
+    let task = tokio::spawn(runner.run(stop));
+
+    timeout(Duration::from_secs(8), async {
+        let wait_until_ready = async |cwd: &Path| {
+            while !cwd.join("ready.txt").is_file() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        wait_until_ready(&first_cwd).await;
+        assert_argv(
+            &first_cwd,
+            &["--mode", "accept-edits", "--model", "old-model"],
+        );
+        replace_workflow("auto", "new-model");
+        assert_eq!(configurations.recv().await, Some(()));
+
+        replace_workflow("plan", "new-model");
+        first.state = "closed".into();
+        tickets.send(vec![first, second]).unwrap();
+        // Removal of the running ticket's workspace proves reconciliation continued.
+        while first_cwd.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(150), wait_until_ready(&second_cwd))
+                .await
+                .is_err()
+        );
+        assert!(!second_cwd.exists());
+        assert!(configurations.try_recv().is_err());
+
+        replace_workflow("auto", "new-model");
+        wait_until_ready(&second_cwd).await;
+        assert_argv(&second_cwd, &["--mode", "auto", "--model", "new-model"]);
+    })
+    .await
+    .unwrap();
+
+    shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

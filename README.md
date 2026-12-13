@@ -223,7 +223,7 @@ le [périmètre du ticket](docs/github-adapter-profile.md#outils-natifs).
 | Agent | Politique effective | Traitement headless |
 | --- | --- | --- |
 | Codex | Défauts durcis et surcharges détaillés ci-dessous. | Meloetta répond `decline` aux approbations de commande et de fichier, même avec une politique personnalisée. Les demandes d’entrée utilisateur telles que `item/tool/requestUserInput` reçoivent une erreur JSON-RPC `-32601`. Un appel d’outil dynamique indisponible reçoit un résultat d’échec. La suite du tour dépend de la réponse de l’app-server et des délais du service. |
-| Antigravity | `agy` applique les permissions, le mode et les contrôles d’isolation de sa configuration locale. Le bloc `antigravity` règle l’exécutable et les délais. [Permissions headless Antigravity](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode) | Meloetta fournit le prompt puis ferme l’entrée. La CLI peut refuser une action demandant une approbation tout en poursuivant le traitement. Un refus reconnu dans le flux ou les diagnostics bloque la tentative en `antigravity_permission_denied`, même avec un code de sortie nul. |
+| Antigravity | Le mode suit la configuration locale quand `antigravity.mode` est omis, avec une surcharge optionnelle (`accept-edits` ou `auto`) transmise via `--mode`. Les permissions et les contrôles d’isolation restent gérés par la CLI (`auto` exige le sandbox terminal et un compte éligible). [Permissions headless Antigravity](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode) | Meloetta fournit le prompt puis ferme l’entrée. La CLI peut refuser une action demandant une approbation tout en poursuivant le traitement. Un refus reconnu dans le flux ou les diagnostics bloque la tentative en `antigravity_permission_denied`, même avec un code de sortie nul. |
 | Grok | La CLI applique sa configuration locale quand `grok.permission_mode` et `grok.sandbox` sont omis, avec prise en compte de `GROK_SANDBOX`. Une surcharge est transmise via `--permission-mode` ou `--sandbox`. Une valeur explicite pour `grok.sandbox` remplace aussi la variable d’environnement. [Mode headless Grok](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md) | L’entrée standard est fermée. Les actions qui exigent une approbation indisponible peuvent être refusées par la CLI. Meloetta traite les refus reconnus comme `grok_permission_denied`. |
 | Claude Code | Le mode suit la configuration locale, avec une surcharge optionnelle `claude.permission_mode` transmise via `--permission-mode`. Le sandbox et les règles locales ou administrées restent gérés par la CLI. [Référence CLI Claude Code](https://code.claude.com/docs/en/cli-reference#cli-flags) | Meloetta lance `claude -p` et ferme l’entrée après le prompt. Avec `dontAsk`, la CLI applique les autorisations configurées et refuse les actions qui solliciteraient un accord. Meloetta traite les refus signalés, notamment `permission_denials` dans le résultat JSON, comme `claude_permission_denied`. |
 
@@ -311,13 +311,30 @@ antigravity:
   executable: agy
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
+  # mode: auto
+  # model: gemini-3.1-pro-high
 ```
 
 `agent.kind` accepte `codex`, `antigravity`, `grok` et `claude`. Sa valeur par défaut est
 `codex`. L’exécutable Antigravity accepte un nom sur le `PATH` ou un chemin
-absolu. Les valeurs Antigravity de l’exemple sont les défauts. Le délai
-d’inactivité peut être désactivé avec une valeur négative ou nulle. Un
-rechargement valide applique le choix du moteur aux futures tentatives.
+absolu. Les valeurs non commentées sont les défauts. Le délai d’inactivité peut
+être désactivé avec une valeur négative ou nulle. Un rechargement valide applique
+le choix du moteur, du mode et du modèle aux futures tentatives.
+
+- `antigravity.mode` accepte `accept-edits` et `auto`. La valeur explicite est
+  transmise via `--mode` et prime sur le réglage local `agentMode`. Si le champ
+  est omis, la CLI choisit le mode selon ses réglages et ses valeurs par défaut,
+  ce qui permet notamment d’utiliser le mode local `default`.
+  [Permissions en mode headless](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode)
+- `auto` exige le sandbox terminal et un compte éligible. Il est disponible à
+  partir d’Antigravity CLI 1.3.5 sur Linux et macOS et de la version 1.4.4 sur
+  Windows. Les comptes Gemini Enterprise en sont exclus. Si `auto` est
+  indisponible, la CLI utilise le mode `default`.
+  [Modes d’exécution](https://antigravity.google/docs/cli/modes/)
+- `antigravity.model` accepte une chaîne non vide, transmise via `--model`.
+  Si le champ est omis, la CLI choisit le modèle. Utilise `agy models` pour
+  lister les modèles disponibles.
+  [Options de la CLI](https://antigravity.google/docs/cli/reference/#command-line-flags)
 
 Antigravity traite un prompt rendu par tentative dans le répertoire du ticket.
 Le tableau de bord affiche l’activité, les motifs d’échec, la durée de la
