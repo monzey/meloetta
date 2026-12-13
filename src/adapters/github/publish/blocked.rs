@@ -1,6 +1,6 @@
 use super::{Publisher, review::matching_label, ticket_number};
 use crate::{
-    agent::{BlockedReport, sanitize_blocked_excerpt},
+    agent::{BlockedReport, SecretRedactor},
     tracker::{Ticket, normalized},
     workflow::AgentKind,
 };
@@ -64,7 +64,12 @@ impl Publisher {
         if blocked.comment {
             let marker = blocked_marker(&report.reason);
             if !self.has_blocked_comment(&issue, &marker).await? {
-                let body = format_blocked_comment(report, &marker);
+                let secrets = SecretRedactor::new(
+                    [self.token.to_string(), self.tracker_token.clone()]
+                        .into_iter()
+                        .chain(self.additional_log_secrets.iter().cloned()),
+                );
+                let body = format_blocked_comment(report, &marker, &secrets);
                 let created = self
                     .api
                     .request(
@@ -193,7 +198,11 @@ fn readable_reason(code: &str) -> String {
     }
 }
 
-fn format_blocked_comment(report: &BlockedReport, marker: &str) -> String {
+fn format_blocked_comment(
+    report: &BlockedReport,
+    marker: &str,
+    secrets: &SecretRedactor,
+) -> String {
     let agent = match report.agent_kind {
         Some(AgentKind::Codex) => "Codex (`codex`)",
         Some(AgentKind::Antigravity) => "Antigravity (`antigravity`)",
@@ -206,20 +215,13 @@ fn format_blocked_comment(report: &BlockedReport, marker: &str) -> String {
     let mut body = format!(
         "{marker}\nMeloetta a interrompu le traitement automatique de ce ticket (échec définitif).\n\n- **Agent** : {agent}\n- **Motif** : {readable} (`{code}`)"
     );
-    if let Some(excerpt) = report.excerpt.as_deref().and_then(sanitize_blocked_excerpt) {
-        body.push_str("\n\nExtrait :\n");
-        for line in excerpt.lines() {
-            if line.is_empty() {
-                body.push_str(">\n");
-            } else {
-                body.push_str("> ");
-                body.push_str(line);
-                body.push('\n');
-            }
-        }
-        if body.ends_with('\n') {
-            body.pop();
-        }
+    if let Some(excerpt) = report
+        .excerpt
+        .as_deref()
+        .and_then(|text| secrets.excerpt(text))
+    {
+        body.push_str("\n\nExtrait :\n> ");
+        body.push_str(excerpt.as_str());
     }
     body
 }

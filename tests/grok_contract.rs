@@ -45,6 +45,7 @@ fn run(cwd: &Path) -> Run {
         ticket,
         cwd: cwd.canonicalize().unwrap(),
         max_turns: 20,
+        secrets: Default::default(),
     }
 }
 
@@ -206,8 +207,11 @@ async fn distinguishes_auth_permission_quota_and_runtime_failures() {
         let (_stop, cancel) = watch::channel(false);
         let (events, _receiver) = mpsc::unbounded_channel();
         assert_eq!(
-            agent.run(run(dir.path()), cancel, events).await,
-            expected,
+            agent
+                .run(run(dir.path()), cancel, events)
+                .await
+                .classification(),
+            &expected,
             "{scenario}"
         );
     }
@@ -228,11 +232,11 @@ async fn extracts_relative_and_rfc3339_quota_resets() {
     let (events, _) = mpsc::unbounded_channel();
     let before = time::OffsetDateTime::now_utc();
     let outcome = agent.run(run(dir.path()), cancel, events).await;
-    let Outcome::QuotaExhausted(Some(reset)) = outcome else {
+    let Outcome::QuotaExhausted(Some(reset)) = outcome.classification() else {
         panic!("missing relative quota deadline: {outcome:?}");
     };
     let delay = time::Duration::seconds(3_723);
-    assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(&reset));
+    assert!((before + delay..=time::OffsetDateTime::now_utc() + delay).contains(reset));
 
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(
@@ -251,7 +255,10 @@ async fn extracts_relative_and_rfc3339_quota_resets() {
         &time::format_description::well_known::Rfc3339,
     )
     .unwrap();
-    assert_eq!(outcome, Outcome::QuotaExhausted(Some(expected)));
+    assert_eq!(
+        outcome.classification(),
+        &Outcome::QuotaExhausted(Some(expected))
+    );
 }
 
 #[tokio::test]
@@ -384,4 +391,30 @@ async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
         s.kind == ActivityKind::Message && s.summary == "Modifications terminées"
     }));
     assert_eq!(summaries, vec!["Tour Grok réussi."]);
+}
+
+#[tokio::test]
+async fn returns_the_immediate_error_with_configured_values_redacted_before_truncation() {
+    for (scenario, reason, expected) in [
+        (
+            "result_secret",
+            Outcome::Transient("grok_result_failed"),
+            "[REDACTED]".into(),
+        ),
+        (
+            "diagnostic_secret",
+            Outcome::Transient("grok_diagnostic_error"),
+            format!("Error: {} [RED…", "0".repeat(487)),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), scenario, GrokSettings::default());
+        let (_stop, cancel) = watch::channel(false);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut run = run(dir.path());
+        run.secrets = meloetta::agent::SecretRedactor::new(["opaque!credential@value".into()]);
+        let (outcome, detail) = agent.run(run, cancel, events).await.into_parts();
+        assert_eq!(outcome, reason, "{scenario}");
+        assert_eq!(detail.unwrap().as_str(), expected, "{scenario}");
+    }
 }

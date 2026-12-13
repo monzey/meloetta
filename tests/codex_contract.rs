@@ -38,6 +38,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
             cwd: cwd.clone(),
             prompt: "fixture prompt".into(),
             max_turns: 1,
+            secrets: Default::default(),
         },
         receiver,
         events,
@@ -135,6 +136,7 @@ async fn returns_transient_timeout_and_terminates_process() {
                 cwd: dir.path().canonicalize().unwrap(),
                 prompt: String::new(),
                 max_turns: 1,
+                secrets: Default::default(),
             },
             receiver,
             events,
@@ -186,12 +188,64 @@ async fn reports_explicit_account_quota_only() {
                     cwd: dir.path().canonicalize().unwrap(),
                     prompt: "fixture prompt".into(),
                     max_turns: 1,
+                    secrets: Default::default(),
                 },
                 cancel,
                 events,
             )
             .await;
-        assert_eq!(result, expected, "{scenario}");
+        assert_eq!(result.classification(), &expected, "{scenario}");
+    }
+}
+
+#[tokio::test]
+async fn returns_a_safe_detail_for_failed_turns_and_rejected_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    for (scenario, reason, expected) in [
+        (
+            "request_secret",
+            Outcome::Permanent("agent_request_rejected"),
+            "[REDACTED]".into(),
+        ),
+        (
+            "turn_secret",
+            Outcome::Permanent("agent_turn_failed"),
+            format!("{} [RED…", "0".repeat(494)),
+        ),
+    ] {
+        let agent = Codex::new(
+            CodexSettings {
+                command: format!("bash '{script}' {scenario}"),
+                ..CodexSettings::default()
+            },
+            "MELOETTA_TEST_SECRET".into(),
+        );
+        let (_stop, cancel) = watch::channel(false);
+        let (events, _) = mpsc::unbounded_channel();
+        let result = agent
+            .run(
+                Run {
+                    agent_kind: meloetta::workflow::AgentKind::Codex,
+                    key: 1,
+                    ticket: Default::default(),
+                    cwd: dir.path().canonicalize().unwrap(),
+                    prompt: "fixture prompt".into(),
+                    max_turns: 1,
+                    secrets: meloetta::agent::SecretRedactor::new([
+                        "opaque!credential@value".into()
+                    ]),
+                },
+                cancel,
+                events,
+            )
+            .await;
+        let (outcome, detail) = result.into_parts();
+        assert_eq!(outcome, reason, "{scenario}");
+        assert_eq!(detail.unwrap().as_str(), expected, "{scenario}");
     }
 }
 
@@ -220,6 +274,7 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
             cwd,
             prompt: "fixture prompt".into(),
             max_turns: 1,
+            secrets: Default::default(),
         },
         receiver,
         events,
@@ -321,6 +376,7 @@ async fn run_recorded_codex(
             cwd: cwd.to_path_buf(),
             prompt: "fixture prompt".into(),
             max_turns,
+            secrets: Default::default(),
         },
         receiver,
         events,

@@ -13,7 +13,7 @@ use meloetta::{
     },
     agent::{
         Agent, BlockedReport, MergeConflict, ReadyReview, ReviewCheck, ReviewOutcome, ReviewTarget,
-        Run, SessionEvent,
+        Run, SecretRedactor, SessionEvent,
     },
     dashboard,
     orchestrator::Orchestrator,
@@ -95,6 +95,7 @@ async fn main() -> ExitCode {
 }
 
 struct WorkflowAgents {
+    secrets: SecretRedactor,
     codex: Option<Codex>,
     antigravity: Option<Antigravity>,
     grok: Option<Grok>,
@@ -103,6 +104,10 @@ struct WorkflowAgents {
 }
 
 impl Agent for WorkflowAgents {
+    fn diagnostic_secrets(&self) -> SecretRedactor {
+        self.secrets.clone()
+    }
+
     fn supports_publication(&self, kind: AgentKind) -> bool {
         match kind {
             AgentKind::Codex => self
@@ -263,9 +268,21 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .then(|| Claude::new(&config.claude, tracker_secret))
         .transpose()?;
     let tracker_token = config.tracker.provider.token()?;
+    let mut secrets = vec![tracker_token.clone()];
+    for name in [
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            secrets.push(value);
+        }
+    }
     let publisher = if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
+        secrets.push(token.clone());
         let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
         if let Some(review) = &publication.review {
             publisher = publisher.with_review(review.clone()).with_log_secrets(
@@ -299,6 +316,7 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         workspaces,
         tracker,
         WorkflowAgents {
+            secrets: SecretRedactor::new(secrets),
             codex,
             antigravity,
             grok,

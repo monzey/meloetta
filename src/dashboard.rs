@@ -159,6 +159,8 @@ struct Issue {
     issue_url: Option<String>,
     last_event: Stamp,
     last_result: Option<Stamp>,
+    #[serde(skip)]
+    last_error: Option<String>,
     review: Option<Review>,
     current_activity: Option<ActivityStep>,
     #[serde(skip)]
@@ -255,6 +257,7 @@ struct IssueDetail<'a> {
     retryable: bool,
     activity: Vec<&'a ActivityStep>,
     last_turn_summary: Option<&'a str>,
+    last_error: Option<&'a str>,
     git: Option<GitOverview>,
 }
 
@@ -303,6 +306,7 @@ impl Dashboard {
                 issue_url: None,
                 last_event: stamp.clone(),
                 last_result: None,
+                last_error: None,
                 review: None,
                 current_activity: None,
                 activity: VecDeque::new(),
@@ -329,6 +333,19 @@ impl Dashboard {
         self.record_with_step(ticket, event, reason, result, step);
     }
 
+    pub fn record_result(
+        &mut self,
+        ticket: &Ticket,
+        event: &'static str,
+        reason: Option<&str>,
+        error_detail: Option<&str>,
+    ) {
+        self.record(ticket, event, reason, true);
+        if let Some(issue) = self.issues.get_mut(&ticket.id) {
+            issue.last_error = error_detail.map(str::to_owned);
+        }
+    }
+
     fn record_with_step(
         &mut self,
         ticket: &Ticket,
@@ -341,6 +358,7 @@ impl Dashboard {
         let issue = self.ensure_issue(ticket, stamp.clone());
         if result {
             issue.last_result = Some(stamp.clone());
+            issue.last_error = None;
         }
         issue.last_event = stamp;
         if let Some(step) = step {
@@ -801,6 +819,7 @@ async fn issue(
         retryable,
         activity: issue.activity.iter().collect(),
         last_turn_summary: issue.last_turn_summary.as_deref(),
+        last_error: issue.last_error.as_deref(),
         git,
     }))
     .into_response()
@@ -1264,6 +1283,36 @@ mod tests {
                 "failed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn detail_keeps_the_error_until_the_next_result() {
+        let (mut dashboard, state) = Dashboard::new();
+        let router = state.router();
+        let ticket = Ticket {
+            id: "1".into(),
+            identifier: "GH-1".into(),
+            ..Ticket::default()
+        };
+        dashboard.record_result(
+            &ticket,
+            "retryable_failure",
+            Some("agent_turn_failed"),
+            Some("Commande refusée [REDACTED]"),
+        );
+        dashboard.record(&ticket, "retry_scheduled", None, false);
+        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+        let response = get(&router, "/api/v1/GH-1").await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["last_error"], "Commande refusée [REDACTED]");
+
+        dashboard.record(&ticket, "completed", None, true);
+        dashboard.publish(vec![], vec![], HashSet::new(), HashMap::new(), None);
+        let response = get(&router, "/api/v1/GH-1").await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail.get("last_error"), Some(&Value::Null));
     }
 
     #[tokio::test]

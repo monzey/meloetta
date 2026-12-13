@@ -3,7 +3,7 @@ mod recovery;
 use crate::{
     agent::{
         ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, ReadyReview, ReviewOutcome,
-        ReviewTarget, Run, SessionEvent, TokenUsage, sanitize_blocked_excerpt,
+        ReviewTarget, Run, SecretRedactor, SessionEvent, TokenUsage,
     },
     dashboard::{self, Dashboard, DashboardState, OperatorCommand, RetryCommandResult, Totals},
     tracker::{Routing, Ticket, Tracker, normalized},
@@ -50,6 +50,7 @@ struct Running<T> {
     turn_count: u64,
     last_activity: Instant,
     last_excerpt: Option<String>,
+    secrets: SecretRedactor,
     reported_tokens: TokenUsage,
     reported_duration: Option<Duration>,
     stop: watch::Sender<bool>,
@@ -1026,6 +1027,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let path = workspace.path(&ticket);
         let (stop, mut cancellation) = watch::channel(false);
         let events = self.events.clone();
+        let secrets = self.agent.diagnostic_secrets();
         let run = self.agent.run(
             Run {
                 key,
@@ -1034,6 +1036,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 cwd: path.clone(),
                 prompt,
                 max_turns: self.workflow.settings.agent.max_turns,
+                secrets: secrets.clone(),
             },
             cancellation.clone(),
             events.clone(),
@@ -1072,6 +1075,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 turn_count: 0,
                 last_activity: started_at,
                 last_excerpt: None,
+                secrets,
                 reported_tokens: TokenUsage::default(),
                 reported_duration: None,
                 stop,
@@ -1143,16 +1147,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             } => {
                 run.last_activity = Instant::now();
                 if run.stop_reason.is_none() {
-                    if let Some(summary) =
-                        turn_summary.as_deref().and_then(sanitize_blocked_excerpt)
+                    if let Some(summary) = turn_summary
+                        .as_deref()
+                        .and_then(|text| run.secrets.excerpt(text))
                     {
-                        run.last_excerpt = Some(summary);
+                        run.last_excerpt = Some(summary.as_str().to_owned());
                     } else if let Some(failed) = step
                         .as_ref()
                         .filter(|step| step.status == Some(ActivityStatus::Failed))
-                        && let Some(summary) = sanitize_blocked_excerpt(&failed.summary)
+                        && let Some(summary) = run.secrets.excerpt(&failed.summary)
                     {
-                        run.last_excerpt = Some(summary);
+                        run.last_excerpt = Some(summary.as_str().to_owned());
                     }
                 }
                 if run.stop_reason.is_none()
@@ -1248,6 +1253,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 finished_at,
                 ..
             } => {
+                let (outcome, error_detail) = outcome.into_parts();
+                let error_detail = error_detail.as_ref().map(|detail| detail.as_str());
                 let run = self.running.remove(&key).expect("checked active run");
                 self.recovery_dirty = true;
                 let duration = finished_at.saturating_duration_since(run.started_at);
@@ -1332,7 +1339,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 }
                 tracing::info!(event = "attempt_finished", issue_id = %run.ticket.id,
                     issue_identifier = %run.ticket.identifier, attempt_key = key,
-                    session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome,
+                    session_id = run.session.as_deref(), path = %run.path.display(), agent_kind = ?run.agent_kind, ?outcome, error_detail,
                     duration_seconds = duration.as_secs_f64(),
                     reported_duration_seconds = run.reported_duration.map(|duration| duration.as_secs_f64()));
                 let totals = self.metrics.by_agent.entry(run.agent_kind).or_default();
@@ -1360,9 +1367,18 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             unreachable!("publication outcome normalized")
                         }
                         (_, Outcome::Cancelled) => ("cancelled", None),
+                        (_, Outcome::WithDetail(..)) => {
+                            unreachable!("diagnostic already extracted")
+                        }
                     };
                     if same_scope {
-                        dashboard.record(&run.ticket, event, reason, true);
+                        let detail = match event {
+                            "failed" | "retryable_failure" | "agent_quota_exhausted" => {
+                                error_detail
+                            }
+                            _ => None,
+                        };
+                        dashboard.record_result(&run.ticket, event, reason, detail);
                     } else {
                         dashboard.forget(&run.ticket.id);
                     }
@@ -1486,7 +1502,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                                 &run.ticket,
                                 Some(run.agent_kind),
                                 reason,
-                                run.last_excerpt.as_deref(),
+                                error_detail.or(run.last_excerpt.as_deref()),
                             )
                             .await;
                         }
@@ -1519,6 +1535,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     }
                     Outcome::PublicationPending => unreachable!("publication outcome normalized"),
                     Outcome::Cancelled => {}
+                    Outcome::WithDetail(..) => unreachable!("diagnostic already extracted"),
                 }
             }
         }
@@ -2187,11 +2204,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if let Some(dashboard) = &mut self.dashboard {
                     dashboard.record(&retry.ticket, "failed", Some("review_pull_blocked"), true);
                 }
+                let excerpt = self.agent.diagnostic_secrets().excerpt(&target.pull_url);
                 self.report_blocked(
                     &retry.ticket,
                     None,
                     "review_pull_blocked",
-                    Some(&target.pull_url),
+                    excerpt.as_ref().map(|detail| detail.as_str()),
                 )
                 .await;
                 let id = retry.ticket.id.clone();
@@ -2232,9 +2250,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             if let Some(dashboard) = &mut self.dashboard {
                 dashboard.record(&retry.ticket, "failed", Some(MAX_FAILURES_REACHED), true);
             }
-            let excerpt = ci_run_url.as_deref().or(Some(target.pull_url.as_str()));
-            self.report_blocked(&retry.ticket, None, MAX_FAILURES_REACHED, excerpt)
-                .await;
+            let excerpt = self
+                .agent
+                .diagnostic_secrets()
+                .excerpt(ci_run_url.as_deref().unwrap_or(&target.pull_url));
+            self.report_blocked(
+                &retry.ticket,
+                None,
+                MAX_FAILURES_REACHED,
+                excerpt.as_ref().map(|detail| detail.as_str()),
+            )
+            .await;
             let id = retry.ticket.id.clone();
             self.blocked.insert(
                 id,
@@ -2510,7 +2536,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let report = BlockedReport {
             agent_kind,
             reason: reason.into(),
-            excerpt: excerpt.and_then(sanitize_blocked_excerpt),
+            excerpt: excerpt.map(str::to_owned),
         };
         match self.agent.report_blocked(ticket, &report).await {
             Ok(()) => tracing::info!(

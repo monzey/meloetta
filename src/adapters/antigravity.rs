@@ -4,9 +4,9 @@ use crate::{
         publication, resolve_executable, terminate,
     },
     agent::{
-        ActivityKind, ActivityStatus, ActivityStep, Agent, MAX_ACTIVITY_SUMMARY_CHARS, Outcome,
-        Run, SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
-        sanitize_summary, sanitize_turn_summary,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Diagnostic, MAX_ACTIVITY_SUMMARY_CHARS,
+        Outcome, Run, SecretRedactor, SessionEvent, TokenUsage, extract_agent_tool_name,
+        relative_path_summary, sanitize_summary, sanitize_turn_summary,
     },
     workflow::{AgentKind, AntigravitySettings},
 };
@@ -199,7 +199,8 @@ impl Agent for Antigravity {
                 result = refreshed => match result {
                     Ok(Ok(())) => completed,
                     // A tracker read failure after local success cannot undo the work.
-                    Ok(Err(Outcome::Transient(_))) if completed == Outcome::LocalHandoff => completed,
+                    Ok(Err(ref outcome)) if completed == Outcome::LocalHandoff
+                        && matches!(outcome.classification(), Outcome::Transient(_)) => completed,
                     Ok(Err(outcome)) => outcome,
                     Err(_) => Outcome::Cancelled,
                 }
@@ -224,35 +225,37 @@ async fn exchange(
             message.push(b'\n');
             input.write_all(&message).await
         },
-        read_stream(stdout, run.key, &run.cwd, events),
-        read_diagnostics(stderr),
+        read_stream(stdout, run.key, &run.cwd, &run.secrets, events),
+        read_diagnostics(stderr, &run.secrets),
     );
     let status = child
         .wait()
         .await
         .map_err(|_| Outcome::Transient("antigravity_wait_failed"))?;
     let diagnostics = diagnostics?;
-    if let Some(blockage @ (Blockage::Permission | Blockage::Authentication)) = diagnostics {
-        return Err(blockage.outcome());
-    }
-    if let Err(Outcome::QuotaExhausted(reset)) = stream {
-        return Err(Blockage::Quota(reset)
-            .max(diagnostics.unwrap_or(Blockage::Failure))
-            .outcome());
-    }
-    if let Some(quota @ Blockage::Quota(_)) = diagnostics
-        && !matches!(
-            stream,
-            Err(Outcome::Permanent(
+    let diagnostic_kind = diagnostics.as_ref().map(|diagnostic| diagnostic.kind);
+    let stream_kind = stream.as_ref().err().map(Outcome::classification);
+    let prefer_diagnostics = match (diagnostic_kind, stream_kind) {
+        (Some(Blockage::Permission | Blockage::Authentication), _) => true,
+        (Some(Blockage::Quota(reset)), Some(Outcome::QuotaExhausted(stream_reset))) => {
+            reset > *stream_reset
+        }
+        (Some(Blockage::Quota(_)), error) => !matches!(
+            error,
+            Some(Outcome::Permanent(
                 "antigravity_permission_denied" | "antigravity_authentication_required"
             ))
-        )
-    {
-        return Err(quota.outcome());
+        ),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if prefer_diagnostics {
+        return Err(diagnostics
+            .expect("selected diagnostic")
+            .outcome(Blockage::outcome));
     }
-    stream?;
-    if let Some(blockage) = diagnostics {
-        return Err(blockage.outcome());
+    if let Err(outcome) = stream {
+        return Err(outcome.with_detail(diagnostics.and_then(|diagnostic| diagnostic.detail)));
     }
     written.map_err(|_| Outcome::Transient("antigravity_input_closed"))?;
     if !status.success() {
@@ -295,6 +298,7 @@ fn blockage(text: &str) -> Option<Blockage> {
     {
         Some(Blockage::Authentication)
     } else if [
+        "permission check failed for unsandboxed",
         "permission denied",
         "permission_denied",
         "permission required",
@@ -377,24 +381,35 @@ async fn line(
 
 async fn read_diagnostics(
     mut stderr: impl AsyncBufRead + Unpin,
-) -> Result<Option<Blockage>, Outcome> {
+    secrets: &SecretRedactor,
+) -> Result<Option<Diagnostic<Blockage>>, Outcome> {
     let mut buffer = Vec::new();
     let mut blocked = None;
     while line(&mut stderr, &mut buffer).await? {
         let line = String::from_utf8_lossy(&buffer);
         let diagnostic = line
             .trim()
-            .strip_prefix("AGY_ERROR: ")
+            .strip_prefix("AGY_ERROR:")
             .and_then(|json| serde_json::from_str::<Value>(json).ok());
-        let signal = if let Some(diagnostic) = diagnostic {
-            [&diagnostic["status"], &diagnostic["short_error"]]
-                .into_iter()
-                .filter_map(|field| field.as_str().and_then(blockage))
-                .max()
-        } else {
-            blockage(&line)
-        };
-        blocked = blocked.max(signal);
+        if let Some(diagnostic) = diagnostic {
+            let detail = diagnostic_text(&[
+                &diagnostic["short_error"],
+                &diagnostic["message"],
+                &diagnostic["status"],
+            ]);
+            let kind = [
+                &diagnostic["status"],
+                &diagnostic["short_error"],
+                &diagnostic["message"],
+            ]
+            .into_iter()
+            .filter_map(|field| field.as_str().and_then(blockage))
+            .max()
+            .unwrap_or(Blockage::Failure);
+            Diagnostic::keep(&mut blocked, kind, detail, secrets);
+        } else if let Some(kind) = blockage(&line) {
+            Diagnostic::keep(&mut blocked, kind, Some(&line), secrets);
+        }
     }
     Ok(blocked)
 }
@@ -403,16 +418,18 @@ async fn read_stream(
     mut stdout: impl AsyncBufRead + Unpin,
     key: u64,
     cwd: &Path,
+    secrets: &SecretRedactor,
     events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<(), Outcome> {
     let mut buffer = Vec::new();
     let mut terminal = None;
     let mut blocked = None;
     let mut tool_failed = false;
+    let mut tool_detail = None;
     let mut usage = StreamUsage::default();
     let mut responses = StreamResponses::default();
     while line(&mut stdout, &mut buffer).await? {
-        let message: Value = serde_json::from_slice(&buffer)
+        let mut message: Value = serde_json::from_slice(&buffer)
             .map_err(|_| Outcome::Permanent("antigravity_invalid_json"))?;
         match message["event"].as_str() {
             Some("init")
@@ -425,21 +442,37 @@ async fn read_stream(
                 });
             }
             Some("step_update") => {
-                let step = &message["step_update"];
-                let error = &step["tool_info"]["error"];
+                let tool = &message["step_update"]["tool_info"];
+                let error = &tool["error"];
                 if !error.is_null() {
                     tool_failed = true;
-                    for detail in [&error["type"], &error["message"], error] {
-                        blocked = blocked.max(
-                            detail
-                                .as_str()
-                                .and_then(blockage)
-                                .filter(|signal| !matches!(signal, Blockage::Quota(_))),
-                        );
+                    let detail = diagnostic_text(&[
+                        &error["message"],
+                        error,
+                        &tool["command"],
+                        &tool["args"]["CommandLine"],
+                        &tool["args"]["command"],
+                        &tool["name"],
+                        &error["type"],
+                    ]);
+                    if let Some(kind) = [&error["type"], &error["message"], error]
+                        .into_iter()
+                        .filter_map(|field| field.as_str().and_then(blockage))
+                        .filter(|kind| !matches!(kind, Blockage::Quota(_)))
+                        .max()
+                    {
+                        Diagnostic::keep(&mut blocked, kind, detail, secrets);
                     }
+                    tool_detail = detail
+                        .and_then(|text| secrets.excerpt(text))
+                        .or(tool_detail);
+                }
+                let step = &mut message["step_update"];
+                if step["step_type"] != "agent_response" {
+                    secrets.redact_fields(step);
                 }
                 let (activity, turn_summary) = match step["step_type"].as_str() {
-                    Some("agent_response") => responses.update(step),
+                    Some("agent_response") => responses.update(step, secrets),
                     Some("user_input" | "checkpoint") => (None, None),
                     _ => (extract_step_activity(step, cwd), None),
                 };
@@ -458,16 +491,25 @@ async fn read_stream(
                 }
             }
             Some("result") if terminal.is_none() => {
-                let result = &message["result"];
+                let result = &mut message["result"];
                 let error = &result["error"];
-                blocked = blocked.max(error.as_str().and_then(blockage));
+                let detail = diagnostic_text(&[&error["message"], error, &error["type"]]);
+                if let Some(kind) = detail.and_then(blockage) {
+                    Diagnostic::keep(&mut blocked, kind, detail, secrets);
+                }
                 let ok = result["status"].as_str() == Some("SUCCESS")
                     && (error.is_null() || error.as_str() == Some(""));
-                terminal = Some(match result["status"].as_str() {
-                    Some("SUCCESS") if error.is_null() || error.as_str() == Some("") => Ok(()),
-                    Some("WAITING") => Err(Outcome::Permanent("antigravity_waiting_for_input")),
-                    _ => Err(Outcome::Transient("antigravity_result_failed")),
+                terminal = Some(if ok {
+                    Ok(())
+                } else {
+                    let outcome = if result["status"] == "WAITING" {
+                        Outcome::Permanent("antigravity_waiting_for_input")
+                    } else {
+                        Outcome::Transient("antigravity_result_failed")
+                    };
+                    Err(outcome.with_detail(detail.and_then(|text| secrets.excerpt(text))))
                 });
+                secrets.redact_fields(result);
                 let (activity, turn_summary) = extract_result_activity(result, ok);
                 let _ = events.send(SessionEvent::Activity {
                     key,
@@ -488,11 +530,14 @@ async fn read_stream(
         }
     }
     if let Some(blocked) = blocked {
-        return Err(blocked.outcome());
+        return Err(blocked.outcome(Blockage::outcome));
     }
-    terminal.ok_or(Outcome::Transient("antigravity_missing_result"))??;
+    let terminal = terminal.unwrap_or(Err(Outcome::Transient("antigravity_missing_result")));
+    if let Err(outcome) = terminal {
+        return Err(outcome.with_detail(tool_detail));
+    }
     if tool_failed {
-        return Err(Outcome::Transient("antigravity_tool_failed"));
+        return Err(Outcome::Transient("antigravity_tool_failed").with_detail(tool_detail));
     }
     Ok(())
 }
@@ -503,7 +548,11 @@ struct StreamResponses {
 }
 
 impl StreamResponses {
-    fn update(&mut self, step: &Value) -> (Option<ActivityStep>, Option<String>) {
+    fn update(
+        &mut self,
+        step: &Value,
+        secrets: &SecretRedactor,
+    ) -> (Option<ActivityStep>, Option<String>) {
         const MAX_PENDING_RESPONSES: usize = 50;
 
         let index = step["step_index"].as_u64();
@@ -531,7 +580,7 @@ impl StreamResponses {
                 }
                 response.append(delta);
                 let preview = if response.truncated || delta.contains(char::is_whitespace) {
-                    response.preview()
+                    response.preview(secrets)
                 } else {
                     None
                 };
@@ -543,12 +592,13 @@ impl StreamResponses {
                     .map(|(_, response)| response)
                     .unwrap_or_default();
                 response.append(delta);
+                let text = secrets.redact(&response.text);
                 let step = ActivityStep::new(
                     ActivityKind::Message,
-                    &response.text,
+                    &text,
                     Some(ActivityStatus::Completed),
                 );
-                (step, sanitize_turn_summary(&response.text))
+                (step, sanitize_turn_summary(&text))
             }
             _ => (None, None),
         }
@@ -582,14 +632,14 @@ impl ResponseText {
         }
     }
 
-    fn preview(&mut self) -> Option<String> {
+    fn preview(&mut self, secrets: &SecretRedactor) -> Option<String> {
         // Wait for a word boundary so a secret split across deltas is redacted as a whole.
         let text = if self.truncated {
             &self.text
         } else {
             self.text.rsplit_once(char::is_whitespace)?.0
         };
-        let summary = sanitize_turn_summary(text)?;
+        let summary = sanitize_turn_summary(&secrets.redact(text))?;
         if self.last_preview.as_ref() == Some(&summary) {
             return None;
         }
@@ -777,6 +827,12 @@ fn extract_result_activity(result: &Value, ok: bool) -> (Option<ActivityStep>, O
         );
     }
     (None, None)
+}
+
+fn diagnostic_text<'a>(values: &[&'a Value]) -> Option<&'a str> {
+    values
+        .iter()
+        .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))
 }
 
 fn first_str<'a>(values: &[&'a Value]) -> Option<&'a str> {

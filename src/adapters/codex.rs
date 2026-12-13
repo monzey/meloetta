@@ -4,8 +4,9 @@ use crate::{
         terminate,
     },
     agent::{
-        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
-        extract_agent_tool_name, relative_path_summary, sanitize_turn_summary,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SecretRedactor,
+        SessionEvent, TokenUsage, extract_agent_tool_name, relative_path_summary,
+        sanitize_turn_summary,
     },
     workflow::{AgentKind, CodexSettings},
 };
@@ -34,6 +35,7 @@ struct Session<'a> {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     key: u64,
+    secrets: &'a SecretRedactor,
     cwd: PathBuf,
     has_publisher: bool,
     thread_id: Option<String>,
@@ -123,6 +125,7 @@ impl Agent for Codex {
                 input: child.stdin.take().expect("piped stdin"),
                 output: BufReader::new(child.stdout.take().expect("piped stdout")),
                 key: run.key,
+                secrets: &run.secrets,
                 cwd: run.cwd.clone(),
                 has_publisher: publisher.is_some(),
                 thread_id: None,
@@ -198,7 +201,11 @@ impl Session<'_> {
     }
 
     fn activity_event(&self, message: &Value) -> SessionEvent {
-        let (step, turn_summary) = extract_activity(message, &self.cwd, self.has_publisher);
+        let mut activity = message.clone();
+        if let Some(params) = activity.get_mut("params") {
+            self.secrets.redact_fields(params);
+        }
+        let (step, turn_summary) = extract_activity(&activity, &self.cwd, self.has_publisher);
         SessionEvent::Activity {
             key: self.key,
             step,
@@ -314,8 +321,13 @@ impl Session<'_> {
                 let message = self.receive().await?;
                 if !self.reject(&message).await? && message.get("id") == Some(&id) {
                     return message.get("result").cloned().ok_or_else(|| {
-                        self.quota_error(&message["error"]["data"])
+                        let error = &message["error"];
+                        self.quota_error(&error["data"])
                             .unwrap_or(Outcome::Permanent("agent_request_rejected"))
+                            .with_detail(
+                                codex_error_message(error)
+                                    .and_then(|text| self.secrets.excerpt(text)),
+                            )
                     });
                 }
             }
@@ -442,6 +454,7 @@ impl Session<'_> {
         run: &Run,
         publisher: Option<&Publisher>,
     ) -> Result<(), Outcome> {
+        let mut diagnostic = None;
         loop {
             let message = timeout(silence, self.receive())
                 .await
@@ -452,9 +465,16 @@ impl Session<'_> {
                 && params["threadId"] == thread
                 && params["turnId"] == turn
                 && params["willRetry"].as_bool() == Some(false)
-                && let Some(outcome) = self.quota_error(&params["error"])
             {
-                return Err(outcome);
+                let error = &params["error"];
+                if let Some(detail) =
+                    codex_error_message(error).and_then(|text| self.secrets.excerpt(text))
+                {
+                    diagnostic = Some(detail);
+                }
+                if let Some(outcome) = self.quota_error(error) {
+                    return Err(outcome.with_detail(diagnostic));
+                }
             }
             if let Some((publisher, id)) =
                 publisher.zip(message.get("id").filter(|id| id.is_string() || id.is_i64()))
@@ -489,7 +509,7 @@ impl Session<'_> {
                 && params["turn"]["id"] == turn
             {
                 let turn = &params["turn"];
-                return match turn["status"].as_str() {
+                let outcome = match turn["status"].as_str() {
                     Some("completed") => Ok(()),
                     Some("interrupted") => Err(Outcome::Transient("agent_interrupted")),
                     Some("failed") if let Some(outcome) = self.quota_error(&turn["error"]) => {
@@ -510,9 +530,21 @@ impl Session<'_> {
                     }
                     _ => Err(Outcome::Permanent("agent_turn_failed")),
                 };
+                return outcome.map_err(|outcome| {
+                    let detail = codex_error_message(&turn["error"])
+                        .and_then(|text| self.secrets.excerpt(text))
+                        .or(diagnostic);
+                    outcome.with_detail(detail)
+                });
             }
         }
     }
+}
+
+fn codex_error_message(error: &Value) -> Option<&str> {
+    [&error["message"], &error["additionalDetails"], error]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))
 }
 
 fn tool_reply(id: &Value, success: bool, text: &str) -> Value {

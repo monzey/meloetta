@@ -35,6 +35,7 @@ fn fixture(scenario: &str, turn_timeout_ms: u64) -> (tempfile::TempDir, Claude, 
         cwd: cwd.path().canonicalize().unwrap(),
         prompt: "GH-73\nVérifier la copie.\n".into(),
         max_turns: 20,
+        secrets: Default::default(),
     };
     (cwd, agent, run)
 }
@@ -146,6 +147,8 @@ async fn maps_blockages_and_only_exposes_sanitized_details() {
     ] {
         let (_dir, agent, run) = fixture(scenario, 5_000);
         let (outcome, events) = attempt(agent, run).await;
+        let (outcome, detail) = outcome.into_parts();
+        let detail = detail.unwrap();
         assert_eq!(outcome, Outcome::Permanent(reason));
         let summaries = events
             .iter()
@@ -157,11 +160,8 @@ async fn maps_blockages_and_only_exposes_sanitized_details() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(
-            summaries
-                .iter()
-                .any(|summary| summary.contains("[REDACTED]"))
-        );
+        assert!(summaries.contains(&detail.as_str()));
+        assert!(detail.as_str().contains("[REDACTED]"));
         assert!(summaries.iter().all(
             |summary| !summary.contains("example-secret") && !summary.contains("secret-value")
         ));
@@ -195,7 +195,11 @@ async fn classifies_quota_and_invalid_completion() {
         ("stalled", Outcome::Transient("claude_turn_timeout")),
     ] {
         let (_dir, agent, run) = fixture(scenario, if scenario == "stalled" { 300 } else { 5_000 });
-        assert_eq!(attempt(agent, run).await.0, expected, "{scenario}");
+        assert_eq!(
+            attempt(agent, run).await.0.classification(),
+            &expected,
+            "{scenario}"
+        );
     }
 }
 
@@ -228,4 +232,22 @@ async fn cancellation_reaps_the_cli_process() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn uses_the_same_sanitized_detail_for_activity_and_the_outcome() {
+    for (scenario, expected) in [
+        ("secret_result", "[REDACTED]".into()),
+        ("secret_stderr", format!("{} [RED…", "0".repeat(494))),
+    ] {
+        let (_dir, agent, mut run) = fixture(scenario, 5_000);
+        run.secrets = meloetta::agent::SecretRedactor::new(["opaque!credential@value".into()]);
+        let (outcome, events) = attempt(agent, run).await;
+        assert!(matches!(outcome.classification(), Outcome::Transient(_)));
+        let (_, detail) = outcome.into_parts();
+        assert_eq!(detail.unwrap().as_str(), expected);
+        assert!(events.into_iter().any(|event| matches!(event,
+            SessionEvent::Activity { turn_summary: Some(summary), .. } if summary == expected
+        )));
+    }
 }

@@ -68,6 +68,14 @@ case "$scenario" in
     tool_denied)
         printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"call-1","tool_call":{"shellToolCall":{"args":{"command":"ls"},"result":{"spawnError":{"command":"ls","error":"Permission denied by policy"}}}},"session_id":"grok-test-1"}'
         ;;
+    result_secret)
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["opaque!credential@value"]}'
+        exit 1
+        ;;
+    diagnostic_secret)
+        printf 'Error: %0487d opaque!credential@value\n' 0 >&2
+        exit 1
+        ;;
     diagnostic_error)
         echo 'Error: backend connection dropped' >&2
         exit 1

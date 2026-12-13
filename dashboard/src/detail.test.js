@@ -305,6 +305,14 @@ test('shows the Relancer button only for retryable states and renders clear feed
         retryState,
       })));
 
+    const diagnosticHtml = renderDetail({
+      ...baseDetail,
+      last_error: 'Action refusée <outil> [REDACTED]',
+    });
+    assert.match(diagnosticHtml, /Détail de l’erreur/);
+    assert.match(diagnosticHtml, /Action refusée &lt;outil(?:>|&gt;) \[REDACTED\]/);
+    assert.doesNotMatch(renderDetail({ ...baseDetail, last_error: null }), /Détail de l’erreur/);
+
     // Retryable states: permanent failure, scheduled retry, local handoff
     const failedHtml = renderDetail({ ...baseDetail, retryable: true });
     assert.match(failedHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);

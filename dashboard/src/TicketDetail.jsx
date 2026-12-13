@@ -196,6 +196,9 @@ export default function TicketDetail(props) {
               <Show when={detail().last_result}>
                 {(result) => <ResultStatus prefix="Dernier résultat" result={result()} now={props.now} />}
               </Show>
+              <Show when={detail().last_error}>
+                {(error) => <p class="activity-summary"><strong>Détail de l’erreur</strong> {error()}</p>}
+              </Show>
               <Show when={!detail().running && !detail().retry && !detail().last_result}>
                 <p class="empty-inline">Aucune tentative active ou relance planifiée.</p>
               </Show>
