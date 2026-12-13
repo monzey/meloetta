@@ -4712,13 +4712,9 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         workflow::{GitHubBlockedSettings, GitHubPublishSettings},
     };
 
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .with_writer(Arc::new(log.reopen().unwrap()))
-            .finish(),
-    );
+    // A thread-local subscriber misses `attempt_finished` when the suite runs in parallel.
+    let capture = capture_logs();
+    tracing::callsite::rebuild_interest_cache();
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.agent.kind = AgentKind::Antigravity;
     workflow.settings.agent.max_consecutive_failures = Some(1);
@@ -4732,7 +4728,11 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         }),
     });
     let tracker = FakeTracker(Arc::new(Mutex::new(State {
-        tickets: vec![ticket("GH-1", 1), ticket("GH-2", 2), ticket("GH-3", 3)],
+        tickets: vec![
+            ticket("diag-share-1", 1),
+            ticket("diag-share-2", 2),
+            ticket("diag-share-3", 3),
+        ],
         ..State::default()
     })));
     let (tx, mut launches) = mpsc::unbounded_channel();
@@ -4775,22 +4775,22 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
             ))
             .unwrap();
         let outcome = match launch.run.ticket.identifier.as_str() {
-            "GH-1" => Outcome::Permanent("antigravity_permission_denied")
+            "diag-share-1" => Outcome::Permanent("antigravity_permission_denied")
                 .with_detail(secrets.excerpt("opaque!credential@value")),
-            "GH-2" => Outcome::Transient("antigravity_diagnostic_error")
+            "diag-share-2" => Outcome::Transient("antigravity_diagnostic_error")
                 .with_detail(secrets.excerpt(&long_detail)),
-            "GH-3" => Outcome::HandedOff,
+            "diag-share-3" => Outcome::HandedOff,
             identifier => panic!("unexpected ticket {identifier}"),
         };
         launch.finish.send(outcome).unwrap();
     }
     step(150).await;
 
-    let logs = std::fs::read_to_string(log.path()).unwrap();
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(!logs.contains("opaque!"));
-    let events: Vec<_> = logs
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    let events: Vec<_> = ["diag-share-1", "diag-share-2", "diag-share-3"]
+        .into_iter()
+        .flat_map(|id| capture.events(id))
         .filter_map(|entry| entry.get("fields").cloned())
         .collect();
     let finished: Vec<_> = events
@@ -4799,20 +4799,31 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         .collect();
     let blocked_event = events
         .iter()
-        .find(|fields| fields["event"] == "attempt_blocked" && fields["issue_identifier"] == "GH-2")
+        .find(|fields| {
+            fields["event"] == "attempt_blocked" && fields["issue_identifier"] == "diag-share-2"
+        })
         .unwrap();
     assert_eq!(blocked_event["error_detail"], long_expected);
     let reports = sink.reports.lock().unwrap().clone();
     assert_eq!(reports.len(), 2);
 
     for (identifier, reason, expected) in [
-        ("GH-1", "antigravity_permission_denied", "[REDACTED]"),
-        ("GH-2", "max_failures_reached", long_expected.as_str()),
+        ("diag-share-1", "antigravity_permission_denied", "[REDACTED]"),
+        ("diag-share-2", "max_failures_reached", long_expected.as_str()),
     ] {
         let fields = finished
             .iter()
             .find(|fields| fields["issue_identifier"] == identifier)
-            .unwrap();
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing attempt_finished for {identifier}; events={}",
+                    events
+                        .iter()
+                        .filter_map(|fields| fields.get("event").and_then(|event| event.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            });
         assert_eq!(fields["issue_id"], identifier);
         assert!(fields["session_id"].as_str().unwrap().starts_with("agent-"));
         assert_eq!(fields["error_detail"], expected);
@@ -4830,7 +4841,7 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         assert_eq!(report.reason, reason);
         assert_eq!(report.excerpt.as_deref(), Some(expected));
     }
-    let success = dashboard_json(&dashboard, "/api/v1/GH-3").await;
+    let success = dashboard_json(&dashboard, "/api/v1/diag-share-3").await;
     assert_eq!(success.get("last_error"), Some(&Value::Null));
     let _ = shutdown.send(true);
     task.await.unwrap();
