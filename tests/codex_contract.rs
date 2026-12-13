@@ -766,3 +766,60 @@ async fn hot_reloads_codex_settings_and_preserves_last_valid_config_on_error() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn codex_excludes_declared_notification_env_vars() {
+    const TEST: &str = "codex_excludes_declared_notification_env_vars";
+    if std::env::var_os("MELOETTA_CODEX_NTFY_TEST_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("MELOETTA_CODEX_NTFY_TEST_CHILD", "1")
+            .env("MELOETTA_NTFY_URL", "https://ntfy.example/secret-topic")
+            .env("MELOETTA_NTFY_TOKEN", "tk_secret_codex_token")
+            .env("SSL_CERT_FILE", "/tmp/secret-cert-as-ntfy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/check_notification_env.sh"
+    );
+    let cwd = tempfile::tempdir().unwrap();
+    let canonical = cwd.path().canonicalize().unwrap();
+    let agent = Codex::new(
+        CodexSettings {
+            command: format!("'{script}'"),
+            ..CodexSettings::default()
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    )
+    .with_removed_envs([
+        "MELOETTA_NTFY_URL".into(),
+        "MELOETTA_NTFY_TOKEN".into(),
+        "SSL_CERT_FILE".into(),
+    ]);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let _ = agent
+        .run(
+            Run {
+                key: 1,
+                agent_kind: meloetta::workflow::AgentKind::Codex,
+                ticket: Ticket::default(),
+                cwd: canonical.clone(),
+                prompt: "check env".into(),
+                max_turns: 1,
+                secrets: Default::default(),
+            },
+            cancel,
+            events,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(canonical.join("notification_env.txt")).unwrap(),
+        "||"
+    );
+}

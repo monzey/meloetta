@@ -41,7 +41,7 @@
 ### Implementation for User Story 1
 
 - [x] T004 [US1] Faire primer le quota explicite sur le refus headless, reconnaître `soft-denying` et conserver l’échéance dans `src/adapters/antigravity.rs`
-- [x] T005 [US1] Vérifier la bascule immédiate, l’agent suspendu, l’échéance et l’absence d’échec définitif de permission dans `tests/orchestration.rs`
+- [x] T005 [US1] Vérifier dans `tests/orchestration.rs` que le résultat du faux Antigravity déclenche la bascule immédiate et que les vues indiquent le quota, l’agent suspendu et l’échéance
 
 **Checkpoint**: US1 est démontrable sans changer l’ordre des agents.
 
@@ -55,7 +55,7 @@
 
 ### Tests for User Story 2
 
-- [x] T006 [US2] Couvrir le soft-refus seul, l’erreur d’outil ordinaire et l’absence de bascule sur un refus sans quota dans `tests/fixtures/fake_antigravity.sh`, `tests/antigravity_contract.rs` et `tests/orchestration.rs`
+- [x] T006 [US2] Couvrir le soft-refus seul et l’erreur d’outil ordinaire dans `tests/fixtures/fake_antigravity.sh` et `tests/antigravity_contract.rs`, puis vérifier dans `tests/orchestration.rs` que le résultat du faux Antigravity sur refus seul bloque le ticket
 
 **Checkpoint**: US1 et US2 passent ensemble. Les contrats d’authentification existants restent verts.
 

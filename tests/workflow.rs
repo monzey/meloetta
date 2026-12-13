@@ -808,3 +808,144 @@ fn claude_is_selectable_and_uses_validated_settings() {
         }
     }
 }
+
+#[test]
+fn notifications_section_is_optional_validates_ntfy_and_resolves_env_vars() {
+    use meloetta::workflow::NotificationKind;
+    use std::time::Duration;
+
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replacen("\n---\n", &format!("\n{extra}---\n"), 1));
+
+    // Absent, null, empty, or ntfy: null -> disabled with no prerequisites
+    for section in [
+        "",
+        "notifications: null\n",
+        "notifications: {}\n",
+        "notifications:\n  ntfy: null\n",
+    ] {
+        let parsed = parse(section).unwrap().settings;
+        assert!(
+            parsed
+                .notifications
+                .as_ref()
+                .and_then(|n| n.ntfy.as_ref())
+                .is_none(),
+            "{section}"
+        );
+        assert!(parsed.notification_secret_envs().is_empty(), "{section}");
+    }
+
+    // Defaults + $VAR_NAME references + hooks unaffected
+    let parsed = parse(
+        "hooks:\n  before_run: echo ok\nnotifications:\n  ntfy:\n    url: $MELOETTA_NTFY_URL\n    token: $MELOETTA_NTFY_TOKEN\n",
+    )
+    .unwrap()
+    .settings;
+    assert_eq!(parsed.hooks.before_run.as_deref(), Some("echo ok"));
+    assert_eq!(
+        parsed.notification_secret_envs(),
+        vec![
+            "MELOETTA_NTFY_URL".to_owned(),
+            "MELOETTA_NTFY_TOKEN".to_owned()
+        ]
+    );
+    let ntfy = parsed.notifications.as_ref().unwrap().ntfy.as_ref().unwrap();
+    assert_eq!(ntfy.url, "$MELOETTA_NTFY_URL");
+    assert_eq!(ntfy.token.as_deref(), Some("$MELOETTA_NTFY_TOKEN"));
+    assert_eq!(
+        ntfy.events,
+        vec![NotificationKind::PrPublished, NotificationKind::ReviewReady]
+    );
+    assert_eq!(ntfy.timeout_ms, 10_000);
+
+    // Resolution when both vars are set
+    let resolved = ntfy
+        .resolve_with(|name| match name {
+            "MELOETTA_NTFY_URL" => Some("https://ntfy.example/meloetta-topic".into()),
+            "MELOETTA_NTFY_TOKEN" => Some("tk_secret_token".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resolved.url, "https://ntfy.example/meloetta-topic");
+    assert_eq!(resolved.token.as_deref(), Some("tk_secret_token"));
+    assert_eq!(resolved.timeout, Duration::from_secs(10));
+
+    // Unset or blank token env var is treated as missing (None), while url env var missing is rejected
+    let resolved_no_token = ntfy
+        .resolve_with(|name| match name {
+            "MELOETTA_NTFY_URL" => Some("https://ntfy.example/meloetta-topic".into()),
+            "MELOETTA_NTFY_TOKEN" => Some("   ".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resolved_no_token.token, None);
+
+    let missing_url = ntfy
+        .resolve_with(|name| match name {
+            "MELOETTA_NTFY_URL" => Some("   ".into()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(missing_url.contains("notifications.ntfy.url"), "{missing_url}");
+
+    // Resolved invalid URL does not leak the secret URL in error message
+    let bad_resolved_url = ntfy
+        .resolve_with(|name| match name {
+            "MELOETTA_NTFY_URL" => Some("ftp://secret.invalid/private-topic".into()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(
+        bad_resolved_url.contains("notifications.ntfy.url"),
+        "{bad_resolved_url}"
+    );
+    assert!(
+        !bad_resolved_url.contains("private-topic"),
+        "{bad_resolved_url}"
+    );
+
+    // Custom events deduplicated, literal URL, custom timeout
+    let custom = parse(
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/team/meloetta\n    events: [pr_published, ci_failed, attempt_failed, quota_wait, ci_failed, review_ready]\n    timeout_ms: 2500\n",
+    )
+    .unwrap()
+    .settings;
+    let custom_ntfy = custom.notifications.unwrap().ntfy.unwrap();
+    assert_eq!(
+        custom_ntfy.events,
+        vec![
+            NotificationKind::PrPublished,
+            NotificationKind::CiFailed,
+            NotificationKind::AttemptFailed,
+            NotificationKind::QuotaWait,
+            NotificationKind::ReviewReady,
+        ]
+    );
+    assert_eq!(custom_ntfy.timeout_ms, 2_500);
+    assert!(custom_ntfy.declared_env_vars().is_empty());
+
+    // Invalid configurations rejected
+    for invalid in [
+        "notifications:\n  unknown_provider: {}\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    extra_field: true\n",
+        "notifications:\n  ntfy:\n    timeout_ms: 5000\n",
+        "notifications:\n  ntfy:\n    url: ''\n",
+        "notifications:\n  ntfy:\n    url: '   '\n",
+        "notifications:\n  ntfy:\n    url: null\n",
+        "notifications:\n  ntfy:\n    url: 123\n",
+        "notifications:\n  ntfy:\n    url: not-a-url\n",
+        "notifications:\n  ntfy:\n    url: ftp://ntfy.example/topic\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/\n",
+        "notifications:\n  ntfy:\n    url: $123BAD\n",
+        "notifications:\n  ntfy:\n    url: $BAD-VAR\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    token: ''\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    token: $123BAD\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    events: [pr_published, unknown_event]\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: 0\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: -1\n",
+        "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: fast\n",
+    ] {
+        assert!(parse(invalid).is_err(), "expected error for:\n{invalid}");
+    }
+}
