@@ -489,6 +489,20 @@ l’agent (`Codex`, `Antigravity` ou `Grok`). Pour chaque publication suivie, el
 indique le dernier état CI observé, son horodatage et le lien du run GitHub
 Actions dès qu’il est disponible.
 
+Meloetta conserve les tokens cumulés, la durée des tentatives terminées par
+agent et les 50 derniers résultats de tickets distincts, dont le dernier état
+de revue et de CI observé. Redémarre avec la même racine, le même chemin de
+workflow et le même dépôt pour les retrouver. La collecte se poursuit même
+lorsque le serveur HTTP est désactivé.
+
+Le fichier privé `.meloetta-observability-*.json` sous `workspace.root` est
+remplacé atomiquement à chaque mise à jour des données enregistrées. Il contient
+des métadonnées de ticket filtrées, avec les raisons libres et la timeline
+d’activité réservées à la session en cours. Si le fichier est absent ou
+inutilisable, `observability_read_failed` signale un démarrage avec un
+historique vide. Une erreur d’écriture produit `observability_write_failed`.
+Les relances et suspensions de quota utilisent leur fichier de reprise dédié.
+
 La granularité dépend du flux natif de l’agent. Codex peut fournir le texte des
 étapes de `Réflexion`. Pour cette catégorie, le
 [mode headless d’Antigravity](https://antigravity.google/docs/cli/headless/)
