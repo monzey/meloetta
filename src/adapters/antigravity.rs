@@ -452,6 +452,8 @@ async fn read_stream(
                         &tool["command"],
                         &tool["args"]["CommandLine"],
                         &tool["args"]["command"],
+                        &tool["parameters"]["CommandLine"],
+                        &tool["parameters"]["command"],
                         &tool["name"],
                         &error["type"],
                     ]);

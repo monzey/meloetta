@@ -29,10 +29,13 @@ case "$scenario" in
           '{"type":"result","subtype":"success","session_id":"claude-test","is_error":false,"result":"Travail terminé. ghp_1234567890","duration_ms":42,"usage":{"input_tokens":10,"cache_creation_input_tokens":7,"cache_read_input_tokens":3,"output_tokens":5}}'
         ;;
     secret_result)
-        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["opaque!credential@value"]}'
+        printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["opaque!credential@value"]}'
         ;;
     secret_stderr)
-        printf '%0494d opaque!credential@value\n' 0 >&2
+        z10=0000000000
+        z50="$z10$z10$z10$z10$z10"
+        z494="$z50$z50$z50$z50$z50$z50$z50$z50$z50$z10$z10$z10$z10"0000
+        printf '%s opaque!credential@value\n' "$z494" >&2
         exit 1
         ;;
     permission)

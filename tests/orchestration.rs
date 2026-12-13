@@ -4780,12 +4780,20 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
 
     let logs = std::fs::read_to_string(log.path()).unwrap();
     assert!(!logs.contains("opaque!"));
-    let finished: Vec<_> = logs
+    let events: Vec<_> = logs
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|entry| entry.get("fields").cloned())
+        .collect();
+    let finished: Vec<_> = events
+        .iter()
         .filter(|fields| fields["event"] == "attempt_finished")
         .collect();
+    let blocked_event = events
+        .iter()
+        .find(|fields| fields["event"] == "attempt_blocked" && fields["issue_identifier"] == "GH-2")
+        .unwrap();
+    assert_eq!(blocked_event["error_detail"], long_expected);
     let reports = sink.reports.lock().unwrap().clone();
     assert_eq!(reports.len(), 2);
 

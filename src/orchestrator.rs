@@ -1333,6 +1333,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             limit,
                             last_reason,
                             reason = MAX_FAILURES_REACHED,
+                            error_detail,
                         );
                         outcome = Outcome::Permanent(MAX_FAILURES_REACHED);
                     }

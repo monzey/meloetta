@@ -268,28 +268,25 @@ fn configure(workflow: &Workflow) -> Result<(Workspaces, GitHub, WorkflowAgents)
         .then(|| Claude::new(&config.claude, tracker_secret))
         .transpose()?;
     let tracker_token = config.tracker.provider.token()?;
-    let mut secrets = vec![tracker_token.clone()];
-    for name in [
+    let extra_secrets: Vec<String> = [
         "OPENAI_API_KEY",
         "XAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            secrets.push(value);
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .collect();
+    let mut secrets = vec![tracker_token.clone()];
+    secrets.extend(extra_secrets.iter().cloned());
     let publisher = if let Some(publication) = &config.github_publish {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         secrets.push(token.clone());
-        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?;
+        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?
+            .with_log_secrets(extra_secrets);
         if let Some(review) = &publication.review {
-            publisher = publisher.with_review(review.clone()).with_log_secrets(
-                ["OPENAI_API_KEY", "XAI_API_KEY"]
-                    .into_iter()
-                    .filter_map(|name| std::env::var(name).ok()),
-            );
+            publisher = publisher.with_review(review.clone());
         }
         if let Some(blocked) = &publication.blocked {
             publisher = publisher.with_blocked(blocked.clone());
