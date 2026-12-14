@@ -1,6 +1,14 @@
+#[path = "src/build_version.rs"]
+mod build_version;
+
 use std::{env, fs, path::Path};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MELOETTA_VERSION");
+    let explicit = env::var("MELOETTA_VERSION").ok();
+    let version = build_version::resolve(explicit.as_deref(), env!("CARGO_PKG_VERSION"));
+    println!("cargo:rustc-env=MELOETTA_VERSION={version}");
+
     let dist = Path::new("dashboard/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     let mut assets = String::from("const ASSETS: &[(&str, &str, &[u8])] = &[\n");

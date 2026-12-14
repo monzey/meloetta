@@ -79,7 +79,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo +stable build --release --locked --target "$RUST_TARGET"
+        run: MELOETTA_VERSION="$RELEASE_TAG" cargo +stable build --release --locked --target "$RUST_TARGET"
 
       - name: Verify and package
         run: |
@@ -104,6 +104,12 @@ jobs:
           trap 'rm -rf -- "$unpacked"' EXIT
           tar -xzf "dist/$archive" -C "$unpacked"
           "$unpacked/meloetta" --help
+          version=$("$unpacked/meloetta" --version)
+          expected_version="meloetta ${RELEASE_TAG#v}"
+          if [[ "$version" != "$expected_version" ]]; then
+            printf 'Expected release version %s, got %s.\n' "$expected_version" "$version" >&2
+            exit 1
+          fi
 
       - name: Upload verified assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
