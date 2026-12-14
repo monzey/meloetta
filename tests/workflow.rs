@@ -5,6 +5,55 @@ use std::{fs, os::unix::fs::symlink};
 const CONFIG: &str = "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $TRACKER_TOKEN\n  required_labels: [Meloetta]\nworkspace:\n  root: /tmp/copies\n  source: /tmp/source\n---\n";
 
 #[test]
+fn publication_repository_defaults_to_the_tracker_or_accepts_a_separate_repository() {
+    let config = CONFIG.replace("workspace:", "github_publish:\n  base: main\nworkspace:");
+    let prompt = "Closes {{ publication_issue_prefix }}#12";
+    for (field, expected, issue_link) in [
+        ("", "test/project", "Closes #12"),
+        ("  repository: TEST/PROJECT\n", "TEST/PROJECT", "Closes #12"),
+        (
+            "  repository: test/rotom\n",
+            "test/rotom",
+            "Closes test/project#12",
+        ),
+    ] {
+        let config = config.replace("  base: main\n", &format!("  base: main\n{field}"));
+        let workflow = Workflow::parse(&format!("{config}{prompt}")).unwrap();
+        assert_eq!(workflow.render(&Ticket::default(), None).unwrap(), issue_link);
+        let settings = workflow.settings;
+        let tracker = &settings.tracker.provider.repository;
+        assert_eq!(tracker, "test/project");
+        assert_eq!(
+            settings.github_publish.unwrap().repository(tracker),
+            expected
+        );
+        assert_eq!(settings.workspace.source.to_str(), Some("/tmp/source"));
+    }
+
+    for invalid in [
+        "''",
+        "rotom",
+        "/rotom",
+        "test/",
+        "test/rotom/extra",
+        "test/..",
+        "https://github.com/test/rotom",
+        "'test/ro tom'",
+    ] {
+        let config = config.replace(
+            "  base: main",
+            &format!("  base: main\n  repository: {invalid}"),
+        );
+        assert!(
+            Workflow::parse(&config)
+                .err()
+                .unwrap()
+                .contains("github_publish.repository")
+        );
+    }
+}
+
+#[test]
 fn antigravity_mode_and_model_are_optional() {
     let defaults = Workflow::parse(CONFIG).unwrap().settings.antigravity;
     assert_eq!(defaults.mode, None);

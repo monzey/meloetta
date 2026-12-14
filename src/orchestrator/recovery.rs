@@ -226,7 +226,7 @@ impl SavedRetry {
                 .is_some_and(|resume| resume.publication_only);
         if publication_context {
             let same_publication = match (self.publication.as_ref(), publication) {
-                (Some(saved), Some(current)) => saved.same_review_target(current),
+                (Some(saved), Some(current)) => saved.same_review_target(current, &self.scope),
                 (None, None) => true,
                 _ => false,
             };

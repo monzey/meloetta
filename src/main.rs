@@ -320,8 +320,14 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         secrets.push(token.clone());
-        let mut publisher = Publisher::new(repository, &publication.base, token, &tracker_token)?
-            .with_log_secrets(extra_secrets);
+        let mut publisher = Publisher::new(
+            publication.repository(repository),
+            &publication.base,
+            token,
+            &tracker_token,
+        )?
+        .with_tracker_repository(repository)?
+        .with_log_secrets(extra_secrets);
         if let Some(review) = &publication.review {
             publisher = publisher.with_review(review.clone());
         }

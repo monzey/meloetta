@@ -129,8 +129,9 @@ est bloqué, indique la commande et la cause, sans publier.
 Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
 avec `commit` au SHA complet de HEAD et un `title` descriptif au format
 `{{ issue.identifier }} — <résumé concis>`. Renseigne `body` en suivant
-`.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket avec `Closes #<numéro>` (numéro
-GitHub du ticket) pour que GitHub le ferme automatiquement au merge, résume les
+`.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket avec
+`Closes {{ publication_issue_prefix }}#<numéro>` (numéro GitHub du ticket) pour que
+GitHub le ferme automatiquement au merge, résume les
 changements clés, indique les contrôles exécutés et leurs résultats, puis mentionne
 les risques et les vérifications réellement bloquées lorsqu’il y en a. Pour les
 contrôles prévus dans GitHub Actions, indique simplement « Suite complète en CI

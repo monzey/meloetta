@@ -495,6 +495,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     let publication_changed = !same_review_publication(
                         workflow.settings.github_publish.as_ref(),
                         self.workflow.settings.github_publish.as_ref(),
+                        settings.scope(),
                     );
                     if publication_changed || root_changed {
                         self.pending.retain(|_, retry| {
@@ -1494,6 +1495,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         && same_review_publication(
                             run.publication_settings.as_ref(),
                             self.workflow.settings.github_publish.as_ref(),
+                            &run.scope,
                         )
                         && run
                             .publication_settings
@@ -1630,6 +1632,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 if !same_review_publication(
                     run.publication_settings.as_ref(),
                     self.workflow.settings.github_publish.as_ref(),
+                    &run.scope,
                 ) && matches!(
                     context.review_recovery,
                     Some(ReviewRecovery::MergeConflict { .. })
@@ -2863,9 +2866,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 fn same_review_publication(
     left: Option<&GitHubPublishSettings>,
     right: Option<&GitHubPublishSettings>,
+    tracker: &str,
 ) -> bool {
     match (left, right) {
-        (Some(left), Some(right)) => left.same_review_target(right),
+        (Some(left), Some(right)) => left.same_review_target(right, tracker),
         (None, None) => true,
         _ => false,
     }

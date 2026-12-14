@@ -780,15 +780,44 @@ cargo run --locked -- --port 0
 
 Décommente `github_publish` dans le workflow et renseigne `base` avec la branche
 de destination, par exemple `main`. Les noms `meloetta` et `meloetta/*` sont
-réservés aux branches des tickets, quelle que soit la casse. Le dépôt de
-publication est `tracker.provider.repository`. Le service utilise un jeton GitHub dédié dans
-`MELOETTA_GITHUB_PUBLISH_TOKEN`, limité à ce dépôt, avec les permissions
-`Contents: Read and write` et `Pull requests: Read and write`. Garde le jeton
-de lecture des issues dans `MELOETTA_GITHUB_TOKEN`.
+réservés aux branches des tickets, quelle que soit la casse. Par défaut,
+Meloetta publie dans `tracker.provider.repository`. Pour centraliser les issues
+dans Arceus et publier dans Rotom, configure par exemple ce workflow.
+
+```yaml
+tracker:
+  kind: github
+  provider:
+    repository: monzey/arceus
+    token: $MELOETTA_GITHUB_TOKEN
+  required_labels: [meloetta, 'repo:rotom']
+workspace:
+  root: /srv/meloetta/rotom
+  source: /srv/git/rotom
+github_publish:
+  repository: monzey/rotom
+  base: main
+  review:
+    label: meloetta
+    workflow: nix.yml
+```
+
+Le jeton de lecture (`MELOETTA_GITHUB_TOKEN` dans cet exemple) a besoin de
+`Issues: Read` sur le tracker. Le jeton dédié `MELOETTA_GITHUB_PUBLISH_TOKEN`
+utilise les droits suivants.
+
+| Dépôt | Droits du jeton de publication |
+|---|---|
+| Publication (Rotom) | `Contents: Read and write` pour la base et le push, `Pull requests: Read and write` pour la PR et la revue. Avec `review`, ajouter `Actions: Read` pour la CI et ses journaux. |
+| Tracker (Arceus) | Avec `review` ou un signalement `blocked` actif, ajouter `Issues: Read and write` pour la lecture de l’issue, les labels et les commentaires de blocage. |
+
+Si les deux rôles utilisent le même dépôt, cumule ces droits sur ce dépôt.
+Pour les jetons à permissions granulaires, GitHub détaille les droits de
+chaque opération. [Documentation GitHub](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
 Avec `github_publish` actif, Meloetta clone `workspace.source` puis initialise
-chaque nouvelle copie au dernier commit distant de `github_publish.base`,
-avant les hooks de création et de préparation. La récupération utilise le
+chaque nouvelle copie au dernier commit de `github_publish.base` dans le dépôt
+de publication, avant les hooks de création et de préparation. La récupération utilise le
 jeton de publication côté hôte et préserve le dépôt source. En cas d’échec,
 Meloetta supprime la copie provisoire et planifie une relance. Les reprises
 conservent leurs commits et fichiers locaux. Sans publication, les nouvelles
@@ -812,7 +841,15 @@ réutilisation, l’omission conserve le titre de la PR. Les appels historiques
 peuvent toujours fournir `summary` et `checks` à la place de `body`.
 
 Le champ `draft: true` crée la PR en brouillon. Une demande explicite déclenche
-le push sur `meloetta/GH-<numéro>` et l’ouverture ou la réutilisation de la PR.
+le push et l’ouverture ou la réutilisation de la PR dans le dépôt de publication.
+La branche est `meloetta/GH-<numéro>` à dépôt unique. Avec deux dépôts distincts,
+elle inclut le tracker, par exemple `meloetta/tracker/monzey/arceus/GH-12`.
+Le bloc de publication contient le lien complet de l’issue d’origine. Pour
+lier également la fermeture de l’issue à la fusion dans la branche par défaut,
+la description peut employer `Closes monzey/arceus#12`. Le prompt livré utilise
+`Closes {{ publication_issue_prefix }}#<numéro>`, qui ajoute le dépôt du tracker
+quand il diffère de la destination. [Documentation GitHub](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)
+
 Meloetta actualise au besoin le bloc contenant le SHA, le statut de validation
 et la description rédigée par l’agent. Les notes de revue ajoutées autour sont
 conservées. Le résultat donne le lien de la PR ou l’étape en échec.
@@ -820,12 +857,11 @@ La même demande peut être rejouée avec le commit conservé dans la copie, y
 compris quand Antigravity reprend une copie déjà utilisée par Codex.
 
 Le workflow de Meloetta active `github_publish.review` avec le label de
-routage `meloetta` et le fichier de CI `nix.yml`. Pour ce mode, ajoute au jeton
-de publication les permissions `Issues: Read and write` et `Actions: Read`.
+routage `meloetta` et le fichier de CI `nix.yml` du dépôt de publication.
 GitHub Actions exécute la suite complète sur la PR brouillon, y compris les tests
 qui utilisent un socket local. `github_handoff` vérifie la réussite de la CI pour
 la PR et le SHA publiés, marque la PR prête pour revue, puis retire le label de
-l’issue. Si l’agent termine après une publication vérifiée, Meloetta libère son
+l’issue dans le tracker. Si l’agent termine après une publication vérifiée, Meloetta libère son
 créneau et prend en charge les contrôles suivants. Il attend au moins 30 secondes
 entre les vérifications, respecte les délais signalés par GitHub et reprend la
 remise automatiquement après réussite. Un échec définitif déclenche une reprise
@@ -876,7 +912,7 @@ github_publish:
 ```
 
 Cette option utilise `MELOETTA_GITHUB_PUBLISH_TOKEN` et requiert la permission
-`Issues: Read and write` sur ce jeton. Sans section `blocked` (ou sans `label`
+`Issues: Read and write` sur le dépôt du tracker. Sans section `blocked` (ou sans `label`
 ni `comment: true`), Meloetta n’effectue aucun appel d’écriture supplémentaire.
 Les modifications valides de `github_publish.blocked` dans `WORKFLOW.md` sont
 appliquées à chaud sans interrompre le suivi CI en cours.

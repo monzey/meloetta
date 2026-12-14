@@ -45,6 +45,7 @@ struct State {
     lose_draft_reply: bool,
     label_additions: usize,
     label: bool,
+    blocked_label: bool,
     fail_removal: bool,
     lose_removal_reply: bool,
     removals: usize,
@@ -56,6 +57,8 @@ struct State {
 
 struct FakeGitHub {
     remote: std::path::PathBuf,
+    tracker_repository: &'static str,
+    branch: &'static str,
     state: Mutex<State>,
 }
 
@@ -77,7 +80,17 @@ impl Api for FakeGitHub {
             }
             let mut state = self.state.lock().unwrap();
             state.requests += 1;
-            let mut response = match (method.as_str(), url.path()) {
+            let path = url.path();
+            let issue_path;
+            let path = if let Some((repo, issue)) = path.split_once("/issues/") {
+                assert_eq!(repo, format!("/repos/{}", self.tracker_repository));
+                issue_path = format!("/repos/test/project/issues/{issue}");
+                issue_path.as_str()
+            } else {
+                path
+            };
+            let head_ref = format!("refs/heads/{}", self.branch);
+            let mut response = match (method.as_str(), path) {
                 ("GET", "/repos/test/project") => json!({
                     "full_name": if state.wrong_repository { "other/project" } else { "test/project" }
                 }),
@@ -102,11 +115,11 @@ impl Api for FakeGitHub {
                         );
                         let mut pulls: Vec<_> = state.pull.iter().cloned().collect();
                         for pull in &mut pulls {
-                            pull["head"]["sha"] = json!(git_ref(&self.remote, HEAD_BRANCH));
+                            pull["head"]["sha"] = json!(git_ref(&self.remote, &head_ref));
                         }
                         return Ok(json!(pulls));
                     }
-                    assert_eq!(query["head"], "test:meloetta/GH-12");
+                    assert_eq!(query["head"], format!("test:{}", self.branch));
                     let result = json!(state.pull.iter().collect::<Vec<_>>());
                     if let Some(pull) = state.pull_after_lookup.take() {
                         state.pull = Some(pull);
@@ -123,10 +136,10 @@ impl Api for FakeGitHub {
                     let payload = payload.unwrap();
                     let query = payload["query"].as_str().unwrap();
                     let mut scope = json!({
-                        "number": 27, "state": "OPEN", "headRefName": "meloetta/GH-12",
+                        "number": 27, "state": "OPEN", "headRefName": self.branch,
                         "baseRefName": "release/stable", "repository": {"nameWithOwner": "test/project"},
                         "headRepository": {"nameWithOwner": "test/project"},
-                        "isDraft": false, "headRefOid": git_ref(&self.remote, HEAD_BRANCH)
+                        "isDraft": false, "headRefOid": git_ref(&self.remote, &head_ref)
                     });
                     if query.contains("markPullRequestReadyForReview") {
                         assert_eq!(payload["variables"]["id"], "PR_27");
@@ -187,7 +200,7 @@ impl Api for FakeGitHub {
                     state.ci_requests += 1;
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
                     assert_eq!(query["event"], "pull_request");
-                    assert_eq!(query["branch"], "meloetta/GH-12");
+                    assert_eq!(query["branch"], self.branch);
                     if state.ci == Some("unavailable") {
                         return Err("GitHub returned HTTP 503".into());
                     }
@@ -205,7 +218,7 @@ impl Api for FakeGitHub {
                     });
                     let current = json!({
                         "id": 50, "event": "pull_request", "status": if conclusion.is_some() { "completed" } else { "in_progress" },
-                        "conclusion": conclusion, "head_branch": "meloetta/GH-12",
+                        "conclusion": conclusion, "head_branch": self.branch,
                         "head_sha": if state.ci == Some("stale") { "0".repeat(40) } else { query["head_sha"].to_string() },
                         "pull_requests": [{"number": if state.ci == Some("other-pr") { 28 } else { 27 }}]
                     });
@@ -239,10 +252,18 @@ impl Api for FakeGitHub {
                     "labels": if state.label { json!([{"name":"Route"}, {"name":"Keep"}]) } else { json!([{"name":"Keep"}]) }
                 }),
                 ("POST", "/repos/test/project/issues/12/labels") => {
-                    assert_eq!(payload.unwrap(), json!({"labels":["route"]}));
-                    state.label_additions += 1;
-                    state.label = true;
-                    json!([{"name":"Route"}, {"name":"Keep"}])
+                    match payload.unwrap()["labels"][0].as_str().unwrap() {
+                        "route" => {
+                            state.label_additions += 1;
+                            state.label = true;
+                            json!([{"name":"Route"}, {"name":"Keep"}])
+                        }
+                        "blocked" => {
+                            state.blocked_label = true;
+                            json!([{"name":"Blocked"}])
+                        }
+                        label => panic!("unexpected label: {label}"),
+                    }
                 }
                 ("DELETE", "/repos/test/project/issues/12/labels/Route") => {
                     state.removals += 1;
@@ -257,15 +278,16 @@ impl Api for FakeGitHub {
                 }
                 ("POST", "/repos/test/project/pulls") => {
                     state.create_attempts += 1;
-                    assert!(git_ref(&self.remote, HEAD_BRANCH).is_some());
+                    assert!(git_ref(&self.remote, &head_ref).is_some());
                     if std::mem::take(&mut state.fail_creation) {
                         return Err("GitHub returned HTTP 503".into());
                     }
                     assert!(state.pull.is_none(), "duplicate pull request");
                     let payload = payload.unwrap();
                     assert_eq!(payload["base"], "release/stable");
-                    assert_eq!(payload["head"], "meloetta/GH-12");
+                    assert_eq!(payload["head"], self.branch);
                     let mut pull = pull("release/stable");
+                    pull["head"]["ref"] = payload["head"].clone();
                     pull["title"] = payload["title"].clone();
                     pull["body"] = payload["body"].clone();
                     pull["draft"] = payload["draft"].clone();
@@ -291,7 +313,7 @@ impl Api for FakeGitHub {
                         assert!(
                             body.as_str()
                                 .unwrap()
-                                .contains(&git_ref(&self.remote, HEAD_BRANCH).unwrap())
+                                .contains(&git_ref(&self.remote, &head_ref).unwrap())
                         );
                     }
                     let pull = state.pull.as_mut().unwrap();
@@ -309,7 +331,7 @@ impl Api for FakeGitHub {
                 response["head"]["sha"] = if state.wrong_head_on.as_ref() == Some(&method) {
                     json!("0".repeat(40))
                 } else {
-                    json!(git_ref(&self.remote, HEAD_BRANCH).unwrap())
+                    json!(git_ref(&self.remote, &head_ref).unwrap())
                 };
             }
             Ok(response)
@@ -429,6 +451,8 @@ fn fake_publisher(github: &Arc<FakeGitHub>, review_enabled: bool) -> Publisher {
         WRITE_TOKEN.into(),
         READ_TOKEN,
     )
+    .unwrap()
+    .with_tracker_repository(github.tracker_repository)
     .unwrap();
     if review_enabled {
         publisher = publisher.with_review(crate::workflow::GitHubReviewSettings {
@@ -460,6 +484,10 @@ fn fake_app_server(github: &Arc<FakeGitHub>, review_enabled: bool) -> Codex {
 
 impl Fixture {
     fn new() -> Self {
+        Self::for_tracker("test/project", "meloetta/GH-12")
+    }
+
+    fn for_tracker(tracker_repository: &'static str, branch: &'static str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("ticket");
         let remote = temp.path().join("github");
@@ -471,6 +499,8 @@ impl Fixture {
         let commit = commit_fixture(&cwd, "test change");
         let github = Arc::new(FakeGitHub {
             remote: remote.clone(),
+            tracker_repository,
+            branch,
             state: Mutex::default(),
         });
         let agent = fake_app_server(&github, false);
@@ -587,6 +617,215 @@ impl Fixture {
         let frames: String = calls.iter().map(|call| format!("{call}\n")).collect();
         std::fs::write(self.cwd.join("tool-calls"), frames).unwrap();
     }
+}
+
+#[tokio::test]
+async fn separate_tracker_routes_sync_publication_review_and_issue_writes() {
+    let fixture = Fixture::for_tracker("test/arceus", "meloetta/tracker/test/arceus/GH-12");
+    let github = &fixture.github;
+    let source_head = fixture.commit.clone();
+    let base = commit_fixture(&fixture.cwd, "Rotom base");
+    let remote = github.remote.to_str().unwrap();
+    git_fixture(
+        &fixture.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/release/stable"],
+    );
+    git_fixture(&fixture.cwd, &["reset", "--hard", &source_head]);
+    let publisher = Arc::new(fake_publisher(github, true));
+    let ticket = review_ticket(true);
+    let copy = Workspaces::new(&fixture.temp.path().join("copies"), &fixture.cwd)
+        .unwrap()
+        .with_base_sync(publisher.clone())
+        .prepare(&ticket, &mut watch::channel(false).1)
+        .await
+        .unwrap();
+    assert_eq!(git_ref(&copy, "HEAD"), Some(base.clone()));
+    assert_eq!(git_ref(&fixture.cwd, "HEAD"), Some(source_head));
+
+    let commit = commit_fixture(&copy, "first publication");
+    let args = json!({"commit": commit, "body": "Change verified", "draft": true});
+    github.state.lock().unwrap().label = true;
+    let target = publisher.publish(&ticket, &copy, &args).await.unwrap();
+    assert_eq!(target.pull_url, "https://github.com/test/project/pull/27");
+    assert!(
+        publisher
+            .handoff(&ticket, &copy, &json!({"commit": commit}), |_| {}, |_| {})
+            .await
+            .unwrap_err()
+            .starts_with("ci:")
+    );
+    drop(publisher);
+
+    let publisher = fake_publisher(github, true);
+    let feedback: Value = serde_json::from_str(
+        &publisher
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(feedback["publication_verified"], true);
+    github.state.lock().unwrap().ci = Some("success");
+    assert!(matches!(
+        publisher
+            .follow_review(&ticket, &copy, &target)
+            .await
+            .outcome,
+        ReviewOutcome::Ready
+    ));
+    assert_eq!(
+        publisher.ready_reviews().await.unwrap()[0].identifier,
+        "GH-12"
+    );
+    {
+        let mut state = github.state.lock().unwrap();
+        assert!(!state.label);
+        assert_eq!(state.ready_mutations, 1);
+        let pull = state.pull.as_mut().unwrap();
+        assert!(
+            pull["body"]
+                .as_str()
+                .unwrap()
+                .contains("https://github.com/test/arceus/issues/12")
+        );
+        pull["mergeable"] = json!(false);
+        pull["mergeable_state"] = json!("dirty");
+        pull["base"]["sha"] = json!(base);
+    }
+
+    let publisher = fake_publisher(github, true).with_blocked(GitHubBlockedSettings {
+        label: Some("blocked".into()),
+        comment: false,
+    });
+    let target = publisher
+        .ready_reviews()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .target;
+    let ReviewOutcome::Conflicting(conflict) = publisher
+        .check_ready_review(&ticket, &copy, &target, false)
+        .await
+    else {
+        panic!("expected a conflict on the published PR");
+    };
+    let base_ref = publisher.sync_review_base(&copy, &conflict).await.unwrap();
+    assert_eq!(git_ref(&copy, &base_ref), Some(base));
+    assert_eq!(
+        publisher
+            .reactivate_review(&ticket, &copy, &target, Some(&conflict))
+            .await,
+        Ok(true)
+    );
+    publisher
+        .report_blocked(
+            &ticket,
+            &crate::agent::BlockedReport {
+                agent_kind: None,
+                reason: "fixture".into(),
+                excerpt: None,
+            },
+        )
+        .await
+        .unwrap();
+    let revision = commit_fixture(&copy, "resolved conflict");
+    let updated = publisher
+        .publish(
+            &ticket,
+            &copy,
+            &json!({"commit": revision, "body": "Resolved"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.pull_url, target.pull_url);
+    {
+        let mut state = github.state.lock().unwrap();
+        let pull = state.pull.as_mut().unwrap();
+        pull["mergeable"] = json!(true);
+        pull["mergeable_state"] = json!("clean");
+        state.ci = None;
+    }
+    let check = publisher.follow_review(&ticket, &copy, &updated).await;
+    assert!(matches!(check.outcome, ReviewOutcome::Waiting));
+    assert!(github.state.lock().unwrap().label);
+    github.state.lock().unwrap().ci = Some("success");
+    let check = publisher.follow_review(&ticket, &copy, &updated).await;
+    assert!(matches!(check.outcome, ReviewOutcome::Ready));
+    let state = github.state.lock().unwrap();
+    assert!(state.blocked_label);
+    assert!(!state.label);
+    assert_eq!(state.ready_mutations, 2);
+    assert_eq!(state.label_additions, 1);
+    assert_eq!(state.draft_mutations, 1);
+    assert_eq!(state.create_attempts, 1);
+    assert_eq!(state.update_attempts, 1);
+}
+
+#[tokio::test]
+async fn a_pull_for_a_foreign_tracker_cannot_be_reused_or_followed() {
+    let fixture = Fixture::for_tracker("test/arceus", "meloetta/tracker/test/arceus/GH-12");
+    let publisher = fake_publisher(&fixture.github, true);
+    let ticket = review_ticket(true);
+    let target = publisher
+        .publish(
+            &ticket,
+            &fixture.cwd,
+            &json!({"commit": fixture.commit, "body": "First change"}),
+        )
+        .await
+        .unwrap();
+    let other = Publisher::new(
+        "test/project",
+        "release/stable",
+        WRITE_TOKEN.into(),
+        READ_TOKEN,
+    )
+    .unwrap()
+    .with_tracker_repository("test/other")
+    .unwrap();
+    assert_ne!(publisher.branch(12), other.branch(12));
+
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        let pull = state.pull.as_mut().unwrap();
+        pull["body"] = json!(
+            pull["body"]
+                .as_str()
+                .unwrap()
+                .replace("/test/arceus/", "/test/other/")
+        );
+    }
+    let check = publisher
+        .follow_review(&ticket, &fixture.cwd, &target)
+        .await;
+    assert!(matches!(check.outcome, ReviewOutcome::Changed));
+    let revision = commit_fixture(&fixture.cwd, "second change");
+    let args = json!({"commit": revision, "body": "Second change"});
+    assert!(
+        publisher
+            .publish(&ticket, &fixture.cwd, &args)
+            .await
+            .unwrap_err()
+            .contains("different issue")
+    );
+    assert!(
+        publisher
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap_err()
+            .contains("different issue")
+    );
+    assert_eq!(
+        git_ref(
+            &fixture.github.remote,
+            "refs/heads/meloetta/tracker/test/arceus/GH-12"
+        ),
+        Some(target.commit)
+    );
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.update_attempts, 0);
+    assert_eq!(state.removals, 0);
 }
 
 #[tokio::test]
