@@ -1,3 +1,5 @@
+const apiPath = (path) => `${globalThis.location?.pathname ?? '/'}api/v1/${path}`;
+
 export function connectDashboard({
   update,
   status,
@@ -9,7 +11,7 @@ export function connectDashboard({
 
   async function connect() {
     try {
-      const response = await fetchState('/api/v1/state', { signal: request.signal });
+      const response = await fetchState(apiPath('state'), { signal: request.signal });
       if (!response.ok) throw new Error('Snapshot unavailable');
       const snapshot = await response.json();
       if (!request.signal.aborted) update(snapshot);
@@ -18,7 +20,7 @@ export function connectDashboard({
     }
     if (request.signal.aborted) return;
 
-    events = openEvents('/api/v1/events');
+    events = openEvents(apiPath('events'));
     events.addEventListener('state', (event) => {
       update(JSON.parse(event.data));
       status('live');
@@ -35,7 +37,7 @@ export function connectDashboard({
 
 export async function fetchIssueDetail(identifier, { fetchDetail = fetch, signal } = {}) {
   try {
-    const response = await fetchDetail(`/api/v1/${encodeURIComponent(identifier)}`, { signal });
+    const response = await fetchDetail(apiPath(encodeURIComponent(identifier)), { signal });
     if (response.status === 404) {
       return { ok: false, notFound: true };
     }
@@ -54,7 +56,7 @@ export async function fetchIssueDetail(identifier, { fetchDetail = fetch, signal
 
 export async function retryIssue(identifier, { postRetry = fetch } = {}) {
   try {
-    const response = await postRetry(`/api/v1/${encodeURIComponent(identifier)}/retry`, {
+    const response = await postRetry(apiPath(`${encodeURIComponent(identifier)}/retry`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',

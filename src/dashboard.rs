@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderName, StatusCode, header},
     response::{
-        IntoResponse, Response, Sse,
+        Html, IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
     routing::{get, post},
@@ -26,8 +26,10 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
+    fmt::Write,
     io,
     net::Ipv4Addr,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -918,9 +920,13 @@ pub struct DashboardState {
 
 impl DashboardState {
     pub fn router(self) -> Router {
-        Router::new()
+        self.api_router()
             .route("/", get(index))
             .route("/assets/{name}", get(asset))
+    }
+
+    fn api_router(self) -> Router {
+        Router::new()
             .route("/api/v1/state", get(state))
             .route("/api/v1/events", get(events))
             .route(
@@ -935,6 +941,30 @@ impl DashboardState {
             .route("/api/v1/{identifier}/retry", post(retry_issue))
             .with_state(self)
     }
+}
+
+pub fn workflows_router(
+    workflows: impl IntoIterator<Item = (PathBuf, String, DashboardState)>,
+) -> Router {
+    let mut router = Router::new().route("/assets/{name}", get(asset));
+    let mut page = String::from(
+        "<!doctype html><html lang=\"fr\"><meta charset=\"utf-8\">\
+         <title>Workflows Meloetta</title><h1>Workflows Meloetta</h1><ul>",
+    );
+    for (position, (path, tracker, dashboard)) in workflows.into_iter().enumerate() {
+        let prefix = format!("/workflows/{}", position + 1);
+        let title = format!("{tracker} · {}", path.display())
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        write!(&mut page, "<li><a href=\"{prefix}/\">{title}</a></li>")
+            .expect("write workflow link");
+        router = router
+            .route(&format!("{prefix}/"), get(index))
+            .nest(&prefix, dashboard.api_router());
+    }
+    page.push_str("</ul></html>");
+    router.route("/", get(move || async move { no_store(Html(page)) }))
 }
 
 pub async fn bind(port: Option<u16>) -> io::Result<Option<TcpListener>> {
@@ -1418,6 +1448,45 @@ mod tests {
     };
     use futures_util::{Stream, StreamExt};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn workflow_routes_distinguish_tickets_with_the_same_number() {
+        let view = |name| {
+            let (mut dashboard, state) = Dashboard::new();
+            dashboard.record(
+                &Ticket {
+                    id: "1".into(),
+                    identifier: "GH-1".into(),
+                    title: format!("Ticket {name}"),
+                    ..Ticket::default()
+                },
+                "completed",
+                None,
+                true,
+            );
+            dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
+            (
+                PathBuf::from(format!("{name}/<WORKFLOW>.md")),
+                format!("test/{name}"),
+                state,
+            )
+        };
+        let router = workflows_router([view("first"), view("second")]);
+        let index = to_bytes(get(&router, "/").await.into_body(), 4096)
+            .await
+            .unwrap();
+        let index = std::str::from_utf8(&index).unwrap();
+        assert!(index.contains("/workflows/1/"));
+        assert!(index.contains("/workflows/2/"));
+        assert!(index.contains("first/&lt;WORKFLOW&gt;.md"));
+        for (position, name) in [(1, "first"), (2, "second")] {
+            let detail = get(&router, &format!("/workflows/{position}/api/v1/GH-1")).await;
+            assert_eq!(detail.status(), StatusCode::OK);
+            let bytes = to_bytes(detail.into_body(), 4096).await.unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["issue_title"], format!("Ticket {name}"));
+        }
+    }
 
     #[test]
     fn observability_history_keeps_the_latest_result_per_ticket() {

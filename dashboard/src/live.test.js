@@ -2,6 +2,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { connectDashboard, fetchIssueDetail, retryIssue } from './live.js';
 
+test('fetches details and sends retry requests in the selected workflow', async () => {
+  const location = globalThis.location;
+  globalThis.location = { pathname: '/workflows/2/' };
+  try {
+    const detail = await fetchIssueDetail('GH-1', {
+      fetchDetail: async (url) => {
+        assert.equal(url, '/workflows/2/api/v1/GH-1');
+        return { ok: true, json: async () => ({ issue_identifier: 'GH-1' }) };
+      },
+    });
+    assert.equal(detail.ok, true);
+    const retry = await retryIssue('GH-1', {
+      postRetry: async (url) => {
+        assert.equal(url, '/workflows/2/api/v1/GH-1/retry');
+        return { ok: true, status: 202, json: async () => ({}) };
+      },
+    });
+    assert.equal(retry.ok, true);
+  } finally {
+    globalThis.location = location;
+  }
+});
+
 test('loads initial state and resynchronizes after the stream reconnects', async () => {
   const values = [];
   const statuses = [];

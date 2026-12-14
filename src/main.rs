@@ -23,6 +23,7 @@ use meloetta::{
     workspace::Workspaces,
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io,
     net::SocketAddr,
@@ -38,11 +39,12 @@ use tokio::{
     task::JoinHandle,
 };
 
-const USAGE: &str = "Usage: meloetta [<workflow-path> | --workflow <path>] [--port <0..65535>]";
+const USAGE: &str = "Usage: meloetta [<workflow-path> | --workflow <path> ...] [--port <0..65535>] [--max-concurrent-agents <count>]";
 
 struct Args {
-    workflow: PathBuf,
+    workflows: Vec<PathBuf>,
     port: Option<u16>,
+    limit: Option<usize>,
 }
 
 enum Command {
@@ -52,8 +54,10 @@ enum Command {
 }
 
 fn args(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut workflow = None;
+    let mut workflows = Vec::new();
+    let mut has_positional = false;
     let mut port = None;
+    let mut limit = None;
     while let Some(argument) = args.next() {
         let (path, positional) = match argument.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
@@ -69,21 +73,38 @@ fn args(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 );
                 continue;
             }
+            Some("--max-concurrent-agents") if limit.is_none() => {
+                limit = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .filter(|value| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(value))
+                        .ok_or("expected --max-concurrent-agents <positive count>")?,
+                );
+                continue;
+            }
             _ if !argument.as_encoded_bytes().starts_with(b"-") => (argument, true),
             _ => return Err(USAGE.into()),
         };
-        if let Some((_, previous_positional)) = workflow {
-            return Err(if positional == previous_positional {
-                "multiple workflow paths provided".into()
+        if !workflows.is_empty() && (has_positional || positional) {
+            return Err(if has_positional && positional {
+                "multiple workflow paths provided"
             } else {
-                "cannot combine a positional workflow path with --workflow".into()
-            });
+                "cannot combine a positional workflow path with --workflow"
+            }
+            .into());
         }
-        workflow = Some((PathBuf::from(path), positional));
+        has_positional = positional;
+        workflows.push(PathBuf::from(path));
+    }
+    if workflows.is_empty() {
+        workflows.push("WORKFLOW.md".into());
     }
     Ok(Command::Run(Args {
-        workflow: workflow.map_or_else(|| "WORKFLOW.md".into(), |(path, _)| path),
+        workflows,
         port,
+        limit,
     }))
 }
 
@@ -250,20 +271,46 @@ impl Agent for WorkflowAgents {
     }
 }
 
-type ConfiguredIntegrations = (Workspaces, GitHub, WorkflowAgents, Option<Arc<dyn Notifier>>);
+type ConfiguredIntegrations = (
+    Workspaces,
+    GitHub,
+    WorkflowAgents,
+    Option<Arc<dyn Notifier>>,
+);
 
 fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
+    configure_with_credentials(workflow, None)
+}
+
+fn credential_names(workflow: &Workflow) -> impl Iterator<Item = String> {
+    std::iter::once(workflow.settings.tracker.provider.token_name().into())
+        .chain(workflow.settings.notification_secret_envs())
+}
+
+fn configure_with_credentials(
+    workflow: &Workflow,
+    instance_credentials: Option<&BTreeSet<String>>,
+) -> Result<ConfiguredIntegrations, String> {
     let config = &workflow.settings;
     let repository = &config.tracker.provider.repository;
     let tracker_secret = config.tracker.provider.token_name();
-    let notification_envs = config.notification_secret_envs();
+    let removed_envs = if let Some(names) = instance_credentials {
+        if credential_names(workflow).any(|name| !names.contains(&name)) {
+            return Err(
+                "adding a credential variable requires restarting a multi-workflow instance".into(),
+            );
+        }
+        names.iter().cloned().collect()
+    } else {
+        config.notification_secret_envs()
+    };
     let mut antigravity = config
         .agent
         .preference()
         .any(|kind| kind == AgentKind::Antigravity)
         .then(|| {
             Antigravity::new(&config.antigravity, tracker_secret)
-                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+                .map(|agent| agent.with_removed_envs(removed_envs.clone()))
         })
         .transpose()?;
     let mut grok = config
@@ -272,7 +319,7 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         .any(|kind| kind == AgentKind::Grok)
         .then(|| {
             Grok::new(&config.grok, tracker_secret)
-                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+                .map(|agent| agent.with_removed_envs(removed_envs.clone()))
         })
         .transpose()?;
     let mut codex = config
@@ -281,7 +328,7 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         .any(|kind| kind == AgentKind::Codex)
         .then(|| {
             Codex::new(config.codex.clone(), tracker_secret.into())
-                .with_removed_envs(notification_envs.clone())
+                .with_removed_envs(removed_envs.clone())
         });
     let mut claude = config
         .agent
@@ -289,7 +336,7 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         .any(|kind| kind == AgentKind::Claude)
         .then(|| {
             Claude::new(&config.claude, tracker_secret)
-                .map(|agent| agent.with_removed_envs(notification_envs.clone()))
+                .map(|agent| agent.with_removed_envs(removed_envs.clone()))
         })
         .transpose()?;
     let resolved_ntfy = config
@@ -348,7 +395,7 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         .map_err(|error| format!("invalid workspace configuration: {error}"))?
         .with_hooks(config.hooks.clone())
         .with_removed_env(tracker_secret)
-        .with_removed_envs(notification_envs);
+        .with_removed_envs(removed_envs);
     let workspaces = match &publisher {
         Some(publisher) => workspaces.with_base_sync(publisher.clone()),
         None => workspaces,
@@ -366,6 +413,35 @@ fn configure(workflow: &Workflow) -> Result<ConfiguredIntegrations, String> {
         },
         notifier,
     ))
+}
+
+fn load_workflows(
+    paths: Vec<PathBuf>,
+) -> Result<Vec<Orchestrator<GitHub, WorkflowAgents>>, String> {
+    if paths.len() == 1 {
+        return paths
+            .into_iter()
+            .map(|path| Orchestrator::from_workflow_with_notifier(path, configure))
+            .collect();
+    }
+    let mut names = BTreeSet::new();
+    for path in &paths {
+        let workflow = Workflow::load(path)
+            .map_err(|error| format!("workflow '{}': {error}", path.display()))?;
+        names.extend(credential_names(&workflow));
+    }
+    let names = Arc::new(names);
+    paths
+        .into_iter()
+        .map(|path| {
+            let names = names.clone();
+            let display = path.display().to_string();
+            Orchestrator::from_workflow_with_notifier(path, move |workflow| {
+                configure_with_credentials(workflow, Some(&names))
+            })
+            .map_err(|error| format!("workflow '{display}': {error}"))
+        })
+        .collect()
 }
 
 fn dashboard_listener(
@@ -432,7 +508,7 @@ async fn run() -> Result<(), String> {
             println!(
                 "{USAGE}\n       meloetta (--version | -V)\n\n\
                  Without a workflow path, meloetta uses ./WORKFLOW.md.\n\
-                 --port may appear before or after either form."
+                 Repeat --workflow to load several files."
             );
             return Ok(());
         }
@@ -441,14 +517,34 @@ async fn run() -> Result<(), String> {
             return Ok(());
         }
     };
-    let mut orchestrator = Orchestrator::from_workflow_with_notifier(args.workflow, configure)?;
-    let drain = orchestrator.drain_handle();
+    let mut workflows = load_workflows(args.workflows)?;
+    let drain = Orchestrator::coordinate(&mut workflows, args.limit)?;
+    let port = if args.port.is_some() {
+        args.port
+    } else {
+        let mut ports = workflows.iter().filter_map(Orchestrator::dashboard_port);
+        let port = ports.next();
+        if ports.any(|other| Some(other) != port) {
+            return Err("workflows have different dashboard ports; specify --port".into());
+        }
+        port
+    };
     let (shutdown, mut receiver) = watch::channel(false);
     let listener =
         listen_for_signals(drain.clone(), shutdown).map_err(|error| error.to_string())?;
-    let http = dashboard::bind(args.port.or(orchestrator.dashboard_port())).await;
+    let http = dashboard::bind(port).await;
     let server = if let Some((http, address)) = dashboard_listener(http) {
-        let router = orchestrator.enable_dashboard().router();
+        let router = if workflows.len() == 1 {
+            workflows[0].enable_dashboard().router()
+        } else {
+            dashboard::workflows_router(workflows.iter_mut().map(|workflow| {
+                (
+                    workflow.workflow_path().to_path_buf(),
+                    workflow.tracker_scope().to_owned(),
+                    workflow.enable_dashboard(),
+                )
+            }))
+        };
         let (stop_http, stopped) = oneshot::channel();
         tracing::info!(event = "dashboard_listening", url = %format_args!("http://{address}"));
         let task = tokio::spawn(async move {
@@ -465,7 +561,12 @@ async fn run() -> Result<(), String> {
     } else {
         None
     };
-    orchestrator.run(receiver.clone()).await;
+    futures_util::future::join_all(
+        workflows
+            .into_iter()
+            .map(|workflow| workflow.run(receiver.clone())),
+    )
+    .await;
     if let Some((stop_http, mut server)) = server {
         if drain.is_requested() && !*receiver.borrow() {
             // Let the idle drain's HTTP acknowledgement reach the client.
@@ -509,7 +610,7 @@ mod tests {
             let Command::Run(parsed) = args(arguments.iter().map(OsString::from)).unwrap() else {
                 panic!("expected service arguments");
             };
-            assert_eq!(parsed.workflow, PathBuf::from("alternate.md"));
+            assert_eq!(parsed.workflows, [PathBuf::from("alternate.md")]);
             assert_eq!(parsed.port.or(Some(4321)), Some(0));
         }
         for port in ["-1", "65536", "bad"] {

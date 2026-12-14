@@ -61,15 +61,10 @@ fn selects_the_workflow_by_default_or_by_either_explicit_form() {
 #[test]
 fn rejects_conflicting_workflow_arguments() {
     let directory = tempfile::tempdir().unwrap();
-    for arguments in [
-        &["first.md", "second.md"][..],
-        &["--workflow", "first.md", "--workflow", "second.md"][..],
-    ] {
-        assert_eq!(
-            startup_failure(directory.path(), arguments),
-            "multiple workflow paths provided"
-        );
-    }
+    assert_eq!(
+        startup_failure(directory.path(), &["first.md", "second.md"]),
+        "multiple workflow paths provided"
+    );
     for arguments in [
         ["first.md", "--workflow", "second.md"],
         ["--workflow", "first.md", "second.md"],
@@ -79,6 +74,26 @@ fn rejects_conflicting_workflow_arguments() {
             "cannot combine a positional workflow path with --workflow"
         );
     }
+}
+
+#[test]
+fn repeated_workflow_flags_load_every_requested_file() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("first.md"),
+        "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $GH_TEST\n  required_labels: [test]\nworkspace:\n  root: copies\n  source: .\n---\n",
+    )
+    .unwrap();
+    fs::write(directory.path().join("second.md"), "---\n").unwrap();
+    let error = startup_failure(
+        directory.path(),
+        &["--workflow", "first.md", "--workflow", "second.md"],
+    );
+    assert!(error.contains("second.md"), "{error}");
+    assert!(
+        error.contains("unterminated workflow front matter"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -108,7 +123,8 @@ fn help_describes_the_workflow_and_version_options() {
         let result = launch(directory.path(), &[flag]);
         assert!(result.status.success());
         let help = String::from_utf8(result.stdout).unwrap();
-        assert!(help.contains("[<workflow-path> | --workflow <path>]"));
+        assert!(help.contains("[<workflow-path> | --workflow <path> ...]"));
+        assert!(help.contains("--max-concurrent-agents"));
         assert!(help.contains("[--port <0..65535>]"));
         assert!(help.contains("./WORKFLOW.md"));
         assert!(help.contains("--version | -V"));
