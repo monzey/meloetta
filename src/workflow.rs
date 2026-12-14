@@ -306,6 +306,8 @@ pub struct ServerSettings {
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubPublishSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     pub base: String,
     pub review: Option<GitHubReviewSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,8 +315,15 @@ pub struct GitHubPublishSettings {
 }
 
 impl GitHubPublishSettings {
-    pub fn same_review_target(&self, other: &Self) -> bool {
-        self.base == other.base && self.review == other.review
+    pub fn repository<'a>(&'a self, tracker: &'a str) -> &'a str {
+        self.repository.as_deref().unwrap_or(tracker)
+    }
+
+    pub fn same_review_target(&self, other: &Self, tracker: &str) -> bool {
+        self.repository(tracker)
+            .eq_ignore_ascii_case(other.repository(tracker))
+            && self.base == other.base
+            && self.review == other.review
     }
 }
 
@@ -768,6 +777,12 @@ pub(crate) fn valid_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+pub(crate) fn repository_parts(repository: &str) -> Option<(&str, &str)> {
+    repository
+        .split_once('/')
+        .filter(|(owner, name)| valid_segment(owner) && valid_segment(name))
+}
+
 fn expand_local_path(path: &Path, field: &str) -> Result<PathBuf, String> {
     let value = path
         .to_str()
@@ -870,12 +885,8 @@ impl Workflow {
                 return Err("states and routing labels must be configured".into());
             }
         }
-        let repository = tracker.provider.repository.split('/').collect::<Vec<_>>();
         let token = tracker.provider.token.strip_prefix('$').unwrap_or_default();
-        if tracker.kind != "github"
-            || repository.len() != 2
-            || !repository.iter().all(|s| valid_segment(s))
-        {
+        if tracker.kind != "github" || repository_parts(&tracker.provider.repository).is_none() {
             return Err("expected GitHub tracker with an owner/repository scope".into());
         }
         if token.is_empty()
@@ -983,6 +994,14 @@ impl Workflow {
             }
         }
         validate_codex_options(&settings.codex)?;
+        if settings
+            .github_publish
+            .as_ref()
+            .and_then(|publication| publication.repository.as_deref())
+            .is_some_and(|repository| repository_parts(repository).is_none())
+        {
+            return Err("github_publish.repository must have the form owner/repo".into());
+        }
         if let Some(review) = settings
             .github_publish
             .as_mut()
@@ -1054,10 +1073,15 @@ impl Workflow {
     pub fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
         let publication = self.settings.github_publish.as_ref();
         let review = publication.and_then(|settings| settings.review.as_ref());
+        let tracker = self.settings.tracker.scope();
+        let publication_issue_prefix = publication
+            .filter(|settings| !settings.repository(tracker).eq_ignore_ascii_case(tracker))
+            .map_or("", |_| tracker);
         let variables = liquid::object!({
             "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
             "attempt": attempt,
             "publication_base": publication.map(|settings| &settings.base),
+            "publication_issue_prefix": publication_issue_prefix,
             "review_label": review.map(|settings| &settings.label),
             "review_workflow": review.map(|settings| &settings.workflow)
         });

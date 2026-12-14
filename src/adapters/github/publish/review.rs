@@ -1,6 +1,4 @@
-use super::{
-    BRANCH_NAMESPACE, Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha,
-};
+use super::{Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha};
 use crate::{
     agent::{
         CiObservation, CiStatus, MergeConflict, ReadyReview, ReviewCheck, ReviewObservation,
@@ -77,11 +75,12 @@ impl Publisher {
         let branch = pull["head"]["ref"].as_str()?;
         let number = self.pull_number(pull, branch)?;
         let issue = branch
-            .strip_prefix(&format!("{BRANCH_NAMESPACE}/GH-"))?
+            .strip_prefix(&self.branch_prefix)?
+            .strip_prefix("/GH-")?
             .parse::<u64>()
             .ok()?;
         let identifier = format!("GH-{issue}");
-        if issue == 0 || branch != format!("{BRANCH_NAMESPACE}/{identifier}") {
+        if issue == 0 || branch != self.branch(issue) {
             return None;
         }
         let commit = pull["head"]["sha"].as_str().filter(|sha| valid_sha(sha))?;
@@ -97,11 +96,8 @@ impl Publisher {
         })
     }
 
-    fn require_review_issue(&self, pull: &Value, issue: u64) -> Result<(), String> {
-        let expected = format!(
-            "Issue: https://github.com/{}/issues/{issue}",
-            self.repository
-        );
+    pub(super) fn require_review_issue(&self, pull: &Value, issue: u64) -> Result<(), String> {
+        let expected = self.issue_link(issue);
         if review_section(pull)
             .and_then(|section| section.lines().next())
             .is_some_and(|line| line.eq_ignore_ascii_case(&expected))
@@ -120,7 +116,9 @@ impl Publisher {
     ) -> Result<(u64, String, Value), ReviewError> {
         let issue = ticket_number(ticket).map_err(|error| (ReviewOutcome::Blocked, error))?;
         if !self.review_enabled()
-            || target.pull_url != self.pull_url(target.number)
+            || !target
+                .pull_url
+                .eq_ignore_ascii_case(&self.pull_url(target.number))
             || !valid_sha(&target.commit)
         {
             return Err((
@@ -134,10 +132,8 @@ impl Publisher {
         if head.trim() != target.commit {
             return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
         }
-        let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
-        let pull = self.published_pull(target, &branch).await?;
-        self.require_review_issue(&pull, issue)
-            .map_err(|error| (ReviewOutcome::Changed, error))?;
+        let branch = self.branch(issue);
+        let pull = self.published_pull(target, &branch, issue).await?;
         if !pull["draft"].is_boolean() {
             return Err((
                 ReviewOutcome::Unavailable,
@@ -216,7 +212,7 @@ impl Publisher {
                     .api
                     .request(
                         Method::POST,
-                        self.url(&["issues", &issue, "labels"]),
+                        self.tracker_url(&["issues", &issue, "labels"]),
                         Some(json!({"labels": [&review.label]})),
                     )
                     .await
@@ -302,10 +298,10 @@ impl Publisher {
             return Err("workspace: requested commit is not the current HEAD".into());
         }
         let issue = ticket_number(ticket)?;
-        let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
+        let branch = self.branch(issue);
         self.validate_destination().await?;
         let number = self
-            .find_pull(&branch)
+            .find_pull(&branch, issue)
             .await?
             .ok_or("find_pr: no published pull request")?;
         let target = ReviewTarget {
@@ -314,7 +310,7 @@ impl Publisher {
             commit: commit.into(),
         };
         let pull = self
-            .published_pull(&target, &branch)
+            .published_pull(&target, &branch, issue)
             .await
             .map_err(|(_, reason)| reason)?;
         observe(target.observation(true, None));
@@ -339,7 +335,11 @@ impl Publisher {
         let mut ci = None;
         let result = async {
             let issue = ticket_number(ticket).map_err(|error| (ReviewOutcome::Blocked, error))?;
-            if target.pull_url != self.pull_url(target.number) || !valid_sha(&target.commit) {
+            if !target
+                .pull_url
+                .eq_ignore_ascii_case(&self.pull_url(target.number))
+                || !valid_sha(&target.commit)
+            {
                 return Err((
                     ReviewOutcome::Blocked,
                     "invalid publication identity".into(),
@@ -351,8 +351,8 @@ impl Publisher {
             if head.trim() != target.commit {
                 return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
             }
-            let branch = format!("{BRANCH_NAMESPACE}/GH-{issue}");
-            let pull = self.published_pull(target, &branch).await?;
+            let branch = self.branch(issue);
+            let pull = self.published_pull(target, &branch, issue).await?;
             self.check_mergeability(&pull)?;
             self.advance_review(ticket, issue, &branch, target, |observation| {
                 ci = Some(observation);
@@ -424,17 +424,17 @@ impl Publisher {
             )
             .await;
         if matches!(ci, Err((ReviewOutcome::Failed, _))) {
-            self.published_pull(target, branch).await?;
+            self.published_pull(target, branch, issue).await?;
         }
         ci?;
-        let issue = issue.to_string();
+        let issue_number = issue.to_string();
         let labels = self
-            .issue_labels(ticket, &issue)
+            .issue_labels(ticket, &issue_number)
             .await
             .map_err(|error| (ReviewOutcome::Unavailable, error))?;
         let label = matching_label(&labels, &review.label)
             .map_err(|error| (ReviewOutcome::Unavailable, error))?;
-        let pull = self.published_pull(target, branch).await?;
+        let pull = self.published_pull(target, branch, issue).await?;
         if pull["draft"] == true {
             if label.is_none() {
                 return Err((
@@ -452,7 +452,7 @@ impl Publisher {
             ));
         }
         if let Some(label) = label {
-            self.remove_label(ticket, &issue, label)
+            self.remove_label(ticket, &issue_number, label)
                 .await
                 .map_err(|error| (ReviewOutcome::Unavailable, error))?;
         }
@@ -463,14 +463,20 @@ impl Publisher {
         &self,
         target: &ReviewTarget,
         branch: &str,
+        issue: u64,
     ) -> Result<Value, ReviewError> {
-        let pull = self.read_review_pull(target.number, branch).await?;
+        let pull = self.read_review_pull(target.number, branch, issue).await?;
         require_published_commit(&pull, &target.commit)
             .map_err(|error| (ReviewOutcome::Changed, error))?;
         Ok(pull)
     }
 
-    async fn read_review_pull(&self, number: u64, branch: &str) -> Result<Value, ReviewError> {
+    async fn read_review_pull(
+        &self,
+        number: u64,
+        branch: &str,
+        issue: u64,
+    ) -> Result<Value, ReviewError> {
         let pull = self
             .api
             .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
@@ -494,6 +500,8 @@ impl Publisher {
                 format!("read_pr: {} is closed or merged", self.pull_url(number)),
             ));
         }
+        self.check_existing_issue(&pull, issue)
+            .map_err(|error| (ReviewOutcome::Changed, error))?;
         Ok(pull)
     }
 
@@ -654,7 +662,7 @@ impl Publisher {
             .api
             .request(
                 Method::DELETE,
-                self.url(&["issues", issue, "labels", name]),
+                self.tracker_url(&["issues", issue, "labels", name]),
                 None,
             )
             .await;
@@ -679,7 +687,7 @@ impl Publisher {
     async fn issue_labels(&self, ticket: &Ticket, issue: &str) -> Result<Value, String> {
         let data = self
             .api
-            .request(Method::GET, self.url(&["issues", issue]), None)
+            .request(Method::GET, self.tracker_url(&["issues", issue]), None)
             .await
             .map_err(|error| format!("remove_label: {error}"))?;
         if data["state"] != "open"
@@ -732,13 +740,14 @@ impl Publisher {
         if !self.review_enabled() || !args.as_object().is_some_and(|args| args.is_empty()) {
             return Err("request: review feedback expects an empty object".into());
         }
-        let branch = format!("{BRANCH_NAMESPACE}/GH-{}", ticket_number(ticket)?);
+        let issue = ticket_number(ticket)?;
+        let branch = self.branch(issue);
         self.validate_destination().await?;
-        let Some(number) = self.find_pull(&branch).await? else {
+        let Some(number) = self.find_pull(&branch, issue).await? else {
             return Ok(json!({"pull_request": null}).to_string());
         };
         let pull = self
-            .read_review_pull(number, &branch)
+            .read_review_pull(number, &branch, issue)
             .await
             .map_err(|(_, reason)| reason)?;
         let commit = pull["head"]["sha"]
@@ -882,7 +891,7 @@ impl Publisher {
     }
 }
 
-fn review_section(pull: &Value) -> Option<&str> {
+pub(super) fn review_section(pull: &Value) -> Option<&str> {
     pull["body"]
         .as_str()
         .and_then(|body| body.rsplit_once(REVIEW_START))

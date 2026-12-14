@@ -21,7 +21,7 @@ impl Publisher {
         let issue = ticket_number(ticket)?.to_string();
         let data = self
             .api
-            .request(Method::GET, self.url(&["issues", &issue]), None)
+            .request(Method::GET, self.tracker_url(&["issues", &issue]), None)
             .await
             .map_err(|error| format!("read_issue: {error}"))?;
         if data["number"]
@@ -47,7 +47,7 @@ impl Publisher {
                     .api
                     .request(
                         Method::POST,
-                        self.url(&["issues", &issue, "labels"]),
+                        self.tracker_url(&["issues", &issue, "labels"]),
                         Some(json!({"labels": [label]})),
                     )
                     .await
@@ -74,7 +74,7 @@ impl Publisher {
                     .api
                     .request(
                         Method::POST,
-                        self.url(&["issues", &issue, "comments"]),
+                        self.tracker_url(&["issues", &issue, "comments"]),
                         Some(json!({"body": body})),
                     )
                     .await
@@ -90,7 +90,7 @@ impl Publisher {
 
     async fn has_blocked_comment(&self, issue: &str, marker: &str) -> Result<bool, String> {
         for page in 1..=MAX_COMMENT_PAGES {
-            let mut url = self.url(&["issues", issue, "comments"]);
+            let mut url = self.tracker_url(&["issues", issue, "comments"]);
             url.query_pairs_mut()
                 .extend_pairs([("per_page", "100"), ("page", &page.to_string())]);
             let data = self

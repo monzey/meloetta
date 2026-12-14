@@ -2,7 +2,7 @@ use super::{http_client, rate_limit_delay};
 use crate::{
     agent::MergeConflict,
     tracker::Ticket,
-    workflow::{GitHubBlockedSettings, GitHubReviewSettings},
+    workflow::{GitHubBlockedSettings, GitHubReviewSettings, repository_parts},
     workspace::{WORKSPACE_BASE_REF, WorkspaceBaseSync},
 };
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url, header::HeaderMap};
@@ -34,8 +34,11 @@ pub(crate) use session::PublicationSession;
 
 pub struct Publisher {
     repository: String,
+    tracker_repository: String,
+    branch_prefix: String,
     base: String,
     api_repo: Url,
+    api_tracker: Url,
     remote: String,
     token: Arc<str>,
     tracker_token: String,
@@ -225,15 +228,7 @@ impl Publisher {
         {
             return Err("GitHub publication requires a dedicated credential".into());
         }
-        let (owner, name) = repository
-            .split_once('/')
-            .ok_or("invalid publication repository")?;
-        if ![owner, name]
-            .into_iter()
-            .all(crate::workflow::valid_segment)
-        {
-            return Err("invalid publication repository".into());
-        }
+        let (owner, name) = repository_parts(repository).ok_or("invalid publication repository")?;
         let base_root = base.split_once('/').map_or(base, |(root, _)| root);
         if base.starts_with("refs/")
             || base_root.eq_ignore_ascii_case(BRANCH_NAMESPACE)
@@ -262,7 +257,10 @@ impl Publisher {
         });
         Ok(Self {
             repository: repository.into(),
+            tracker_repository: repository.into(),
+            branch_prefix: BRANCH_NAMESPACE.into(),
             base: base.into(),
+            api_tracker: api_repo.clone(),
             api_repo,
             remote: format!("https://github.com/{repository}.git"),
             token,
@@ -272,6 +270,43 @@ impl Publisher {
             review: None,
             blocked: None,
         })
+    }
+
+    pub fn with_tracker_repository(mut self, repository: &str) -> Result<Self, String> {
+        let (owner, name) = repository_parts(repository).ok_or("invalid tracker repository")?;
+        self.tracker_repository = repository.into();
+        self.api_tracker = self.api_repo.clone();
+        self.api_tracker
+            .path_segments_mut()
+            .expect("HTTP base URL")
+            .pop()
+            .pop()
+            .extend([owner, name]);
+        self.branch_prefix = if self.has_separate_tracker() {
+            // Dots can form invalid Git ref components. Percent is absent from repository names.
+            let tracker = repository.to_ascii_lowercase().replace('.', "%2e");
+            format!("{BRANCH_NAMESPACE}/tracker/{tracker}")
+        } else {
+            BRANCH_NAMESPACE.into()
+        };
+        Ok(self)
+    }
+
+    fn has_separate_tracker(&self) -> bool {
+        !self
+            .repository
+            .eq_ignore_ascii_case(&self.tracker_repository)
+    }
+
+    fn branch(&self, issue: u64) -> String {
+        format!("{}/GH-{issue}", self.branch_prefix)
+    }
+
+    fn issue_link(&self, issue: u64) -> String {
+        format!(
+            "Issue: https://github.com/{}/issues/{issue}",
+            self.tracker_repository
+        )
     }
 
     pub fn with_review(mut self, review: GitHubReviewSettings) -> Self {
@@ -381,28 +416,37 @@ impl Publisher {
             return Err("workspace: requested commit is not the current HEAD".into());
         }
         self.validate_destination().await?;
-        let branch = format!("{BRANCH_NAMESPACE}/GH-{number}");
-        let existing = self.find_pull(&branch).await?;
+        let branch = self.branch(number);
+        let existing = self.find_pull(&branch, number).await?;
         let require_draft = request.draft && !self.review_enabled();
-        if let Some(number) = existing.filter(|_| require_draft || self.review_enabled()) {
+        if let Some(pull_number) = existing
+            .filter(|_| require_draft || self.review_enabled() || self.has_separate_tracker())
+        {
             let pull = self
                 .api
-                .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
+                .request(
+                    Method::GET,
+                    self.url(&["pulls", &pull_number.to_string()]),
+                    None,
+                )
                 .await
                 .map_err(|error| format!("read_pr: {error}"))?;
-            if self.review_enabled() && self.pull_number(&pull, &branch) != Some(number) {
+            if (self.review_enabled() || self.has_separate_tracker())
+                && self.pull_number(&pull, &branch) != Some(pull_number)
+            {
                 return Err(
                     "update_pr: pull request is outside the configured destination or is closed"
                         .into(),
                 );
             }
             if require_draft
-                && (self.pull_number(&pull, &branch) != Some(number) || pull["draft"] != true)
+                && (self.pull_number(&pull, &branch) != Some(pull_number) || pull["draft"] != true)
             {
                 return Err(
                     "read_pr: cannot publish pending checks to a non-draft pull request".into(),
                 );
             }
+            self.check_existing_issue(&pull, number)?;
         }
         self.push(cwd, request.commit, &branch).await?;
         let validation_status = if self.review_enabled() {
@@ -413,14 +457,15 @@ impl Publisher {
             "Vérifications requises terminées."
         };
         let review = format!(
-            "{REVIEW_START}\nIssue: https://github.com/{}/issues/{number}\n\nCommit: `{}`\n\n{validation_status}\n\n{editorial_body}\n{REVIEW_END}",
-            self.repository, request.commit
+            "{REVIEW_START}\n{}\n\nCommit: `{}`\n\n{validation_status}\n\n{editorial_body}\n{REVIEW_END}",
+            self.issue_link(number),
+            request.commit
         );
-        if let Some(number) = existing {
+        if let Some(pull_number) = existing {
             return self
                 .reuse_pull(
+                    pull_number,
                     number,
-                    &branch,
                     request.commit,
                     &review,
                     request.title,
@@ -442,11 +487,11 @@ impl Publisher {
         {
             Ok(pull) => pull,
             Err(error) => {
-                if let Ok(Some(number)) = self.find_pull(&branch).await {
+                if let Ok(Some(pull_number)) = self.find_pull(&branch, number).await {
                     return self
                         .reuse_pull(
+                            pull_number,
                             number,
-                            &branch,
                             request.commit,
                             &review,
                             request.title,
@@ -457,6 +502,7 @@ impl Publisher {
                 return Err(format!("create_pr: {error}"));
             }
         };
+        self.check_existing_issue(&pull, number)?;
         let number = self
             .pull_number(&pull, &branch)
             .ok_or("create_pr: unexpected GitHub pull request")?;
@@ -470,11 +516,19 @@ impl Publisher {
     }
 
     fn url(&self, parts: &[&str]) -> Url {
-        let mut url = self.api_repo.clone();
-        url.path_segments_mut()
-            .expect("HTTP base URL")
-            .extend(parts);
-        url
+        append_path(&self.api_repo, parts)
+    }
+
+    fn tracker_url(&self, parts: &[&str]) -> Url {
+        append_path(&self.api_tracker, parts)
+    }
+
+    fn check_existing_issue(&self, pull: &Value, issue: u64) -> Result<(), String> {
+        if !self.has_separate_tracker() && review::review_section(pull).is_none() {
+            // Existing single-repository publications may predate the managed section.
+            return Ok(());
+        }
+        self.require_review_issue(pull, issue)
     }
 
     async fn validate_destination(&self) -> Result<(), String> {
@@ -503,7 +557,7 @@ impl Publisher {
             .is_some_and(|name| name.eq_ignore_ascii_case(&self.repository))
     }
 
-    async fn find_pull(&self, branch: &str) -> Result<Option<u64>, String> {
+    async fn find_pull(&self, branch: &str, issue: u64) -> Result<Option<u64>, String> {
         let owner = self
             .repository
             .split_once('/')
@@ -530,6 +584,7 @@ impl Publisher {
                         self.pull_url(number)
                     ));
                 }
+                self.check_existing_issue(pull, issue)?;
                 Ok(Some(number))
             }
             _ => Err("find_pr: ambiguous GitHub pull request response".into()),
@@ -539,21 +594,23 @@ impl Publisher {
     async fn reuse_pull(
         &self,
         number: u64,
-        branch: &str,
+        issue: u64,
         commit: &str,
         review: &str,
         title: Option<&str>,
         draft: bool,
     ) -> Result<u64, String> {
+        let branch = self.branch(issue);
         let url = self.url(&["pulls", &number.to_string()]);
         let pull = self
             .api
             .request(Method::GET, url.clone(), None)
             .await
             .map_err(|error| format!("update_pr: cannot refresh pull request: {error}"))?;
-        if self.pull_number(&pull, branch) != Some(number) {
+        if self.pull_number(&pull, &branch) != Some(number) {
             return Err("update_pr: pull request is outside the configured destination".into());
         }
+        self.check_existing_issue(&pull, issue)?;
         if draft && pull["draft"] != true {
             return Err("update_pr: expected a draft pull request".into());
         }
@@ -590,9 +647,10 @@ impl Publisher {
                 .request(Method::PATCH, url, Some(Value::Object(changes)))
                 .await
                 .map_err(|error| format!("update_pr: {error}"))?;
-            if self.pull_number(&updated, branch) != Some(number) {
+            if self.pull_number(&updated, &branch) != Some(number) {
                 return Err("update_pr: unexpected GitHub pull request".into());
             }
+            self.check_existing_issue(&updated, issue)?;
             if updated["head"]["sha"] != commit {
                 return Err(unexpected_head.into());
             }
@@ -702,6 +760,14 @@ impl Publisher {
             .env(GIT_CREDENTIAL_ENV, &*self.token);
         command
     }
+}
+
+fn append_path(base: &Url, parts: &[&str]) -> Url {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .expect("HTTP base URL")
+        .extend(parts);
+    url
 }
 
 impl WorkspaceBaseSync for Publisher {

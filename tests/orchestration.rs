@@ -2427,6 +2427,7 @@ async fn local_changes_wait_for_an_agent_that_can_publish() {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
             label: "meloetta".into(),
@@ -2517,6 +2518,7 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
     workflow.settings.agent.kind = AgentKind::Antigravity;
     workflow.settings.agent.fallback = vec![AgentKind::Codex];
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
             label: "meloetta".into(),
@@ -4525,9 +4527,12 @@ async fn restart_recovers_interrupted_attempt_from_its_copy() {
     fixture.stop().await;
 }
 
-async fn queue_review_before_restart() -> (Fixture, meloetta::workflow::GitHubPublishSettings) {
+async fn queue_review_before_restart(
+    repository: Option<&str>,
+) -> (Fixture, meloetta::workflow::GitHubPublishSettings) {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     let publication = meloetta::workflow::GitHubPublishSettings {
+        repository: repository.map(str::to_owned),
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
             label: "meloetta".into(),
@@ -4554,7 +4559,7 @@ async fn queue_review_before_restart() -> (Fixture, meloetta::workflow::GitHubPu
 
 #[tokio::test(start_paused = true)]
 async fn restart_resumes_review_of_the_same_publication() {
-    let (fixture, publication) = queue_review_before_restart().await;
+    let (fixture, publication) = queue_review_before_restart(Some("test/rotom")).await;
     let tracker = fixture.tracker.clone();
     let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
         outcome: ReviewOutcome::Ready,
@@ -4585,12 +4590,12 @@ async fn restart_resumes_review_of_the_same_publication() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn restart_discards_publication_context_when_review_configuration_changes() {
-    let (fixture, mut publication) = queue_review_before_restart().await;
+async fn restart_discards_publication_context_when_the_destination_changes() {
+    let (fixture, mut publication) = queue_review_before_restart(Some("test/rotom")).await;
     edit_recovery(&fixture, |state| {
         state["retries"][0]["due_at"] = json!("2020-01-01T00:00:00Z");
     });
-    publication.review.as_mut().unwrap().workflow = "other.yml".into();
+    publication.repository = Some("test/other".into());
     let (mut fixture, dashboard) = fixture
         .reboot(
             |workflow| workflow.settings.github_publish = Some(publication),
@@ -5024,6 +5029,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     // 1. Without github_publish.blocked, permanent failure does not invoke report_blocked.
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: None,
         blocked: None,
@@ -5065,6 +5071,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     workflow.settings.agent.kind = AgentKind::Antigravity;
     workflow.settings.agent.max_concurrent_agents = 2;
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: None,
         blocked: Some(GitHubBlockedSettings {
@@ -5150,6 +5157,7 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
     workflow.settings.agent.max_consecutive_failures = Some(1);
     workflow.settings.agent.max_concurrent_agents = 3;
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: None,
         blocked: Some(GitHubBlockedSettings {
@@ -5281,6 +5289,7 @@ async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
     );
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: None,
         blocked: Some(GitHubBlockedSettings {
@@ -5428,6 +5437,7 @@ async fn transient_failures_stop_at_max_consecutive_failures_and_report_blocked(
     workflow.settings.agent.max_consecutive_failures = Some(3);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: None,
         blocked: Some(meloetta::workflow::GitHubBlockedSettings {
@@ -5579,6 +5589,7 @@ async fn ci_failures_and_mixed_failures_respect_max_consecutive_failures() {
     workflow.settings.agent.max_consecutive_failures = Some(3);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
             label: "meloetta".into(),
@@ -5796,6 +5807,7 @@ async fn consecutive_failures_reset_after_review_ready_and_local_handoff_relaunc
     workflow.settings.agent.max_consecutive_failures = Some(2);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
             label: "meloetta".into(),
