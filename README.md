@@ -41,13 +41,20 @@ paquet localement avec `./result/bin/meloetta --version`.
 
 ## Installer le binaire
 
-Télécharge l’archive Linux x86_64 musl et son fichier `.sha256` depuis la même
+Sur le serveur Linux, identifie l’architecture avec `uname -m`.
+
+| Résultat | Archive |
+| --- | --- |
+| `x86_64` | `meloetta-vX.Y.Z-linux-x86_64-musl.tar.gz` |
+| `aarch64` (ARM64) | `meloetta-vX.Y.Z-linux-aarch64-musl.tar.gz` |
+
+Télécharge l’archive correspondante et son fichier `.sha256` depuis la même
 [GitHub Release](https://github.com/monzey/meloetta/releases). Dans le dossier de
-téléchargement, vérifie la somme, extrais le binaire et installe-le dans ton `PATH`.
-Remplace `vX.Y.Z` par le tag téléchargé.
+téléchargement sur le serveur, remplace `vX.Y.Z` par le tag choisi et lance les
+commandes suivantes.
 
 ```sh
-archive=meloetta-vX.Y.Z-linux-x86_64-musl.tar.gz
+archive="meloetta-vX.Y.Z-linux-$(uname -m)-musl.tar.gz"
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" meloetta &&
   install -Dm755 meloetta "$HOME/.local/bin/meloetta" &&
@@ -57,7 +64,7 @@ sha256sum -c "$archive.sha256" &&
 Pour le tag `vX.Y.Z`, le binaire affiche `meloetta X.Y.Z`, même sans
 `WORKFLOW.md` ni jeton.
 
-Le binaire statique fonctionne sans toolchain Rust ni devenv. Installe `git`,
+Le binaire statique fonctionne sans Nix, Rust ni Node.js. Installe `git`,
 `bash` et l’agent sélectionné, rends-les accessibles dans le `PATH` et
 authentifie l’agent.
 

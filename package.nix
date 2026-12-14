@@ -22,6 +22,7 @@ rustPlatform.buildRustPackage {
       ./Cargo.lock
       ./build.rs
       ./WORKFLOW.md
+      ./.github/workflows/release.yml
       ./dashboard/index.html
       ./dashboard/package.json
       ./dashboard/package-lock.json
