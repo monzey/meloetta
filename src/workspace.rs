@@ -546,6 +546,17 @@ impl Workspaces {
         &self.root
     }
 
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        overlap(&self.root, &other.root)
+            || overlap(&self.root, &other.source)
+            || overlap(&self.source, &other.root)
+    }
+
+    pub(crate) fn same_location(&self, other: &Self) -> bool {
+        self.root == other.root && self.source == other.source
+    }
+
     pub fn path(&self, ticket: &Ticket) -> PathBuf {
         self.root.join(key(&ticket.identifier))
     }

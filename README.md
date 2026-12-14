@@ -77,7 +77,7 @@ authentifie l’agent.
    `MELOETTA_GITHUB_TOKEN`. Applique l’étiquette de routage aux tickets voulus.
 3. Depuis la racine du clone, lance `meloetta` pour charger `./WORKFLOW.md`.
    Pour choisir un autre fichier, utilise `meloetta /chemin/vers/WORKFLOW.md`
-   ou `meloetta --workflow /chemin/vers/WORKFLOW.md`. Donne un seul chemin.
+   ou `meloetta --workflow /chemin/vers/WORKFLOW.md`.
    Tu peux placer `--port 8080` avant ou après le choix du fichier, par exemple
    `meloetta config/WORKFLOW.md --port 8080`.
 
@@ -89,6 +89,50 @@ d’environnement `$VAR`.
 Le [profil de l’adaptateur GitHub](docs/github-adapter-profile.md) décrit le
 routage, les lectures et quotas, les diagnostics et les outils natifs.
 
+### Charger plusieurs workflows
+
+Répète `--workflow` pour faire tourner plusieurs projets dans la même instance.
+
+```sh
+meloetta --workflow rotom/WORKFLOW.md --workflow bonsly/WORKFLOW.md \
+  --max-concurrent-agents 2 --port 8080
+```
+
+| Fichier | `tracker.provider.repository` | `tracker.required_labels` | `github_publish.repository` |
+| --- | --- | --- | --- |
+| `rotom/WORKFLOW.md` | `monzey/arceus` | `[meloetta, "repo:rotom"]` | `monzey/rotom` |
+| `bonsly/WORKFLOW.md` | `monzey/arceus` | `[meloetta, "repo:bonsly"]` | `monzey/bonsly` |
+
+Donne à chaque workflow son clone local `workspace.source` et une racine
+`workspace.root` distincte des autres racines et extérieure aux clones sources.
+Chaque fichier fournit ses propres instructions, hooks et paramètres d’agent.
+Pour surveiller des trackers distincts, renseigne les dépôts voulus dans
+`tracker.provider.repository`. Deux issues `GH-42` provenant de dépôts
+différents peuvent alors être traitées en parallèle.
+
+Le jeton de chaque tracker doit pouvoir lire les issues et leurs dépendances
+dans son dépôt. Si tu actives la publication ou la remise en revue, configure
+aussi les droits d’écriture dans les dépôts concernés, comme décrit dans la
+[configuration GitHub](#passer-un-ticket-en-revue). Les variables de jeton du
+tracker et d’accès ntfy déclarées dans les workflows sont retirées de
+l’environnement des agents et des hooks.
+
+Quand l’état et les labels d’un ticket correspondent à plusieurs workflows du
+même tracker, Meloetta journalise `workflow_routing_ambiguous` avec le dépôt,
+le ticket et les chemins des workflows concernés. Il attend une correspondance
+unique avant le lancement ou la relance. Une tentative devenue ambiguë
+s’interrompt lorsque la réconciliation détecte le changement. Si le workflow
+d’origine reste le seul éligible après correction, il reprend sa propre copie.
+
+Pour retrouver une tentative après redémarrage, recharge le même fichier avec
+sa racine et son tracker. L’ordre des options `--workflow` peut changer. En mode
+multi-workflows, redémarre pour changer de tracker, déplacer un clone ou une
+racine, ou introduire un nouveau nom de variable d’accès. Les changements
+d’instructions, de labels et de hooks sont rechargés séparément par workflow.
+La racine HTTP affiche les liens vers les vues de chaque workflow. Les API
+de ces vues sont sous `/workflows/<rang>/api/v1/`, dans l’ordre des options.
+Si les ports YAML diffèrent, `--port` désigne le port commun.
+
 ### Arrêt progressif avant maintenance
 
 Envoie `SIGUSR1` au processus Meloetta pour demander un arrêt progressif, par
@@ -97,6 +141,9 @@ tableau de bord est activé, tu peux aussi envoyer une requête locale
 `curl -X POST http://127.0.0.1:8080/api/v1/drain` en adaptant le port.
 La réponse HTTP `202` contient `draining: true` et le nombre de tentatives
 encore actives dans `active_attempts`.
+En mode multi-workflows, envoie la requête sur l’API de l’un des workflows.
+Elle déclenche le drainage de toute l’instance et le compteur de sa réponse
+concerne le workflow interrogé.
 
 Meloetta suspend les nouveaux lancements et les relances. Les agents terminent
 leur tour en cours. Les contrôles d’inactivité et d’éligibilité des tickets
@@ -136,16 +183,21 @@ reste stable entre les lectures.
 
 ### Concurrence
 
-`agent.max_concurrent_agents` fixe le plafond global des tentatives simultanées.
+`agent.max_concurrent_agents` fixe le plafond des tentatives simultanées de
+chaque workflow.
 Il accepte un entier strictement positif et vaut 10 par défaut. Le workflow du
 dépôt fixe ce plafond à 2. `agent.max_concurrent_agents_by_state` permet de
 fixer un plafond par état, par exemple `{open: 2}` pour les tickets GitHub
 ouverts. Les clés ignorent la casse et les espaces aux extrémités. Les entrées
 invalides sont ignorées et la plus petite valeur valide départage les clés
-équivalentes. Un état sans plafond propre utilise le plafond global.
+équivalentes. Un état sans plafond propre utilise le plafond du workflow.
 
-Les premiers lancements et les relances doivent disposer d’un créneau aux deux
-plafonds. Meloetta compte les tentatives selon leur dernier état réconcilié,
+Avec plusieurs workflows, `--max-concurrent-agents` fixe en plus le plafond
+commun de l’instance. Par défaut, Meloetta retient le plus petit des plafonds
+de workflow au démarrage. En mode mono-workflow, le plafond du workflow
+s’applique et l’option CLI peut aussi fixer une borne pour l’instance.
+Les premiers lancements et les relances doivent disposer d’un créneau à
+chaque plafond applicable. Meloetta compte les tentatives selon leur dernier état réconcilié,
 jusqu’à leur fin effective. Une baisse de plafond peut retarder les admissions
 pendant que les tentatives en cours se poursuivent.
 

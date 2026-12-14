@@ -1,3 +1,4 @@
+mod coordination;
 mod notifications;
 mod observability;
 mod recovery;
@@ -23,12 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{self, Instant},
 };
 
@@ -38,6 +39,7 @@ const ATTEMPT_INTERRUPTED: &str = "attempt_interrupted";
 const MAX_FAILURES_REACHED: &str = "max_failures_reached";
 
 struct Running<T> {
+    _slot: Option<OwnedSemaphorePermit>,
     key: u64,
     agent_kind: AgentKind,
     ticket: Ticket,
@@ -99,7 +101,14 @@ impl SessionMetrics {
 
 enum StopReason {
     Stalled,
+    Ambiguous,
     Withdrawn { terminal: bool },
+}
+
+enum DispatchWait {
+    Draining,
+    Slot,
+    Routing(&'static str),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -245,6 +254,7 @@ impl DrainHandle {
 }
 
 pub struct Orchestrator<T, A> {
+    member: Option<coordination::Member>,
     source: Option<WorkflowSource<T, A>>,
     workflow: Workflow,
     workspaces: Workspaces,
@@ -282,6 +292,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let observability =
             observability::Store::new(workspaces.root(), None, workflow.settings.tracker.scope());
         Self {
+            member: None,
             source: None,
             workflow,
             workspaces,
@@ -362,6 +373,65 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 
     pub fn dashboard_port(&self) -> Option<u16> {
         self.workflow.settings.server.port
+    }
+
+    pub fn workflow_path(&self) -> &Path {
+        self.source
+            .as_ref()
+            .map_or(self.workspaces.root(), |source| &source.identity)
+    }
+
+    pub fn tracker_scope(&self) -> &str {
+        self.workflow.settings.tracker.scope()
+    }
+
+    pub fn coordinate(workflows: &mut [Self], limit: Option<usize>) -> Result<DrainHandle, String> {
+        let drain = workflows
+            .first()
+            .ok_or("no workflows configured")?
+            .drain_handle();
+        if workflows.len() == 1 && limit.is_none() {
+            return Ok(drain);
+        }
+        for (index, workflow) in workflows.iter().enumerate() {
+            for other in &workflows[..index] {
+                if workflow.workflow_path() == other.workflow_path() {
+                    return Err(format!(
+                        "duplicate workflow '{}'",
+                        workflow.workflow_path().display()
+                    ));
+                }
+                if workflow.workspaces.overlaps(&other.workspaces) {
+                    return Err(format!(
+                        "workspace overlap between '{}' and '{}'",
+                        workflow.workflow_path().display(),
+                        other.workflow_path().display()
+                    ));
+                }
+            }
+        }
+        let limit = limit.unwrap_or_else(|| {
+            workflows
+                .iter()
+                .map(|workflow| workflow.workflow.settings.agent.max_concurrent_agents)
+                .min()
+                .unwrap_or_default()
+                .min(Semaphore::MAX_PERMITS as u64) as usize
+        });
+        if !(1..=Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err("invalid instance agent limit".into());
+        }
+        let members = coordination::Member::group(
+            workflows
+                .iter()
+                .map(|orchestrator| (orchestrator.workflow_path(), &orchestrator.workflow)),
+            limit,
+        );
+        for (workflow, member) in workflows.iter_mut().zip(members) {
+            workflow.member = Some(member);
+            workflow.drain = drain.clone();
+        }
+        Ok(drain)
     }
 
     pub fn enable_dashboard(&mut self) -> DashboardState {
@@ -461,7 +531,25 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 return Ok::<_, String>(None);
             }
             let workflow = Workflow::parse_at(&source.path, &content)?;
+            let multi = self
+                .member
+                .as_ref()
+                .is_some_and(coordination::Member::has_peers);
+            if multi
+                && (!workflow
+                    .settings
+                    .tracker
+                    .matches_scope(self.tracker_scope())
+                    || workflow.settings.workspace.root != self.workflow.settings.workspace.root
+                    || workflow.settings.workspace.source
+                        != self.workflow.settings.workspace.source)
+            {
+                return Err("changing tracker repository or workspace paths requires restarting a multi-workflow instance".into());
+            }
             let integrations = (source.configure)(&workflow)?;
+            if multi && !self.workspaces.same_location(&integrations.0) {
+                return Err("changing resolved workspace paths requires restarting a multi-workflow instance".into());
+            }
             Ok(Some((content, workflow, integrations)))
         };
         match reload() {
@@ -568,6 +656,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 self.workspaces = workspaces;
                 self.agent = agent;
                 self.notifier = notifier;
+                if let Some(member) = &self.member {
+                    member.reload(&self.workflow);
+                }
                 tracing::info!(event = "workflow_reloaded", path = %source.path.display());
                 true
             }
@@ -586,6 +677,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             _ = async {
                 self.restore_observability();
                 self.restore_recovery().await;
+                if let Some(member) = &self.member {
+                    member.wait_until_restored().await;
+                }
                 tokio::select! {
                     biased;
                     _ = cancelled(&mut drain) => {}
@@ -687,6 +781,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 },
             }
             self.persist_recovery();
+            if let Some(member) = &mut self.member {
+                member.retain(|id| {
+                    self.pending.contains_key(id)
+                        || self.running.values().any(|run| run.ticket.id == id)
+                });
+            }
             self.persist_observability();
             self.publish_dashboard();
             drop(refresh_guard);
@@ -727,6 +827,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let routing = self.workflow.settings.tracker.routing();
         match run.tracker.refresh(&run.ticket, routing).await {
             Ok(Some(ticket)) if self.workflow.eligible(&ticket) => {
+                if self
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| member.ambiguous(&ticket))
+                {
+                    if run.stop_reason.is_none() {
+                        run.stop_reason = Some(StopReason::Ambiguous);
+                        let _ = run.stop.send(true);
+                    }
+                    return Err(Outcome::Cancelled);
+                }
                 if same_scope && (ticket.url != run.ticket.url || ticket.title != run.ticket.title)
                 {
                     self.dashboard
@@ -820,7 +931,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         resume: None,
                         review_recovery: None,
                     };
-                    if !self.dispatch(ticket, 0, 0, context).await || !self.has_global_slot() {
+                    if matches!(
+                        self.dispatch(ticket, 0, 0, context).await,
+                        Err(DispatchWait::Draining | DispatchWait::Slot)
+                    ) || !self.has_global_slot()
+                    {
                         break;
                     }
                 }
@@ -888,6 +1003,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 || self.cleanup_pending.contains_key(&ticket.id)
                 || !Self::owns_review_workspace(&self.workspaces, &ticket)
             {
+                continue;
+            }
+            if self.claim(&ticket, Some(&label)).is_err() {
                 continue;
             }
             let path = self.workspaces.path(&ticket);
@@ -965,6 +1083,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
 
     fn has_global_slot(&self) -> bool {
         (self.running.len() as u64) < self.workflow.settings.agent.max_concurrent_agents
+            && self
+                .member
+                .as_ref()
+                .is_none_or(|member| member.slots().available_permits() > 0)
     }
 
     fn has_slot(&self, ticket: &Ticket) -> bool {
@@ -1081,28 +1203,38 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .filter(|&limit| consecutive_failures >= limit)
     }
 
-    /// Returns false when a drain defers the dispatch.
+    fn claim(&mut self, ticket: &Ticket, review_label: Option<&str>) -> Result<(), &'static str> {
+        match &mut self.member {
+            Some(member) => member.claim(ticket, review_label),
+            None => Ok(()),
+        }
+    }
+
     async fn dispatch(
         &mut self,
         ticket: Ticket,
         attempt: u32,
         consecutive_failures: u64,
         mut context: RetryContext,
-    ) -> bool {
+    ) -> Result<(), DispatchWait> {
         if self.drain.is_requested() {
-            return false;
+            return Err(DispatchWait::Draining);
         }
         if self.running.values().any(|run| run.ticket.id == ticket.id)
             || self.pending.contains_key(&ticket.id)
             || self.blocked.contains_key(&ticket.id)
             || self.handed_off.contains(&ticket.id)
-            || !self.can_start(&ticket, &context.workspaces).await
         {
-            return true;
+            return Ok(());
+        }
+        self.claim(&ticket, None).map_err(DispatchWait::Routing)?;
+        if !self.can_start(&ticket, &context.workspaces).await {
+            return Ok(());
         }
         if self.drain.is_requested() {
-            return false;
+            return Err(DispatchWait::Draining);
         }
+        self.claim(&ticket, None).map_err(DispatchWait::Routing)?;
         let publication_only = context
             .resume
             .as_ref()
@@ -1127,6 +1259,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
         }
         if let Some(kind) = available {
+            let slot = self
+                .member
+                .as_ref()
+                .map(|member| member.slots().clone().try_acquire_owned())
+                .transpose()
+                .map_err(|_| DispatchWait::Slot)?;
             if let Some(from) = first_suspended {
                 context.resume.get_or_insert(Resume {
                     from,
@@ -1140,9 +1278,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 consecutive_failures,
                 kind,
                 context,
+                slot,
             )
             .await;
-            return true;
+            return Ok(());
         }
         if let Some((kind, quota)) = next {
             let all_suspended_due_at = self.all_agents_quota_due_at(now);
@@ -1177,7 +1316,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 },
             );
         }
-        true
+        Ok(())
     }
 
     async fn start(
@@ -1187,6 +1326,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         consecutive_failures: u64,
         agent_kind: AgentKind,
         context: RetryContext,
+        slot: Option<OwnedSemaphorePermit>,
     ) {
         let mut prompt = match self.workflow.render(&ticket, attempt) {
             Ok(prompt) => prompt,
@@ -1259,6 +1399,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             events.clone(),
         );
         tracing::info!(event = "attempt_launched", issue_id = %ticket.id, issue_identifier = %ticket.identifier,
+            tracker = %self.tracker_scope(), workflow = %self.workflow_path().display(),
             attempt, attempt_key = key, ?agent_kind);
         let started_at = Instant::now();
         self.dashboard.record_launch(
@@ -1270,6 +1411,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         self.running.insert(
             key,
             Running {
+                _slot: slot,
                 key,
                 agent_kind,
                 ticket: ticket.clone(),
@@ -1583,6 +1725,11 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                             ("withdrawn", Some("ticket_no_longer_eligible"))
                         }
                         (_, _) if review_target.is_some() => ("ci_waiting", None),
+                        (Some(StopReason::Ambiguous), outcome)
+                            if !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady) =>
+                        {
+                            ("cancelled", Some(coordination::AMBIGUOUS))
+                        }
                         (_, Outcome::Completed) => ("completed", None),
                         (_, Outcome::LocalHandoff) if needs_publication => {
                             ("publication_pending", Some("publication_agent_required"))
@@ -1617,6 +1764,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     return;
                 }
                 if !same_scope {
+                    return;
+                }
+                if matches!(run.stop_reason, Some(StopReason::Ambiguous))
+                    && review_target.is_none()
+                    && !matches!(outcome, Outcome::HandedOff | Outcome::ReviewReady)
+                {
+                    let mut retry = run.interrupted_retry();
+                    retry.reason = coordination::AMBIGUOUS.into();
+                    self.defer_retry(retry, coordination::AMBIGUOUS);
                     return;
                 }
                 if shutting_down && outcome == Outcome::Cancelled && review_target.is_none() {
@@ -2343,6 +2499,9 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     fn enqueue(&mut self, retry: Retry, session_id: Option<&str>) {
+        if let Some(member) = &mut self.member {
+            member.reserve_retry(&retry.ticket.id);
+        }
         tracing::info!(event = "retry_scheduled", issue_id = %retry.ticket.id,
             issue_identifier = %retry.ticket.identifier, attempt = retry.attempt,
             delay_ms = retry.due.saturating_duration_since(Instant::now()).as_millis() as u64,
@@ -2747,6 +2906,17 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     async fn retry_due(&mut self, mut retry: Retry) {
         match self.reconcile_retry(&retry).await {
             Ok(Some(ticket)) => {
+                let review_label = retry
+                    .review
+                    .as_ref()
+                    .filter(|review| review.after_handoff)
+                    .and_then(|_| self.ready_review_labels())
+                    .map(|(label, _)| label.to_owned());
+                if let Err(reason) = self.claim(&ticket, review_label.as_deref()) {
+                    retry.ticket = ticket;
+                    self.defer_retry(retry, reason);
+                    return;
+                }
                 if let Some(review) = retry.review.take() {
                     retry.ticket = ticket;
                     self.follow_review(retry, review).await;
@@ -2778,7 +2948,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     if retry.context.resume.is_none() && retry.next_agent.is_none() {
                         retry.context.workspaces = self.workspaces.clone();
                     }
-                    if !self
+                    match self
                         .dispatch(
                             ticket,
                             retry.attempt,
@@ -2787,18 +2957,16 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                         )
                         .await
                     {
-                        self.pending.insert(retry.ticket.id.clone(), retry);
+                        Ok(()) => {}
+                        Err(DispatchWait::Draining) => {
+                            self.pending.insert(retry.ticket.id.clone(), retry);
+                        }
+                        Err(DispatchWait::Slot) => self.defer_retry(retry, "slot_unavailable"),
+                        Err(DispatchWait::Routing(reason)) => self.defer_retry(retry, reason),
                     }
                 } else {
-                    self.queue(
-                        ticket,
-                        retry.context,
-                        retry.attempt,
-                        retry.consecutive_failures,
-                        self.backoff(retry.attempt),
-                        "slot_unavailable",
-                        None,
-                    );
+                    retry.ticket = ticket;
+                    self.defer_retry(retry, "slot_unavailable");
                 }
             }
             Ok(None) => {}
@@ -2819,6 +2987,18 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 );
             }
         }
+    }
+
+    fn defer_retry(&mut self, mut retry: Retry, reason: &'static str) {
+        let delay = if reason == "slot_unavailable" {
+            self.backoff(retry.attempt)
+        } else {
+            self.workflow.poll_interval()
+        };
+        retry.due = Instant::now() + delay;
+        retry.due_at = dashboard::deadline(OffsetDateTime::now_utc(), delay);
+        retry.reason = reason.into();
+        self.enqueue(retry, None);
     }
 
     async fn report_blocked(

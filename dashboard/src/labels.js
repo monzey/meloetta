@@ -97,6 +97,8 @@ export const reasons = {
   workspace_cleanup_failed: 'Nettoyage de la copie de travail impossible',
   prompt_render_failed: 'Construction du prompt impossible',
   ticket_no_longer_eligible: 'Le ticket ne remplit plus les conditions de routage',
+  workflow_routing_ambiguous: 'Plusieurs workflows correspondent au ticket',
+  ticket_claimed_by_another_workflow: 'Un autre workflow traite ce ticket',
   agent_quota_exhausted: 'Quota épuisé',
   agent_quota_wait: 'En attente de la disponibilité d’un agent',
   publication_agent_required: 'La copie est prête pour la publication',
