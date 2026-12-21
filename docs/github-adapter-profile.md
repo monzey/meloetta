@@ -8,7 +8,7 @@ et de revue sont des extensions optionnelles du [§10.5](../SPEC.md#105-approval
 
 | Clé dans WORKFLOW.md | Valeur et défaut |
 | --- | --- |
-| `tracker.kind` | Obligatoire. La seule valeur acceptée est `github`, avec cette casse. |
+| `tracker.kind` | Obligatoire : `github` pour ce profil (voir aussi [github-project-adapter-profile.md](github-project-adapter-profile.md) pour `github_project`). |
 | `tracker.provider.repository` | Obligatoire, sans défaut. Un seul dépôt `owner/repository`. Chaque segment accepte les lettres et chiffres ASCII ainsi que `-_.`, à l’exclusion de `.` et `..`. |
 | `tracker.provider.token` | Obligatoire, sans défaut. Référence `$VAR`, avec un nom composé de lettres et chiffres ASCII ou de `_` et commençant par une lettre ou `_`. La variable doit contenir une valeur non blanche. `MELOETTA_GITHUB_TOKEN` est le nom utilisé par le workflow du dépôt. |
 | `tracker.required_labels` | Liste obligatoire et non vide après normalisation. Tous les labels sont requis pour le routage. |

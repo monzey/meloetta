@@ -408,9 +408,12 @@ Fields:
   - Values are provider-native state names compared case-insensitively by the scheduler.
 
 Meloetta profile note: Meloetta preserves unknown keys inside `tracker.provider` in the core config
-layer while the GitHub adapter strictly validates `repository` (`owner/repo`) and `token` (`$VAR`).
-As a Section 15.5 harness-hardening control, Meloetta requires `tracker.required_labels` to be
-non-empty so open repository issues are only dispatched when explicitly routed by label.
+layer and supports both `github` (strictly validating `repository` and `token`) and
+`github_project` (validating `owner`, optional `owner_type`, `project_number`, `repository`,
+`token`, optional `status_field`, `priority_field`, and `priority_values`). As a Section 15.5
+harness-hardening control, `github` requires `tracker.required_labels` to be non-empty, whereas
+`github_project` routes by explicit `active_states`/`terminal_states` and target `repository` with
+`required_labels` optional.
 
 #### 5.3.2 `polling` (object)
 

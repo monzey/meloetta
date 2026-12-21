@@ -6,9 +6,10 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::Mutex, time::Instant};
 
+pub mod project;
 pub mod publish;
 
-fn http_client() -> Result<Client, String> {
+pub(crate) fn http_client() -> Result<Client, String> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
@@ -16,7 +17,11 @@ fn http_client() -> Result<Client, String> {
         .map_err(|_| "cannot initialize GitHub HTTP client".into())
 }
 
-fn rate_limit_delay(headers: &HeaderMap, limited: bool, fallback: Duration) -> Option<Duration> {
+pub(crate) fn rate_limit_delay(
+    headers: &HeaderMap,
+    limited: bool,
+    fallback: Duration,
+) -> Option<Duration> {
     let number = |name| {
         headers
             .get(name)
@@ -196,7 +201,7 @@ impl GitHub {
         Ok(issue)
     }
 
-    async fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, String> {
+    pub(crate) async fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, String> {
         let mut first = self.issue_url(number);
         first
             .path_segments_mut()

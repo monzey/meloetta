@@ -1,11 +1,13 @@
 use futures_util::future::Either;
 use meloetta::{
     adapters::{
+        WorkflowTracker,
         antigravity::Antigravity,
         claude::Claude,
         codex::Codex,
         github::{
             GitHub,
+            project::GitHubProject,
             publish::{Publisher, TOKEN_ENV},
         },
         grok::Grok,
@@ -19,7 +21,7 @@ use meloetta::{
     dashboard,
     orchestrator::{DrainHandle, Notifier, Orchestrator},
     tracker::Ticket,
-    workflow::{AgentKind, Workflow},
+    workflow::{AgentKind, Provider, Workflow},
     workspace::Workspaces,
 };
 use std::{
@@ -273,7 +275,7 @@ impl Agent for WorkflowAgents {
 
 type ConfiguredIntegrations = (
     Workspaces,
-    GitHub,
+    WorkflowTracker,
     WorkflowAgents,
     Option<Arc<dyn Notifier>>,
 );
@@ -292,7 +294,7 @@ fn configure_with_credentials(
     instance_credentials: Option<&BTreeSet<String>>,
 ) -> Result<ConfiguredIntegrations, String> {
     let config = &workflow.settings;
-    let repository = &config.tracker.provider.repository;
+    let repository = config.tracker.issue_repository();
     let tracker_secret = config.tracker.provider.token_name();
     let removed_envs = if let Some(names) = instance_credentials {
         if credential_names(workflow).any(|name| !names.contains(&name)) {
@@ -381,6 +383,12 @@ fn configure_with_credentials(
         if let Some(blocked) = &publication.blocked {
             publisher = publisher.with_blocked(blocked.clone());
         }
+        if config.tracker.kind == meloetta::workflow::TrackerKind::GitHubProject {
+            publisher = publisher.with_project_states(
+                config.tracker.active_states.clone(),
+                config.tracker.terminal_states.clone(),
+            );
+        }
         let publisher = Arc::new(publisher);
         antigravity = antigravity.map(|agent| agent.with_publisher(publisher.clone()));
         grok = grok.map(|agent| agent.with_publisher(publisher.clone()));
@@ -390,7 +398,14 @@ fn configure_with_credentials(
     } else {
         None
     };
-    let tracker = GitHub::new(repository, tracker_token)?;
+    let tracker = match &config.tracker.provider {
+        Provider::GitHub(provider) => {
+            WorkflowTracker::GitHub(GitHub::new(&provider.repository, tracker_token)?)
+        }
+        Provider::GitHubProject(provider) => WorkflowTracker::GitHubProject(Box::new(
+            GitHubProject::new(provider.clone(), tracker_token)?,
+        )),
+    };
     let workspaces = Workspaces::new(&config.workspace.root, &config.workspace.source)
         .map_err(|error| format!("invalid workspace configuration: {error}"))?
         .with_hooks(config.hooks.clone())
@@ -417,7 +432,7 @@ fn configure_with_credentials(
 
 fn load_workflows(
     paths: Vec<PathBuf>,
-) -> Result<Vec<Orchestrator<GitHub, WorkflowAgents>>, String> {
+) -> Result<Vec<Orchestrator<WorkflowTracker, WorkflowAgents>>, String> {
     if paths.len() == 1 {
         return paths
             .into_iter()
@@ -540,7 +555,7 @@ async fn run() -> Result<(), String> {
             dashboard::workflows_router(workflows.iter_mut().map(|workflow| {
                 (
                     workflow.workflow_path().to_path_buf(),
-                    workflow.tracker_scope().to_owned(),
+                    workflow.tracker_scope().into_owned(),
                     workflow.enable_dashboard(),
                 )
             }))
@@ -704,5 +719,96 @@ mod tests {
             );
             assert!(error.contains(executable.to_str().unwrap()));
         }
+    }
+
+    #[test]
+    fn github_project_workflow_preflight_and_multi_workflow_scopes() {
+        let directory = tempfile::tempdir().unwrap();
+        let src_a = directory.path().join("src-a");
+        let src_b = directory.path().join("src-b");
+        let src_c = directory.path().join("src-c");
+        for dir in [&src_a, &src_b, &src_c] {
+            std::fs::create_dir_all(dir).unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+                &["commit", "--allow-empty", "-q", "-m", "init"][..],
+            ] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(dir)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+
+        // Unset credential is rejected on github_project just like github
+        let missing_path = directory.path().join("missing.md");
+        std::fs::write(
+            &missing_path,
+            format!(
+                "---\ntracker:\n  kind: github_project\n  provider:\n    owner: monzey\n    project_number: 3\n    repository: monzey/rotom\n    token: $MELOETTA_UNSET_PROJECT_TOKEN\n  active_states: [Todo]\n  terminal_states: [Done]\nworkspace:\n  root: copies-missing\n  source: {}\n---\n",
+                src_a.display()
+            ),
+        )
+        .unwrap();
+        let error = Orchestrator::from_workflow_with_notifier(missing_path, configure)
+            .err()
+            .unwrap();
+        assert_eq!(error, "tracker credential is missing");
+
+        // Credential name extraction covers github_project for secret stripping
+        let wf_project_a = Workflow::parse(&format!(
+            "---\ntracker:\n  kind: github_project\n  provider:\n    owner: monzey\n    project_number: 3\n    repository: monzey/rotom\n    token: $MELOETTA_PROJECT_SECRET_A\n  active_states: [Todo, In Progress]\n  terminal_states: [Done]\nworkspace:\n  root: copies-a\n  source: {}\n---\n",
+            src_a.display()
+        ))
+        .unwrap();
+        let names: Vec<String> = credential_names(&wf_project_a).collect();
+        assert!(names.contains(&"MELOETTA_PROJECT_SECRET_A".to_string()));
+
+        // Coexistence: github + two github_project workflows sharing the same board on distinct repos
+        let p1 = directory.path().join("wf-issues.md");
+        let p2 = directory.path().join("wf-proj-rotom.md");
+        let p3 = directory.path().join("wf-proj-bonsly.md");
+        std::fs::write(
+            &p1,
+            format!(
+                "---\ntracker:\n  kind: github\n  provider:\n    repository: monzey/meloetta\n    token: $PATH\n  required_labels: [meloetta]\nworkspace:\n  root: copies-1\n  source: {}\n---\n",
+                src_a.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &p2,
+            format!(
+                "---\ntracker:\n  kind: github_project\n  provider:\n    owner: monzey\n    project_number: 3\n    repository: monzey/rotom\n    token: $PATH\n  active_states: [Todo]\n  terminal_states: [Done]\nworkspace:\n  root: copies-2\n  source: {}\n---\n",
+                src_b.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &p3,
+            format!(
+                "---\ntracker:\n  kind: github_project\n  provider:\n    owner: monzey\n    project_number: 3\n    repository: monzey/bonsly\n    token: $PATH\n  active_states: [Todo]\n  terminal_states: [Done]\nworkspace:\n  root: copies-3\n  source: {}\n---\n",
+                src_c.display()
+            ),
+        )
+        .unwrap();
+
+        let workflows = load_workflows(vec![p1, p2, p3]).unwrap();
+        assert_eq!(workflows.len(), 3);
+        assert_eq!(workflows[0].tracker_scope().as_ref(), "monzey/meloetta");
+        assert_eq!(
+            workflows[1].tracker_scope().as_ref(),
+            "github_project:monzey/3/monzey/rotom"
+        );
+        assert_eq!(
+            workflows[2].tracker_scope().as_ref(),
+            "github_project:monzey/3/monzey/bonsly"
+        );
     }
 }

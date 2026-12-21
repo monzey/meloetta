@@ -456,7 +456,8 @@ fn fake_publisher(github: &Arc<FakeGitHub>, review_enabled: bool) -> Publisher {
     .unwrap();
     if review_enabled {
         publisher = publisher.with_review(crate::workflow::GitHubReviewSettings {
-            label: "route".into(),
+            label: Some("route".into()),
+            status: None,
             workflow: "nix.yml".into(),
         });
     }
@@ -695,6 +696,7 @@ async fn separate_tracker_routes_sync_publication_review_and_issue_writes() {
 
     let publisher = fake_publisher(github, true).with_blocked(GitHubBlockedSettings {
         label: Some("blocked".into()),
+        status: None,
         comment: false,
     });
     let target = publisher
@@ -2757,6 +2759,7 @@ async fn blocked_comment_redacts_lone_and_boundary_credentials_before_posting() 
     let (publisher, api) = blocked_publisher(
         Some(GitHubBlockedSettings {
             label: None,
+            status: None,
             comment: true,
         }),
         BlockedApiState {
@@ -2803,6 +2806,7 @@ async fn report_blocked_adds_label_and_deduplicates_sanitized_comments_across_pa
     let (publisher, api) = blocked_publisher(
         Some(GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
         BlockedApiState {
@@ -2924,6 +2928,7 @@ async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfac
     let (publisher, api) = blocked_publisher(
         Some(GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: false,
         }),
         BlockedApiState {
@@ -2944,6 +2949,7 @@ async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfac
     let (publisher, api) = blocked_publisher(
         Some(GitHubBlockedSettings {
             label: None,
+            status: None,
             comment: true,
         }),
         BlockedApiState {
@@ -2963,6 +2969,7 @@ async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfac
     let (publisher, api) = blocked_publisher(
         Some(GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
         BlockedApiState {
@@ -2988,6 +2995,7 @@ async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfac
         let (publisher, _) = blocked_publisher(
             Some(GitHubBlockedSettings {
                 label: Some("meloetta-blocked".into()),
+                status: None,
                 comment: true,
             }),
             BlockedApiState {
@@ -2999,4 +3007,343 @@ async fn report_blocked_supports_label_only_comment_only_skips_closed_and_surfac
         );
         assert!(publisher.report_blocked(&ticket, &report).await.is_err());
     }
+}
+
+#[derive(Default)]
+struct ProjectPublishApiState {
+    pr_draft: bool,
+    current_status: String,
+    fail_status_mutation: bool,
+    status_mutations: Vec<String>,
+    comment_posts: Vec<String>,
+    missing_option: bool,
+}
+
+struct ProjectPublishApi {
+    state: std::sync::Mutex<ProjectPublishApiState>,
+    commit: String,
+}
+
+impl Api for ProjectPublishApi {
+    fn request(&self, method: Method, url: Url, payload: Option<Value>) -> ApiResult<'_> {
+        let path = url.path().to_owned();
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if method == Method::GET && path == "/repos/test/repo" {
+                return Ok(json!({"full_name": "test/repo", "archived": false}));
+            }
+            if method == Method::GET && path == "/repos/test/repo/branches/main" {
+                return Ok(json!({"name": "main"}));
+            }
+            if method == Method::GET && path.ends_with("/issues/2") {
+                return Ok(json!({
+                    "id": 9002,
+                    "number": 2,
+                    "state": "open",
+                    "labels": [],
+                    "pull_request": null
+                }));
+            }
+            if method == Method::GET && path.ends_with("/issues/2/comments") {
+                return Ok(json!([]));
+            }
+            if method == Method::POST && path.ends_with("/issues/2/comments") {
+                let body = payload.unwrap()["body"].as_str().unwrap().to_owned();
+                state.comment_posts.push(body);
+                return Ok(json!({"id": 777}));
+            }
+            if method == Method::GET && path.ends_with("/pulls") {
+                return Ok(json!([{
+                    "number": 11,
+                    "node_id": "PR_11",
+                    "state": "open",
+                    "draft": state.pr_draft,
+                    "mergeable": true,
+                    "mergeable_state": "clean",
+                    "html_url": "https://github.com/test/repo/pull/11",
+                    "body": format!("<!-- meloetta:review -->\nIssue: https://github.com/test/repo/issues/2\n\nCommit: `{}`\n<!-- /meloetta:review -->", self.commit),
+                    "head": { "ref": "meloetta/GH-2", "sha": self.commit, "repo": { "full_name": "test/repo" } },
+                    "base": { "ref": "main", "repo": { "full_name": "test/repo" } }
+                }]));
+            }
+            if method == Method::GET && path.ends_with("/pulls/11") {
+                return Ok(json!({
+                    "number": 11,
+                    "node_id": "PR_11",
+                    "state": "open",
+                    "draft": state.pr_draft,
+                    "mergeable": true,
+                    "mergeable_state": "clean",
+                    "html_url": "https://github.com/test/repo/pull/11",
+                    "body": format!("<!-- meloetta:review -->\nIssue: https://github.com/test/repo/issues/2\n\nCommit: `{}`\n<!-- /meloetta:review -->", self.commit),
+                    "head": { "ref": "meloetta/GH-2", "sha": self.commit, "repo": { "full_name": "test/repo" } },
+                    "base": { "ref": "main", "repo": { "full_name": "test/repo" } }
+                }));
+            }
+            if method == Method::GET && path.contains("/actions/workflows/ci.yml/runs") {
+                return Ok(json!({
+                    "workflow_runs": [{
+                        "id": 501,
+                        "event": "pull_request",
+                        "head_branch": "meloetta/GH-2",
+                        "head_sha": self.commit,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "pull_requests": [{ "number": 11 }],
+                        "html_url": "https://github.com/test/repo/actions/runs/501"
+                    }]
+                }));
+            }
+            if method == Method::POST && path.ends_with("/graphql") {
+                let body = payload.unwrap();
+                let query = body["query"].as_str().unwrap_or_default();
+                if query.contains("markPullRequestReadyForReview") {
+                    state.pr_draft = false;
+                    return Ok(json!({
+                        "data": {
+                            "markPullRequestReadyForReview": {
+                                "pullRequest": {
+                                    "number": 11,
+                                    "state": "OPEN",
+                                    "baseRefName": "main",
+                                    "headRefName": "meloetta/GH-2",
+                                    "headRefOid": self.commit,
+                                    "isDraft": false,
+                                    "repository": { "nameWithOwner": "test/repo" },
+                                    "headRepository": { "nameWithOwner": "test/repo" }
+                                }
+                            }
+                        }
+                    }));
+                }
+                if query.contains("updateProjectV2ItemFieldValue") {
+                    if state.fail_status_mutation {
+                        return Err("GitHub returned HTTP 502".into());
+                    }
+                    let option_id = body["variables"]["optionId"].as_str().unwrap().to_owned();
+                    let next_name = match option_id.as_str() {
+                        "opt_review" => "In Review",
+                        "opt_blocked" => "Blocked",
+                        "opt_todo" => "Todo",
+                        _ => "Unknown",
+                    };
+                    state.current_status = next_name.into();
+                    state.status_mutations.push(option_id);
+                    return Ok(json!({
+                        "data": {
+                            "updateProjectV2ItemFieldValue": {
+                                "projectV2Item": { "id": "PVTI_2" }
+                            }
+                        }
+                    }));
+                }
+                if query.contains("project: node(id: $projectId)") {
+                    let mut options = vec![
+                        json!({"id": "opt_todo", "name": "Todo"}),
+                        json!({"id": "opt_blocked", "name": "Blocked"}),
+                        json!({"id": "opt_done", "name": "Done"}),
+                    ];
+                    if !state.missing_option {
+                        options.push(json!({"id": "opt_review", "name": "In Review"}));
+                    }
+                    return Ok(json!({
+                        "data": {
+                            "project": {
+                                "id": "PVT_1",
+                                "fields": {
+                                    "nodes": [{
+                                        "__typename": "ProjectV2SingleSelectField",
+                                        "id": "PVTSSF_1",
+                                        "options": options
+                                    }]
+                                }
+                            },
+                            "item": {
+                                "id": "PVTI_2",
+                                "isArchived": false,
+                                "project": { "id": "PVT_1" },
+                                "fieldValues": {
+                                    "nodes": [{
+                                        "__typename": "ProjectV2ItemFieldSingleSelectValue",
+                                        "name": state.current_status,
+                                        "optionId": "opt_current",
+                                        "field": { "id": "PVTSSF_1" }
+                                    }]
+                                }
+                            }
+                        }
+                    }));
+                }
+            }
+            Err(format!("unexpected request: {method} {path}"))
+        })
+    }
+
+    fn job_log(&self, _url: Url) -> LogResult<'_> {
+        Box::pin(async { None })
+    }
+}
+
+fn project_ticket() -> Ticket {
+    Ticket {
+        id: "PVTI_2".into(),
+        identifier: "GH-2".into(),
+        title: "Project ticket".into(),
+        state: "Todo".into(),
+        dispatchable: true,
+        native_ref: Some(json!({
+            "number": 2,
+            "issue_id": 9002,
+            "repository": "test/repo",
+            "project_id": "PVT_1",
+            "project_item_id": "PVTI_2",
+            "status_field_id": "PVTSSF_1"
+        })),
+        ..Ticket::default()
+    }
+}
+
+#[tokio::test]
+async fn project_handoff_marks_pr_ready_moves_status_and_replays_idempotently() {
+    use crate::workflow::GitHubReviewSettings;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let status = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(repo.join("file.txt"), "hello\n").unwrap();
+    for args in [
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "file.txt"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let commit = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let api = Arc::new(ProjectPublishApi {
+        state: std::sync::Mutex::new(ProjectPublishApiState {
+            pr_draft: true,
+            current_status: "Todo".into(),
+            fail_status_mutation: true,
+            ..Default::default()
+        }),
+        commit: commit.clone(),
+    });
+    let mut publisher = Publisher::with_api(
+        "https://api.github.com/",
+        "test/repo",
+        "main",
+        WRITE_TOKEN.into(),
+        READ_TOKEN,
+    )
+    .unwrap()
+    .with_review(GitHubReviewSettings {
+        label: None,
+        status: Some("In Review".into()),
+        workflow: "ci.yml".into(),
+    })
+    .with_project_states(vec!["todo".into()], vec!["done".into()]);
+    publisher.api = api.clone();
+
+    let ticket = project_ticket();
+    // First attempt marks PR ready, fails on status mutation
+    let err = publisher
+        .handoff(&ticket, repo, &json!({"commit": commit}), |_| {}, |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.contains("update_status"), "unexpected err: {err}");
+    assert!(!api.state.lock().unwrap().pr_draft);
+
+    // Replay succeeds and moves card to In Review
+    api.state.lock().unwrap().fail_status_mutation = false;
+    let url = publisher
+        .handoff(&ticket, repo, &json!({"commit": commit}), |_| {}, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(url, "https://github.com/test/repo/pull/11");
+    assert_eq!(api.state.lock().unwrap().current_status, "In Review");
+    assert_eq!(
+        api.state.lock().unwrap().status_mutations,
+        vec!["opt_review"]
+    );
+
+    // Second replay is idempotent (no additional mutation)
+    let url = publisher
+        .handoff(&ticket, repo, &json!({"commit": commit}), |_| {}, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(url, "https://github.com/test/repo/pull/11");
+    assert_eq!(api.state.lock().unwrap().status_mutations.len(), 1);
+}
+
+#[tokio::test]
+async fn project_report_blocked_moves_status_and_posts_optional_comment() {
+    use crate::{
+        agent::BlockedReport,
+        workflow::{AgentKind, GitHubBlockedSettings},
+    };
+
+    let api = Arc::new(ProjectPublishApi {
+        state: std::sync::Mutex::new(ProjectPublishApiState {
+            current_status: "Todo".into(),
+            ..Default::default()
+        }),
+        commit: "a".repeat(40),
+    });
+    let mut publisher = Publisher::with_api(
+        "https://api.github.com/",
+        "test/repo",
+        "main",
+        WRITE_TOKEN.into(),
+        READ_TOKEN,
+    )
+    .unwrap()
+    .with_blocked(GitHubBlockedSettings {
+        label: None,
+        status: Some("Blocked".into()),
+        comment: true,
+    })
+    .with_project_states(vec!["todo".into()], vec!["done".into()]);
+    publisher.api = api.clone();
+
+    let ticket = project_ticket();
+    let report = BlockedReport {
+        agent_kind: Some(AgentKind::Codex),
+        reason: "max_failures_reached".into(),
+        excerpt: Some("build failed".into()),
+    };
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    {
+        let state = api.state.lock().unwrap();
+        assert_eq!(state.current_status, "Blocked");
+        assert_eq!(state.status_mutations, vec!["opt_blocked"]);
+        assert_eq!(state.comment_posts.len(), 1);
+    }
+
+    // Replaying report_blocked is idempotent on status mutation
+    publisher.report_blocked(&ticket, &report).await.unwrap();
+    assert_eq!(api.state.lock().unwrap().status_mutations.len(), 1);
 }

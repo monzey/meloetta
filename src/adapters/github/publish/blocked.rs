@@ -1,4 +1,4 @@
-use super::{Publisher, review::matching_label, ticket_number};
+use super::{Publisher, review::matching_label, ticket_issue_id, ticket_number};
 use crate::{
     agent::{BlockedReport, SecretRedactor},
     tracker::{Ticket, normalized},
@@ -24,12 +24,13 @@ impl Publisher {
             .request(Method::GET, self.tracker_url(&["issues", &issue]), None)
             .await
             .map_err(|error| format!("read_issue: {error}"))?;
+        let expected_id = ticket_issue_id(ticket);
         if data["number"]
             .as_u64()
             .map(|number| number.to_string())
             .as_deref()
             != Some(issue.as_str())
-            || data["id"].as_u64().map(|id| id.to_string()).as_deref() != Some(ticket.id.as_str())
+            || data["id"].as_u64().map(|id| id.to_string()).as_deref() != Some(expected_id.as_str())
             || !data["pull_request"].is_null()
         {
             return Err("read_issue: expected the target GitHub issue".into());
@@ -59,6 +60,12 @@ impl Publisher {
                     return Err("add_label: blocked label is absent from response".into());
                 }
             }
+        }
+
+        if let Some(status) = blocked.status.as_deref() {
+            self.update_project_item_status(ticket, status, false)
+                .await
+                .map_err(|error| format!("update_status: {error}"))?;
         }
 
         if blocked.comment {

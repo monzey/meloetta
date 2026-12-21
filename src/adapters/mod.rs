@@ -6,6 +6,7 @@ pub mod grok;
 pub mod ntfy;
 pub mod publication;
 
+use crate::tracker::{Routing, Ticket, Tracker};
 use std::{
     env,
     ffi::CString,
@@ -20,6 +21,53 @@ use tokio::{
 };
 
 pub(crate) const HOST_ONLY_ENV: [&str; 1] = [github::publish::TOKEN_ENV];
+
+pub enum WorkflowTracker {
+    GitHub(github::GitHub),
+    GitHubProject(Box<github::project::GitHubProject>),
+}
+
+impl Tracker for WorkflowTracker {
+    fn can_refresh(&self, ticket: &Ticket) -> bool {
+        match self {
+            Self::GitHub(tracker) => tracker.can_refresh(ticket),
+            Self::GitHubProject(tracker) => tracker.can_refresh(ticket),
+        }
+    }
+
+    async fn issue_by_identifier(
+        &self,
+        identifier: &str,
+        routing: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
+        match self {
+            Self::GitHub(tracker) => tracker.issue_by_identifier(identifier, routing).await,
+            Self::GitHubProject(tracker) => tracker.issue_by_identifier(identifier, routing).await,
+        }
+    }
+
+    async fn issues_by_states(
+        &self,
+        states: &[String],
+        routing: Routing<'_>,
+    ) -> Result<Vec<Ticket>, String> {
+        match self {
+            Self::GitHub(tracker) => tracker.issues_by_states(states, routing).await,
+            Self::GitHubProject(tracker) => tracker.issues_by_states(states, routing).await,
+        }
+    }
+
+    async fn refresh(
+        &self,
+        ticket: &Ticket,
+        routing: Routing<'_>,
+    ) -> Result<Option<Ticket>, String> {
+        match self {
+            Self::GitHub(tracker) => tracker.refresh(ticket, routing).await,
+            Self::GitHubProject(tracker) => tracker.refresh(ticket, routing).await,
+        }
+    }
+}
 
 pub(crate) fn resolve_executable(path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {

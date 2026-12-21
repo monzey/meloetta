@@ -2,6 +2,7 @@ use crate::tracker::{Routing, Ticket, normalized};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     env,
     ffi::OsString,
@@ -10,29 +11,44 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize)]
 pub struct Settings {
     pub tracker: TrackerSettings,
     pub workspace: WorkspaceSettings,
-    #[serde(default)]
     pub hooks: HooksSettings,
-    #[serde(default)]
     pub polling: Polling,
-    #[serde(default)]
     pub agent: AgentSettings,
-    #[serde(default)]
     pub codex: CodexSettings,
-    #[serde(default)]
     pub antigravity: AntigravitySettings,
-    #[serde(default)]
     pub grok: GrokSettings,
-    #[serde(default)]
     pub claude: ClaudeSettings,
     pub github_publish: Option<GitHubPublishSettings>,
-    #[serde(default)]
     pub notifications: Option<NotificationsSettings>,
-    #[serde(default)]
     pub server: ServerSettings,
+}
+
+#[derive(Deserialize)]
+struct RawSettings {
+    tracker: RawTrackerSettings,
+    workspace: WorkspaceSettings,
+    #[serde(default)]
+    hooks: HooksSettings,
+    #[serde(default)]
+    polling: Polling,
+    #[serde(default)]
+    agent: AgentSettings,
+    #[serde(default)]
+    codex: CodexSettings,
+    #[serde(default)]
+    antigravity: AntigravitySettings,
+    #[serde(default)]
+    grok: GrokSettings,
+    #[serde(default)]
+    claude: ClaudeSettings,
+    github_publish: Option<GitHubPublishSettings>,
+    #[serde(default)]
+    notifications: Option<NotificationsSettings>,
+    #[serde(default)]
+    server: ServerSettings,
 }
 
 impl Settings {
@@ -331,31 +347,85 @@ impl GitHubPublishSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct GitHubBlockedSettings {
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub comment: bool,
 }
 
 impl GitHubBlockedSettings {
     pub fn is_active(&self) -> bool {
-        self.label.is_some() || self.comment
+        self.label.is_some() || self.status.is_some() || self.comment
     }
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GitHubReviewSettings {
-    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub workflow: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackerKind {
+    GitHub,
+    GitHubProject,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OwnerType {
+    User,
+    Organization,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TrackerSettings {
+struct RawTrackerSettings {
     kind: String,
+    #[serde(default)]
+    provider: BTreeMap<String, Value>,
+    #[serde(default)]
+    required_labels: Option<Vec<String>>,
+    #[serde(default)]
+    active_states: Option<Vec<String>>,
+    #[serde(default)]
+    terminal_states: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawGitHubProvider {
+    repository: String,
+    token: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct RawGitHubProjectProvider {
+    owner: String,
+    #[serde(default)]
+    owner_type: Option<OwnerType>,
+    project_number: u64,
+    repository: String,
+    token: String,
+    #[serde(default)]
+    status_field: Option<String>,
+    #[serde(default)]
+    priority_field: Option<String>,
+    #[serde(default)]
+    priority_values: BTreeMap<String, i64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+pub struct TrackerSettings {
+    pub kind: TrackerKind,
     pub provider: Provider,
     pub required_labels: Vec<String>,
-    #[serde(default = "open")]
     pub active_states: Vec<String>,
-    #[serde(default = "closed")]
     pub terminal_states: Vec<String>,
 }
 
@@ -368,8 +438,18 @@ impl TrackerSettings {
         }
     }
 
-    pub(crate) fn scope(&self) -> &str {
-        &self.provider.repository
+    pub(crate) fn scope(&self) -> Cow<'_, str> {
+        match &self.provider {
+            Provider::GitHub(provider) => Cow::Borrowed(&provider.repository),
+            Provider::GitHubProject(provider) => Cow::Owned(format!(
+                "github_project:{}/{}/{}",
+                provider.owner, provider.project_number, provider.repository
+            )),
+        }
+    }
+
+    pub fn issue_repository(&self) -> &str {
+        self.provider.issue_repository()
     }
 
     pub(crate) fn matches_scope(&self, scope: &str) -> bool {
@@ -377,17 +457,38 @@ impl TrackerSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Provider {
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitHubProvider {
     pub repository: String,
     token: String,
-    #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitHubProjectProvider {
+    pub owner: String,
+    pub owner_type: Option<OwnerType>,
+    pub project_number: u64,
+    pub repository: String,
+    pub(crate) token: String,
+    pub status_field: String,
+    pub priority_field: Option<String>,
+    pub priority_values: BTreeMap<String, i64>,
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Provider {
+    GitHub(GitHubProvider),
+    GitHubProject(GitHubProjectProvider),
 }
 
 impl Provider {
     pub fn token_name(&self) -> &str {
-        &self.token[1..]
+        match self {
+            Self::GitHub(provider) => &provider.token[1..],
+            Self::GitHubProject(provider) => &provider.token[1..],
+        }
     }
 
     pub fn token(&self) -> Result<String, String> {
@@ -395,6 +496,20 @@ impl Provider {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "tracker credential is missing".into())
+    }
+
+    pub fn issue_repository(&self) -> &str {
+        match self {
+            Self::GitHub(provider) => &provider.repository,
+            Self::GitHubProject(provider) => &provider.repository,
+        }
+    }
+
+    pub fn extra(&self) -> &BTreeMap<String, Value> {
+        match self {
+            Self::GitHub(provider) => &provider.extra,
+            Self::GitHubProject(provider) => &provider.extra,
+        }
     }
 }
 
@@ -770,6 +885,154 @@ fn closed() -> Vec<String> {
     vec!["closed".into()]
 }
 
+fn normalize_list_ordered(values: Vec<String>) -> Vec<String> {
+    let mut normalized_values = Vec::new();
+    for value in values {
+        let item = normalized(&value);
+        if !item.is_empty() && !normalized_values.contains(&item) {
+            normalized_values.push(item);
+        }
+    }
+    normalized_values
+}
+
+fn validate_token_ref(token: &str) -> Result<(), String> {
+    let name = token.strip_prefix('$').unwrap_or_default();
+    if !is_valid_env_var_name(name) {
+        return Err("tracker token must use a $VARIABLE reference".into());
+    }
+    Ok(())
+}
+
+fn parse_tracker_settings(raw: RawTrackerSettings) -> Result<TrackerSettings, String> {
+    let provider_value = Value::Object(raw.provider.into_iter().collect());
+    match raw.kind.as_str() {
+        "github" => {
+            let active_states = normalize_list_ordered(raw.active_states.unwrap_or_else(open));
+            let terminal_states =
+                normalize_list_ordered(raw.terminal_states.unwrap_or_else(closed));
+            let required_labels = normalize_list_ordered(raw.required_labels.unwrap_or_default());
+            if active_states.is_empty() || terminal_states.is_empty() || required_labels.is_empty()
+            {
+                return Err("states and routing labels must be configured".into());
+            }
+            let provider: RawGitHubProvider = serde_json::from_value(provider_value)
+                .map_err(|_| "invalid or unsupported workflow configuration".to_string())?;
+            if repository_parts(&provider.repository).is_none() {
+                return Err("expected GitHub tracker with an owner/repository scope".into());
+            }
+            validate_token_ref(&provider.token)?;
+            if active_states != ["open"] || terminal_states != ["closed"] {
+                return Err("GitHub tracker requires open and closed states".into());
+            }
+            Ok(TrackerSettings {
+                kind: TrackerKind::GitHub,
+                provider: Provider::GitHub(GitHubProvider {
+                    repository: provider.repository,
+                    token: provider.token,
+                    extra: provider.extra,
+                }),
+                required_labels,
+                active_states,
+                terminal_states,
+            })
+        }
+        "github_project" => {
+            let active_states = normalize_list_ordered(raw.active_states.unwrap_or_default());
+            let terminal_states = normalize_list_ordered(raw.terminal_states.unwrap_or_default());
+            let required_labels = normalize_list_ordered(raw.required_labels.unwrap_or_default());
+            if active_states.is_empty() || terminal_states.is_empty() {
+                return Err(
+                    "GitHub Project tracker requires nonempty active_states and terminal_states"
+                        .into(),
+                );
+            }
+            if active_states
+                .iter()
+                .any(|state| terminal_states.contains(state))
+            {
+                return Err(
+                    "GitHub Project tracker requires disjoint active_states and terminal_states"
+                        .into(),
+                );
+            }
+            let provider: RawGitHubProjectProvider = serde_json::from_value(provider_value)
+                .map_err(|_| "invalid or unsupported workflow configuration".to_string())?;
+            if !valid_segment(&provider.owner) {
+                return Err("GitHub Project tracker requires a valid owner".into());
+            }
+            if provider.project_number == 0 {
+                return Err("GitHub Project tracker requires a positive project_number".into());
+            }
+            if repository_parts(&provider.repository).is_none() {
+                return Err("GitHub Project tracker requires an owner/repository target".into());
+            }
+            validate_token_ref(&provider.token)?;
+            let status_field = match provider.status_field {
+                Some(field) => {
+                    let trimmed = field.trim();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                        return Err(
+                            "GitHub Project tracker status_field must be nonempty and single-line"
+                                .into(),
+                        );
+                    }
+                    trimmed.to_owned()
+                }
+                None => "Status".to_owned(),
+            };
+            let priority_field = match provider.priority_field {
+                Some(field) => {
+                    let trimmed = field.trim();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                        return Err(
+                            "GitHub Project tracker priority_field must be nonempty and single-line"
+                                .into(),
+                        );
+                    }
+                    Some(trimmed.to_owned())
+                }
+                None => None,
+            };
+            let mut priority_values = BTreeMap::new();
+            for (label, rank) in provider.priority_values {
+                let key = normalized(&label);
+                if key.is_empty() || label.chars().any(char::is_control) {
+                    return Err(
+                        "GitHub Project tracker priority_values keys must be nonempty and single-line"
+                            .into(),
+                    );
+                }
+                if !(1..=4).contains(&rank) {
+                    return Err(
+                        "GitHub Project tracker priority_values levels must be between 1 and 4"
+                            .into(),
+                    );
+                }
+                priority_values.insert(key, rank);
+            }
+            Ok(TrackerSettings {
+                kind: TrackerKind::GitHubProject,
+                provider: Provider::GitHubProject(GitHubProjectProvider {
+                    owner: provider.owner,
+                    owner_type: provider.owner_type,
+                    project_number: provider.project_number,
+                    repository: provider.repository,
+                    token: provider.token,
+                    status_field,
+                    priority_field,
+                    priority_values,
+                    extra: provider.extra,
+                }),
+                required_labels,
+                active_states,
+                terminal_states,
+            })
+        }
+        _ => Err("expected GitHub tracker (`github` or `github_project`)".into()),
+    }
+}
+
 pub(crate) fn valid_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
         && segment
@@ -866,40 +1129,24 @@ impl Workflow {
                 None => return Err("unterminated workflow front matter".into()),
             }
         }
-        let mut settings: Settings = yaml_serde::from_str(&yaml)
+        let raw: RawSettings = yaml_serde::from_str(&yaml)
             .map_err(|_| "invalid or unsupported workflow configuration".to_string())?;
-        let tracker = &mut settings.tracker;
-        for values in [
-            &mut tracker.active_states,
-            &mut tracker.terminal_states,
-            &mut tracker.required_labels,
-        ] {
-            *values = values
-                .iter()
-                .map(|value| normalized(value))
-                .filter(|value| !value.is_empty())
-                .collect();
-            values.sort_unstable();
-            values.dedup();
-            if values.is_empty() {
-                return Err("states and routing labels must be configured".into());
-            }
-        }
-        let token = tracker.provider.token.strip_prefix('$').unwrap_or_default();
-        if tracker.kind != "github" || repository_parts(&tracker.provider.repository).is_none() {
-            return Err("expected GitHub tracker with an owner/repository scope".into());
-        }
-        if token.is_empty()
-            || token.as_bytes()[0].is_ascii_digit()
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err("tracker token must use a $VARIABLE reference".into());
-        }
-        if tracker.active_states != ["open"] || tracker.terminal_states != ["closed"] {
-            return Err("GitHub tracker requires open and closed states".into());
-        }
+        let tracker = parse_tracker_settings(raw.tracker)?;
+        let mut settings = Settings {
+            tracker,
+            workspace: raw.workspace,
+            hooks: raw.hooks,
+            polling: raw.polling,
+            agent: raw.agent,
+            codex: raw.codex,
+            antigravity: raw.antigravity,
+            grok: raw.grok,
+            claude: raw.claude,
+            github_publish: raw.github_publish,
+            notifications: raw.notifications,
+            server: raw.server,
+        };
+        let tracker = &settings.tracker;
         if settings
             .agent
             .fallback
@@ -1007,31 +1254,111 @@ impl Workflow {
             .as_mut()
             .and_then(|publication| publication.review.as_mut())
         {
-            review.label = normalized(&review.label);
-            if !tracker.required_labels.contains(&review.label)
-                || !valid_segment(&review.workflow)
-                || !review
+            let valid_workflow = valid_segment(&review.workflow)
+                && review
                     .workflow
                     .rsplit_once('.')
-                    .is_some_and(|(name, ext)| !name.is_empty() && matches!(ext, "yml" | "yaml"))
-            {
-                return Err("GitHub review requires a routing label and a CI workflow file".into());
+                    .is_some_and(|(name, ext)| !name.is_empty() && matches!(ext, "yml" | "yaml"));
+            match tracker.kind {
+                TrackerKind::GitHub => {
+                    if review.status.is_some() {
+                        return Err("review.status is not supported with github tracker".into());
+                    }
+                    let Some(label) = review.label.as_mut() else {
+                        return Err(
+                            "GitHub review requires a routing label and a CI workflow file".into(),
+                        );
+                    };
+                    *label = normalized(label);
+                    if !tracker.required_labels.contains(label) || !valid_workflow {
+                        return Err(
+                            "GitHub review requires a routing label and a CI workflow file".into(),
+                        );
+                    }
+                }
+                TrackerKind::GitHubProject => {
+                    if review.label.is_some() {
+                        return Err("review.label is not supported with github_project".into());
+                    }
+                    let Some(status) = review.status.as_mut() else {
+                        return Err(
+                            "GitHub Project review requires a target status and a CI workflow file"
+                                .into(),
+                        );
+                    };
+                    let trimmed = status.trim();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                        return Err(
+                            "github_publish.review.status must be nonempty and single-line".into(),
+                        );
+                    }
+                    let key = normalized(trimmed);
+                    if tracker.active_states.contains(&key)
+                        || tracker.terminal_states.contains(&key)
+                    {
+                        return Err("review.status must not be an active or terminal state".into());
+                    }
+                    if !valid_workflow {
+                        return Err(
+                            "GitHub Project review requires a target status and a CI workflow file"
+                                .into(),
+                        );
+                    }
+                    *status = trimmed.to_owned();
+                }
             }
         }
         if let Some(blocked) = settings
             .github_publish
             .as_mut()
             .and_then(|publication| publication.blocked.as_mut())
-            && let Some(label) = blocked.label.as_mut()
         {
-            let trimmed = label.trim();
-            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-                return Err("github_publish.blocked.label must be nonempty and single-line".into());
+            match tracker.kind {
+                TrackerKind::GitHub => {
+                    if blocked.status.is_some() {
+                        return Err("blocked.status is not supported with github tracker".into());
+                    }
+                    if let Some(label) = blocked.label.as_mut() {
+                        let trimmed = label.trim();
+                        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                            return Err(
+                                "github_publish.blocked.label must be nonempty and single-line"
+                                    .into(),
+                            );
+                        }
+                        if tracker.required_labels.contains(&normalized(trimmed)) {
+                            return Err(
+                                "github_publish.blocked.label must not match a routing label"
+                                    .into(),
+                            );
+                        }
+                        *label = trimmed.to_owned();
+                    }
+                }
+                TrackerKind::GitHubProject => {
+                    if blocked.label.is_some() {
+                        return Err("blocked.label is not supported with github_project".into());
+                    }
+                    if let Some(status) = blocked.status.as_mut() {
+                        let trimmed = status.trim();
+                        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                            return Err(
+                                "github_publish.blocked.status must be nonempty and single-line"
+                                    .into(),
+                            );
+                        }
+                        let key = normalized(trimmed);
+                        if tracker.active_states.contains(&key)
+                            || tracker.terminal_states.contains(&key)
+                        {
+                            return Err(
+                                "blocked.status must not be an active or terminal state".into()
+                            );
+                        }
+                        *status = trimmed.to_owned();
+                    }
+                }
             }
-            if tracker.required_labels.contains(&normalized(trimmed)) {
-                return Err("github_publish.blocked.label must not match a routing label".into());
-            }
-            *label = trimmed.to_owned();
         }
         if settings.hooks.timeout_ms == 0 {
             return Err("hooks.timeout_ms must be positive".into());
@@ -1073,7 +1400,7 @@ impl Workflow {
     pub fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
         let publication = self.settings.github_publish.as_ref();
         let review = publication.and_then(|settings| settings.review.as_ref());
-        let tracker = self.settings.tracker.scope();
+        let tracker = self.settings.tracker.issue_repository();
         let publication_issue_prefix = publication
             .filter(|settings| !settings.repository(tracker).eq_ignore_ascii_case(tracker))
             .map_or("", |_| tracker);
@@ -1082,7 +1409,8 @@ impl Workflow {
             "attempt": attempt,
             "publication_base": publication.map(|settings| &settings.base),
             "publication_issue_prefix": publication_issue_prefix,
-            "review_label": review.map(|settings| &settings.label),
+            "review_label": review.and_then(|settings| settings.label.as_deref()),
+            "review_status": review.and_then(|settings| settings.status.as_deref()),
             "review_workflow": review.map(|settings| &settings.workflow)
         });
         self.template

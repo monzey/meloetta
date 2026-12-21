@@ -19,9 +19,12 @@ fn publication_repository_defaults_to_the_tracker_or_accepts_a_separate_reposito
     ] {
         let config = config.replace("  base: main\n", &format!("  base: main\n{field}"));
         let workflow = Workflow::parse(&format!("{config}{prompt}")).unwrap();
-        assert_eq!(workflow.render(&Ticket::default(), None).unwrap(), issue_link);
+        assert_eq!(
+            workflow.render(&Ticket::default(), None).unwrap(),
+            issue_link
+        );
         let settings = workflow.settings;
-        let tracker = &settings.tracker.provider.repository;
+        let tracker = settings.tracker.issue_repository();
         assert_eq!(tracker, "test/project");
         assert_eq!(
             settings.github_publish.unwrap().repository(tracker),
@@ -181,14 +184,20 @@ fn missing_invalid_and_out_of_profile_workflows_fail() {
     assert!(Workflow::parse(&CONFIG.replace("$TRACKER_TOKEN", "literal")).is_err());
     for invalid in [
         CONFIG.replace("kind: github\n", "kind: github\n  unknown_tracker: true\n"),
-        CONFIG.replace("source: /tmp/source\n", "source: /tmp/source\n  unknown_workspace: 1\n"),
+        CONFIG.replace(
+            "source: /tmp/source\n",
+            "source: /tmp/source\n  unknown_workspace: 1\n",
+        ),
         CONFIG.replace("workspace:", "polling:\n  unknown_polling: 1\nworkspace:"),
         CONFIG.replace("workspace:", "agent:\n  unknown_agent: 1\nworkspace:"),
         CONFIG.replace("workspace:", "codex:\n  unknown_codex: 1\nworkspace:"),
         CONFIG.replace("workspace:", "antigravity:\n  unknown_agy: 1\nworkspace:"),
         CONFIG.replace("workspace:", "grok:\n  unknown_grok: 1\nworkspace:"),
         CONFIG.replace("workspace:", "server:\n  unknown_server: 1\nworkspace:"),
-        CONFIG.replace("workspace:", "github_publish:\n  base: main\n  unknown_pub: 1\nworkspace:"),
+        CONFIG.replace(
+            "workspace:",
+            "github_publish:\n  base: main\n  unknown_pub: 1\nworkspace:",
+        ),
     ] {
         assert!(Workflow::parse(&invalid).is_err(), "{invalid}");
     }
@@ -207,21 +216,30 @@ fn ignores_unknown_top_level_keys_and_preserves_provider_extras() {
         );
     let workflow = Workflow::parse(&extended).unwrap();
     let provider = &workflow.settings.tracker.provider;
-    assert_eq!(provider.repository, "test/project");
+    assert_eq!(provider.issue_repository(), "test/project");
     assert_eq!(provider.token_name(), "TRACKER_TOKEN");
     assert_eq!(
-        provider.extra.get("endpoint"),
+        provider.extra().get("endpoint"),
         Some(&json!("https://api.github.example"))
     );
-    assert_eq!(provider.extra.get("retries"), Some(&json!(3)));
-    assert_eq!(provider.extra.get("strict_tls"), Some(&json!(true)));
-    assert_eq!(provider.extra.get("tags"), Some(&json!(["alpha", "beta"])));
-    assert_eq!(provider.extra.get("nested"), Some(&json!({"mode": "custom"})));
-    assert_eq!(provider.extra.get("optional"), Some(&json!(null)));
+    assert_eq!(provider.extra().get("retries"), Some(&json!(3)));
+    assert_eq!(provider.extra().get("strict_tls"), Some(&json!(true)));
+    assert_eq!(
+        provider.extra().get("tags"),
+        Some(&json!(["alpha", "beta"]))
+    );
+    assert_eq!(
+        provider.extra().get("nested"),
+        Some(&json!({"mode": "custom"}))
+    );
+    assert_eq!(provider.extra().get("optional"), Some(&json!(null)));
 
     let base = Workflow::parse(CONFIG).unwrap();
-    assert!(base.settings.tracker.provider.extra.is_empty());
-    assert_ne!(workflow.settings.tracker.provider, base.settings.tracker.provider);
+    assert!(base.settings.tracker.provider.extra().is_empty());
+    assert_ne!(
+        workflow.settings.tracker.provider,
+        base.settings.tracker.provider
+    );
 
     for invalid in [
         extended.replace("repository: test/project", "repository: invalid-scope"),
@@ -288,7 +306,10 @@ fn codex_policies_default_to_none_and_validate_pass_through_shapes() {
 
     for (raw, expected) in [
         ("codex:\n  approval_policy: never\n", json!("never")),
-        ("codex:\n  approval_policy: on-request\n", json!("on-request")),
+        (
+            "codex:\n  approval_policy: on-request\n",
+            json!("on-request"),
+        ),
         ("codex:\n  approval_policy: untrusted\n", json!("untrusted")),
         (
             "codex:\n  approval_policy: future-policy\n",
@@ -899,7 +920,13 @@ fn notifications_section_is_optional_validates_ntfy_and_resolves_env_vars() {
             "MELOETTA_NTFY_TOKEN".to_owned()
         ]
     );
-    let ntfy = parsed.notifications.as_ref().unwrap().ntfy.as_ref().unwrap();
+    let ntfy = parsed
+        .notifications
+        .as_ref()
+        .unwrap()
+        .ntfy
+        .as_ref()
+        .unwrap();
     assert_eq!(ntfy.url, "$MELOETTA_NTFY_URL");
     assert_eq!(ntfy.token.as_deref(), Some("$MELOETTA_NTFY_TOKEN"));
     assert_eq!(
@@ -936,7 +963,10 @@ fn notifications_section_is_optional_validates_ntfy_and_resolves_env_vars() {
             _ => None,
         })
         .unwrap_err();
-    assert!(missing_url.contains("notifications.ntfy.url"), "{missing_url}");
+    assert!(
+        missing_url.contains("notifications.ntfy.url"),
+        "{missing_url}"
+    );
 
     // Resolved invalid URL does not leak the secret URL in error message
     let bad_resolved_url = ntfy
@@ -996,5 +1026,167 @@ fn notifications_section_is_optional_validates_ntfy_and_resolves_env_vars() {
         "notifications:\n  ntfy:\n    url: https://ntfy.example/topic\n    timeout_ms: fast\n",
     ] {
         assert!(parse(invalid).is_err(), "expected error for:\n{invalid}");
+    }
+}
+
+#[test]
+fn github_project_tracker_configuration_and_validation() {
+    use meloetta::workflow::{OwnerType, Provider, TrackerKind};
+
+    let valid = "\
+---
+tracker:
+  kind: github_project
+  provider:
+    owner: monzey
+    owner_type: user
+    project_number: 3
+    repository: monzey/rotom
+    token: $TRACKER_TOKEN
+    status_field: Status
+    priority_field: Priority
+    priority_values:
+      Critique: 1
+      Haute: 2
+    custom_ext: true
+  active_states: [Todo, In Progress]
+  terminal_states: [Done, Cancelled]
+  required_labels: []
+workspace:
+  root: /tmp/work
+  source: /tmp/source
+github_publish:
+  base: main
+  review:
+    status: In Review
+    workflow: ci.yml
+  blocked:
+    status: Blocked
+    comment: true
+---
+Issue {{ issue.identifier }} -> {{ review_status }}
+";
+    let workflow = Workflow::parse(valid).unwrap();
+    assert_eq!(workflow.settings.tracker.kind, TrackerKind::GitHubProject);
+    assert_eq!(
+        workflow.settings.tracker.active_states,
+        vec!["todo", "in progress"]
+    );
+    assert_eq!(
+        workflow.settings.tracker.terminal_states,
+        vec!["done", "cancelled"]
+    );
+    assert!(workflow.settings.tracker.required_labels.is_empty());
+    assert_eq!(workflow.settings.tracker.issue_repository(), "monzey/rotom");
+    match &workflow.settings.tracker.provider {
+        Provider::GitHubProject(provider) => {
+            assert_eq!(provider.owner, "monzey");
+            assert_eq!(provider.owner_type, Some(OwnerType::User));
+            assert_eq!(provider.project_number, 3);
+            assert_eq!(provider.repository, "monzey/rotom");
+            assert_eq!(provider.status_field, "Status");
+            assert_eq!(provider.priority_field.as_deref(), Some("Priority"));
+            assert_eq!(provider.priority_values.get("critique"), Some(&1));
+            assert_eq!(provider.priority_values.get("haute"), Some(&2));
+            assert_eq!(provider.extra.get("custom_ext"), Some(&json!(true)));
+        }
+        _ => panic!("expected GitHubProject provider"),
+    }
+    let publish = workflow.settings.github_publish.as_ref().unwrap();
+    let review = publish.review.as_ref().unwrap();
+    assert_eq!(review.status.as_deref(), Some("In Review"));
+    assert!(review.label.is_none());
+    let blocked = publish.blocked.as_ref().unwrap();
+    assert_eq!(blocked.status.as_deref(), Some("Blocked"));
+    assert!(blocked.label.is_none());
+    assert!(blocked.comment);
+
+    // Defaults: status_field = "Status", required_labels omitted, owner_type omitted
+    let minimal = "\
+---
+tracker:
+  kind: github_project
+  provider:
+    owner: my-org
+    project_number: 1
+    repository: my-org/app
+    token: $TRACKER_TOKEN
+  active_states: [Ready]
+  terminal_states: [Done]
+workspace:
+  root: /tmp/work
+  source: /tmp/source
+---
+";
+    let parsed = Workflow::parse(minimal).unwrap();
+    match &parsed.settings.tracker.provider {
+        Provider::GitHubProject(provider) => {
+            assert_eq!(provider.owner_type, None);
+            assert_eq!(provider.status_field, "Status");
+            assert!(provider.priority_field.is_none());
+            assert!(provider.priority_values.is_empty());
+        }
+        _ => panic!("expected GitHubProject provider"),
+    }
+
+    // Invalid configurations
+    for (label, invalid) in [
+        ("empty active_states", valid.replace("[Todo, In Progress]", "[]")),
+        ("empty terminal_states", valid.replace("[Done, Cancelled]", "[]")),
+        (
+            "overlapping active and terminal",
+            valid.replace("[Done, Cancelled]", "[Todo, Done]"),
+        ),
+        ("zero project_number", valid.replace("project_number: 3", "project_number: 0")),
+        ("invalid owner", valid.replace("owner: monzey", "owner: bad/owner")),
+        ("invalid repository", valid.replace("repository: monzey/rotom", "repository: rotom")),
+        ("raw token", valid.replace("token: $TRACKER_TOKEN", "token: ghp_raw")),
+        (
+            "priority out of range",
+            valid.replace("Critique: 1", "Critique: 5"),
+        ),
+        (
+            "review.label rejected on github_project",
+            valid.replace("    status: In Review\n", "    label: meloetta\n"),
+        ),
+        (
+            "review.status in active_states",
+            valid.replace("status: In Review", "status: Todo"),
+        ),
+        (
+            "review.status in terminal_states",
+            valid.replace("status: In Review", "status: Done"),
+        ),
+        (
+            "blocked.label rejected on github_project",
+            valid.replace("    status: Blocked\n", "    label: meloetta-blocked\n"),
+        ),
+        (
+            "blocked.status in active_states",
+            valid.replace("status: Blocked", "status: In Progress"),
+        ),
+        (
+            "blocked.status in terminal_states",
+            valid.replace("status: Blocked", "status: Done"),
+        ),
+        (
+            "review.status rejected on github tracker",
+            CONFIG.replace(
+                "workspace:",
+                "github_publish:\n  base: main\n  review:\n    status: In Review\n    workflow: ci.yml\nworkspace:",
+            ),
+        ),
+        (
+            "blocked.status rejected on github tracker",
+            CONFIG.replace(
+                "workspace:",
+                "github_publish:\n  base: main\n  blocked:\n    status: Blocked\nworkspace:",
+            ),
+        ),
+    ] {
+        assert!(
+            Workflow::parse(&invalid).is_err(),
+            "expected error for case '{label}':\n{invalid}"
+        );
     }
 }

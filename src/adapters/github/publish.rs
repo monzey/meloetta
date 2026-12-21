@@ -46,6 +46,16 @@ pub struct Publisher {
     api: Arc<dyn Api>,
     review: Option<GitHubReviewSettings>,
     blocked: Option<GitHubBlockedSettings>,
+    project_active_states: Vec<String>,
+    project_terminal_states: Vec<String>,
+}
+
+pub(super) struct ProjectItemStatus {
+    pub(super) project_id: String,
+    pub(super) item_id: String,
+    pub(super) field_id: String,
+    pub(super) current_status: Option<String>,
+    pub(super) options: Vec<(String, String)>,
 }
 
 type ApiResult<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -269,6 +279,8 @@ impl Publisher {
             api,
             review: None,
             blocked: None,
+            project_active_states: Vec::new(),
+            project_terminal_states: Vec::new(),
         })
     }
 
@@ -322,6 +334,205 @@ impl Publisher {
     pub fn with_blocked(mut self, blocked: GitHubBlockedSettings) -> Self {
         self.blocked = Some(blocked);
         self
+    }
+
+    pub fn with_project_states(
+        mut self,
+        active_states: Vec<String>,
+        terminal_states: Vec<String>,
+    ) -> Self {
+        self.project_active_states = active_states;
+        self.project_terminal_states = terminal_states;
+        self
+    }
+
+    pub(super) async fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
+        let response = self
+            .api
+            .request(
+                Method::POST,
+                self.api_repo.join("/graphql").expect("GitHub API origin"),
+                Some(json!({"query": query, "variables": variables})),
+            )
+            .await?;
+        if !response["errors"].is_null() || !response["data"].is_object() {
+            return Err("invalid or unsuccessful GitHub GraphQL response".into());
+        }
+        Ok(response["data"].clone())
+    }
+
+    pub(super) async fn read_project_status(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<ProjectItemStatus, String> {
+        let reference = ticket
+            .native_ref
+            .as_ref()
+            .ok_or("project item metadata missing")?;
+        let project_id = reference["project_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("project_id missing from ticket metadata")?
+            .to_owned();
+        let item_id = reference["project_item_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("project_item_id missing from ticket metadata")?
+            .to_owned();
+        let field_id = reference["status_field_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("status_field_id missing from ticket metadata")?
+            .to_owned();
+        let query = "query($projectId: ID!, $itemId: ID!) { \
+            project: node(id: $projectId) { \
+                ... on ProjectV2 { \
+                    id \
+                    fields(first: 100) { \
+                        nodes { \
+                            __typename \
+                            ... on ProjectV2SingleSelectField { \
+                                id \
+                                options { id name } \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+            item: node(id: $itemId) { \
+                ... on ProjectV2Item { \
+                    id \
+                    isArchived \
+                    project { id } \
+                    fieldValues(first: 100) { \
+                        nodes { \
+                            __typename \
+                            ... on ProjectV2ItemFieldSingleSelectValue { \
+                                name \
+                                optionId \
+                                field { ... on ProjectV2SingleSelectField { id } } \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        }";
+        let data = self
+            .graphql(query, json!({"projectId": project_id, "itemId": item_id}))
+            .await?;
+        let project = &data["project"];
+        if project["id"].as_str() != Some(project_id.as_str()) {
+            return Err("GitHub Project not found".into());
+        }
+        let item = &data["item"];
+        if item["id"].as_str() != Some(item_id.as_str())
+            || item["isArchived"].as_bool() == Some(true)
+            || item["project"]["id"].as_str() != Some(project_id.as_str())
+        {
+            return Err("GitHub Project item not found or archived".into());
+        }
+        let field = project["fields"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| {
+                node["__typename"].as_str() == Some("ProjectV2SingleSelectField")
+                    && node["id"].as_str() == Some(field_id.as_str())
+            })
+            .ok_or("GitHub Project status field not found")?;
+        let options: Vec<(String, String)> = field["options"]
+            .as_array()
+            .ok_or("GitHub Project status field not found")?
+            .iter()
+            .filter_map(|opt| {
+                Some((
+                    opt["id"].as_str()?.to_owned(),
+                    opt["name"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let current_status = item["fieldValues"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|value| {
+                if value["__typename"].as_str() == Some("ProjectV2ItemFieldSingleSelectValue")
+                    && value["field"]["id"].as_str() == Some(field_id.as_str())
+                {
+                    value["name"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+        Ok(ProjectItemStatus {
+            project_id,
+            item_id,
+            field_id,
+            current_status,
+            options,
+        })
+    }
+
+    pub(super) async fn update_project_item_status(
+        &self,
+        ticket: &Ticket,
+        target_status: &str,
+        require_non_terminal: bool,
+    ) -> Result<(), String> {
+        let state = self.read_project_status(ticket).await?;
+        self.apply_project_item_status(&state, target_status, require_non_terminal)
+            .await
+    }
+
+    pub(super) async fn apply_project_item_status(
+        &self,
+        state: &ProjectItemStatus,
+        target_status: &str,
+        require_non_terminal: bool,
+    ) -> Result<(), String> {
+        let target_norm = crate::tracker::normalized(target_status);
+        let option_id = state
+            .options
+            .iter()
+            .find(|(_, name)| crate::tracker::normalized(name) == target_norm)
+            .map(|(id, _)| id.as_str())
+            .ok_or_else(|| format!("status option not found: {target_status}"))?;
+        if let Some(current) = state.current_status.as_deref() {
+            let current_norm = crate::tracker::normalized(current);
+            if current_norm == target_norm {
+                return Ok(());
+            }
+            if require_non_terminal && self.project_terminal_states.contains(&current_norm) {
+                return Err("project item is already in a terminal state".into());
+            }
+        }
+        let mutation = "mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) { \
+            updateProjectV2ItemFieldValue(input: { \
+                projectId: $projectId \
+                itemId: $itemId \
+                fieldId: $fieldId \
+                value: { singleSelectOptionId: $optionId } \
+            }) { \
+                projectV2Item { id } \
+            } \
+        }";
+        let data = self
+            .graphql(
+                mutation,
+                json!({
+                    "projectId": state.project_id,
+                    "itemId": state.item_id,
+                    "fieldId": state.field_id,
+                    "optionId": option_id,
+                }),
+            )
+            .await?;
+        if data["updateProjectV2ItemFieldValue"]["projectV2Item"]["id"].as_str()
+            != Some(state.item_id.as_str())
+        {
+            return Err("invalid or unsuccessful GitHub GraphQL response".into());
+        }
+        Ok(())
     }
 
     pub fn review_enabled(&self) -> bool {
@@ -850,6 +1061,19 @@ pub(super) fn ticket_number(ticket: &Ticket) -> Result<u64, String> {
         .and_then(|reference| reference["number"].as_u64())
         .filter(|number| *number > 0 && ticket.identifier == format!("GH-{number}"))
         .ok_or_else(|| "request: invalid GitHub ticket scope".into())
+}
+
+pub(super) fn ticket_issue_id(ticket: &Ticket) -> String {
+    ticket
+        .native_ref
+        .as_ref()
+        .and_then(|reference| {
+            reference["issue_id"]
+                .as_u64()
+                .map(|id| id.to_string())
+                .or_else(|| reference["issue_id"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| ticket.id.clone())
 }
 
 fn valid_sha(sha: &str) -> bool {

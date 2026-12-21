@@ -213,7 +213,7 @@ Instructions {} pour {{{{ issue.identifier }}}}",
                 .github_publish
                 .as_ref()
                 .unwrap()
-                .repository(&settings.tracker.provider.repository)
+                .repository(settings.tracker.issue_repository())
                 .to_owned();
             Ok((
                 workspace,

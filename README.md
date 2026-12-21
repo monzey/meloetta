@@ -87,7 +87,47 @@ répertoire courant. Les deux chemins acceptent `~` en tête et les références
 d’environnement `$VAR`.
 
 Le [profil de l’adaptateur GitHub](docs/github-adapter-profile.md) décrit le
-routage, les lectures et quotas, les diagnostics et les outils natifs.
+routage, les lectures et quotas, les diagnostics et les outils natifs. Pour
+piloter Meloetta depuis un tableau Kanban GitHub Projects v2 (états `Status`,
+priorités `1..4`, remise en revue et blocage par colonne), consulte le
+[profil de l’adaptateur GitHub Projects](docs/github-project-adapter-profile.md).
+
+### Utiliser GitHub Projects v2 comme tracker
+
+Déclare `tracker.kind: github_project` dans `WORKFLOW.md` pour filtrer les
+issues d’un dépôt cible depuis un tableau GitHub Projects v2 (utilisateur ou
+organisation) :
+
+```yaml
+tracker:
+  kind: github_project
+  provider:
+    owner: monzey
+    project_number: 3
+    repository: monzey/rotom
+    token: $MELOETTA_GITHUB_TOKEN
+    status_field: Status
+    priority_field: Priority
+  active_states: [Todo, In Progress]
+  terminal_states: [Done, Cancelled]
+  required_labels: []
+
+github_publish:
+  base: main
+  review:
+    status: In Review
+    workflow: ci.yml
+  blocked:
+    status: Blocked
+    comment: true
+```
+
+Plusieurs workflows peuvent partager un même tableau GitHub Projects central en
+filtrant chacun leur dépôt cible (`tracker.provider.repository`), et coexister
+dans la même instance avec des workflows `tracker.kind: github`. Les détails de
+permissions (`Projects: Read` / `Projects: Read and write`), de mapping de
+priorité et de diagnostics figurent dans
+[docs/github-project-adapter-profile.md](docs/github-project-adapter-profile.md).
 
 ### Charger plusieurs workflows
 

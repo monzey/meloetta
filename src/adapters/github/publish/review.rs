@@ -1,4 +1,6 @@
-use super::{Publisher, REVIEW_END, REVIEW_START, git_head, ticket_number, valid_sha};
+use super::{
+    Publisher, REVIEW_END, REVIEW_START, git_head, ticket_issue_id, ticket_number, valid_sha,
+};
 use crate::{
     agent::{
         CiObservation, CiStatus, MergeConflict, ReadyReview, ReviewCheck, ReviewObservation,
@@ -194,36 +196,61 @@ impl Publisher {
             let issue = issue.to_string();
             let review = self.review.as_ref().expect("verified review configuration");
             let unavailable = |reason| (ReviewOutcome::Unavailable, reason);
-            let labels = self
-                .issue_labels(ticket, &issue)
-                .await
-                .map_err(unavailable)?;
-            let routed = matching_label(&labels, &review.label)
-                .map_err(unavailable)?
-                .is_some();
-            // Keep the issue unrouted until this publication is safely back in draft.
-            if !draft {
-                self.set_draft(&pull, target.number, &branch, &target.commit, true)
-                    .await
-                    .map_err(unavailable)?;
-            }
-            if !routed {
+            if let Some(review_label) = review.label.as_deref() {
                 let labels = self
-                    .api
-                    .request(
-                        Method::POST,
-                        self.tracker_url(&["issues", &issue, "labels"]),
-                        Some(json!({"labels": [&review.label]})),
-                    )
+                    .issue_labels(ticket, &issue)
                     .await
                     .map_err(unavailable)?;
-                if matching_label(&labels, &review.label)
+                let routed = matching_label(&labels, review_label)
                     .map_err(unavailable)?
-                    .is_none()
-                {
-                    return Err(unavailable(
-                        "reactivate_review: routing label is absent".into(),
-                    ));
+                    .is_some();
+                // Keep the issue unrouted until this publication is safely back in draft.
+                if !draft {
+                    self.set_draft(&pull, target.number, &branch, &target.commit, true)
+                        .await
+                        .map_err(unavailable)?;
+                }
+                if !routed {
+                    let labels = self
+                        .api
+                        .request(
+                            Method::POST,
+                            self.tracker_url(&["issues", &issue, "labels"]),
+                            Some(json!({"labels": [review_label]})),
+                        )
+                        .await
+                        .map_err(unavailable)?;
+                    if matching_label(&labels, review_label)
+                        .map_err(unavailable)?
+                        .is_none()
+                    {
+                        return Err(unavailable(
+                            "reactivate_review: routing label is absent".into(),
+                        ));
+                    }
+                }
+            } else if review.status.is_some() {
+                self.issue_labels(ticket, &issue)
+                    .await
+                    .map_err(unavailable)?;
+                let project_state = self
+                    .read_project_status(ticket)
+                    .await
+                    .map_err(unavailable)?;
+                if !draft {
+                    self.set_draft(&pull, target.number, &branch, &target.commit, true)
+                        .await
+                        .map_err(unavailable)?;
+                }
+                let already_active = project_state
+                    .current_status
+                    .as_deref()
+                    .map(normalized)
+                    .is_some_and(|status| self.project_active_states.contains(&status));
+                if !already_active && let Some(target_active) = self.project_active_states.first() {
+                    self.apply_project_item_status(&project_state, target_active, true)
+                        .await
+                        .map_err(unavailable)?;
                 }
             }
             Ok(conflicting)
@@ -428,18 +455,73 @@ impl Publisher {
         }
         ci?;
         let issue_number = issue.to_string();
-        let labels = self
-            .issue_labels(ticket, &issue_number)
+        if let Some(review_label) = review.label.as_deref() {
+            let labels = self
+                .issue_labels(ticket, &issue_number)
+                .await
+                .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+            let label = matching_label(&labels, review_label)
+                .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+            let pull = self.published_pull(target, branch, issue).await?;
+            if pull["draft"] == true {
+                if label.is_none() {
+                    return Err((
+                        ReviewOutcome::Withdrawn,
+                        "ready_pr: routing label is absent".into(),
+                    ));
+                }
+                self.set_draft(&pull, target.number, branch, &target.commit, false)
+                    .await
+                    .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+            } else if pull["draft"] != false {
+                return Err((
+                    ReviewOutcome::Unavailable,
+                    "ready_pr: invalid draft state".into(),
+                ));
+            }
+            if let Some(label) = label {
+                self.remove_label(ticket, &issue_number, label)
+                    .await
+                    .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+            }
+            return Ok(());
+        }
+        let target_status = review.status.as_deref().ok_or_else(|| {
+            (
+                ReviewOutcome::Unavailable,
+                "ready_pr: missing review status".into(),
+            )
+        })?;
+        self.issue_labels(ticket, &issue_number)
             .await
             .map_err(|error| (ReviewOutcome::Unavailable, error))?;
-        let label = matching_label(&labels, &review.label)
-            .map_err(|error| (ReviewOutcome::Unavailable, error))?;
+        let project_state = self.read_project_status(ticket).await.map_err(|error| {
+            (
+                ReviewOutcome::Unavailable,
+                format!("update_status: {error}"),
+            )
+        })?;
+        let current_norm = project_state.current_status.as_deref().map(normalized);
+        let target_norm = normalized(target_status);
+        if current_norm
+            .as_ref()
+            .is_some_and(|status| self.project_terminal_states.contains(status))
+        {
+            return Err((
+                ReviewOutcome::Withdrawn,
+                "ready_pr: project item is in a terminal state".into(),
+            ));
+        }
         let pull = self.published_pull(target, branch, issue).await?;
         if pull["draft"] == true {
-            if label.is_none() {
+            let in_active_or_target = self.project_active_states.is_empty()
+                || current_norm.as_ref().is_some_and(|status| {
+                    *status == target_norm || self.project_active_states.contains(status)
+                });
+            if !in_active_or_target {
                 return Err((
                     ReviewOutcome::Withdrawn,
-                    "ready_pr: routing label is absent".into(),
+                    "ready_pr: project item is no longer active".into(),
                 ));
             }
             self.set_draft(&pull, target.number, branch, &target.commit, false)
@@ -451,11 +533,14 @@ impl Publisher {
                 "ready_pr: invalid draft state".into(),
             ));
         }
-        if let Some(label) = label {
-            self.remove_label(ticket, &issue_number, label)
-                .await
-                .map_err(|error| (ReviewOutcome::Unavailable, error))?;
-        }
+        self.apply_project_item_status(&project_state, target_status, true)
+            .await
+            .map_err(|error| {
+                (
+                    ReviewOutcome::Unavailable,
+                    format!("update_status: {error}"),
+                )
+            })?;
         Ok(())
     }
 
@@ -690,33 +775,19 @@ impl Publisher {
             .request(Method::GET, self.tracker_url(&["issues", issue]), None)
             .await
             .map_err(|error| format!("remove_label: {error}"))?;
+        let expected_id = ticket_issue_id(ticket);
         if data["state"] != "open"
             || data["number"]
                 .as_u64()
                 .map(|number| number.to_string())
                 .as_deref()
                 != Some(issue)
-            || data["id"].as_u64().map(|id| id.to_string()).as_deref() != Some(&ticket.id)
+            || data["id"].as_u64().map(|id| id.to_string()).as_deref() != Some(expected_id.as_str())
             || !data["pull_request"].is_null()
         {
             return Err("remove_label: expected the open ticket".into());
         }
         Ok(data["labels"].clone())
-    }
-
-    async fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
-        let response = self
-            .api
-            .request(
-                Method::POST,
-                self.api_repo.join("/graphql").expect("GitHub API origin"),
-                Some(json!({"query": query, "variables": variables})),
-            )
-            .await?;
-        if !response["errors"].is_null() || !response["data"].is_object() {
-            return Err("invalid or unsuccessful GitHub GraphQL response".into());
-        }
-        Ok(response["data"].clone())
     }
 
     fn matches_graphql_pull(&self, pull: &Value, number: u64, branch: &str) -> bool {

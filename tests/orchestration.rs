@@ -476,7 +476,7 @@ impl Fixture {
                 let workspaces =
                     Workspaces::new(&settings.workspace.root, &settings.workspace.source)
                         .map_err(|error| format!("invalid workspace configuration: {error}"))?;
-                let tracker = if settings.tracker.provider.repository == "test/project" {
+                let tracker = if settings.tracker.issue_repository() == "test/project" {
                     first.clone()
                 } else {
                     second.clone()
@@ -2430,7 +2430,8 @@ async fn local_changes_wait_for_an_agent_that_can_publish() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
         blocked: None,
@@ -2521,7 +2522,8 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
         blocked: None,
@@ -4376,7 +4378,11 @@ async fn restart_discards_retry_from_another_tracker_scope() {
     let (mut fixture, dashboard) = fixture
         .reboot(
             |workflow| {
-                workflow.settings.tracker.provider.repository = "other/project".into();
+                if let meloetta::workflow::Provider::GitHub(provider) =
+                    &mut workflow.settings.tracker.provider
+                {
+                    provider.repository = "other/project".into();
+                }
             },
             None,
         )
@@ -4535,7 +4541,8 @@ async fn queue_review_before_restart(
         repository: repository.map(str::to_owned),
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
         blocked: None,
@@ -5076,6 +5083,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
         review: None,
         blocked: Some(GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
     });
@@ -5162,6 +5170,7 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
         review: None,
         blocked: Some(GitHubBlockedSettings {
             label: None,
+            status: None,
             comment: true,
         }),
     });
@@ -5294,6 +5303,7 @@ async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
         review: None,
         blocked: Some(GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
     });
@@ -5442,6 +5452,7 @@ async fn transient_failures_stop_at_max_consecutive_failures_and_report_blocked(
         review: None,
         blocked: Some(meloetta::workflow::GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
     });
@@ -5592,11 +5603,13 @@ async fn ci_failures_and_mixed_failures_respect_max_consecutive_failures() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
         blocked: Some(meloetta::workflow::GitHubBlockedSettings {
             label: Some("meloetta-blocked".into()),
+            status: None,
             comment: true,
         }),
     });
@@ -5810,7 +5823,8 @@ async fn consecutive_failures_reset_after_review_ready_and_local_handoff_relaunc
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
         blocked: None,
@@ -6746,7 +6760,7 @@ async fn observability_reload_isolates_repositories_with_the_same_workflow_and_r
         let settings = &workflow.settings;
         let workspaces = Workspaces::new(&settings.workspace.root, &settings.workspace.source)
             .map_err(|error| error.to_string())?;
-        let tracker = if settings.tracker.provider.repository == "test/project" {
+        let tracker = if settings.tracker.issue_repository() == "test/project" {
             original.clone()
         } else {
             FakeTracker::default()
@@ -7236,33 +7250,43 @@ async fn notifications_optional_events_default_off_and_emit_when_subscribed() {
         step(30_000).await;
 
         let sent = notifier.snapshot();
-        assert!(sent.iter().any(|event| {
-            event.kind == NotificationKind::AttemptFailed
-                && event.issue_id.as_deref() == Some("GH-perm")
-                && event.reason.as_deref() == Some("antigravity_permission_denied")
-                && event.issue_url.as_deref()
-                    == Some("https://github.com/test/project/issues/102")
-        }), "{sent:?}");
-        assert!(sent.iter().any(|event| {
-            event.kind == NotificationKind::AttemptFailed
-                && event.issue_id.as_deref() == Some("GH-maxfail")
-                && event.reason.as_deref() == Some("max_failures_reached")
-        }), "{sent:?}");
-        assert!(sent.iter().any(|event| {
-            event.kind == NotificationKind::CiFailed
-                && event.issue_id.as_deref() == Some("GH-ci")
-                && event.run_url.as_deref()
-                    == Some("https://github.com/test/project/actions/runs/999")
-                && event.pull_url.as_deref()
-                    == Some("https://github.com/test/project/pull/42")
-        }), "{sent:?}");
-        assert!(sent.iter().any(|event| {
-            event.kind == NotificationKind::AttemptFailed
-                && event.issue_id.as_deref() == Some("GH-ci")
-                && event.reason.as_deref() == Some("review_pull_blocked")
-                && event.pull_url.as_deref()
-                    == Some("https://github.com/test/project/pull/42")
-        }), "{sent:?}");
+        assert!(
+            sent.iter().any(|event| {
+                event.kind == NotificationKind::AttemptFailed
+                    && event.issue_id.as_deref() == Some("GH-perm")
+                    && event.reason.as_deref() == Some("antigravity_permission_denied")
+                    && event.issue_url.as_deref()
+                        == Some("https://github.com/test/project/issues/102")
+            }),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|event| {
+                event.kind == NotificationKind::AttemptFailed
+                    && event.issue_id.as_deref() == Some("GH-maxfail")
+                    && event.reason.as_deref() == Some("max_failures_reached")
+            }),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|event| {
+                event.kind == NotificationKind::CiFailed
+                    && event.issue_id.as_deref() == Some("GH-ci")
+                    && event.run_url.as_deref()
+                        == Some("https://github.com/test/project/actions/runs/999")
+                    && event.pull_url.as_deref() == Some("https://github.com/test/project/pull/42")
+            }),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|event| {
+                event.kind == NotificationKind::AttemptFailed
+                    && event.issue_id.as_deref() == Some("GH-ci")
+                    && event.reason.as_deref() == Some("review_pull_blocked")
+                    && event.pull_url.as_deref() == Some("https://github.com/test/project/pull/42")
+            }),
+            "{sent:?}"
+        );
         fixture.stop().await;
     }
 
@@ -7350,7 +7374,10 @@ async fn notifications_optional_events_default_off_and_emit_when_subscribed() {
 
         let sent_second = notifier.snapshot();
         assert_eq!(sent_second.len(), 2, "{sent_second:?}");
-        assert_ne!(sent_second[1].due_at.as_deref(), Some(first_due_at.as_str()));
+        assert_ne!(
+            sent_second[1].due_at.as_deref(),
+            Some(first_due_at.as_str())
+        );
         fixture.stop().await;
     }
 }
@@ -7480,7 +7507,8 @@ async fn notifications_hot_reload_applies_valid_changes_and_retains_last_good_on
 }
 
 #[tokio::test(start_paused = true)]
-async fn notifications_saturation_failures_and_timeouts_do_not_block_orchestration_and_redact_logs() {
+async fn notifications_saturation_failures_and_timeouts_do_not_block_orchestration_and_redact_logs()
+{
     let capture = capture_logs();
 
     // 1. Saturation (capacity = 1) + error redaction without blocking orchestration
@@ -7568,7 +7596,10 @@ async fn notifications_saturation_failures_and_timeouts_do_not_block_orchestrati
         assert_eq!(failed["fields"]["issue_identifier"], admitted_id);
         let serialized = failed.to_string();
         assert!(!serialized.contains(secret_token), "{serialized}");
-        assert!(!serialized.contains("orch-secret-topic-xyz"), "{serialized}");
+        assert!(
+            !serialized.contains("orch-secret-topic-xyz"),
+            "{serialized}"
+        );
         shutdown.send(true).unwrap();
         timeout(Duration::from_secs(5), task)
             .await

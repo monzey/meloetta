@@ -290,7 +290,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let (command_sender, commands) = mpsc::channel(64);
         let recovery_path = recovery::path(workspaces.root(), None);
         let observability =
-            observability::Store::new(workspaces.root(), None, workflow.settings.tracker.scope());
+            observability::Store::new(workspaces.root(), None, &workflow.settings.tracker.scope());
         Self {
             member: None,
             source: None,
@@ -346,8 +346,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     pub fn from_workflow_with_notifier(
         path: PathBuf,
         configure: impl Fn(&Workflow) -> Result<(Workspaces, T, A, Option<Arc<dyn Notifier>>), String>
-            + Send
-            + 'static,
+        + Send
+        + 'static,
     ) -> Result<Self, String> {
         let content = Workflow::read(&path)?;
         let workflow = Workflow::parse_at(&path, &content)?;
@@ -360,7 +360,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         orchestrator.observability = observability::Store::new(
             orchestrator.workspaces.root(),
             Some(&identity),
-            orchestrator.workflow.settings.tracker.scope(),
+            &orchestrator.workflow.settings.tracker.scope(),
         );
         orchestrator.source = Some(WorkflowSource {
             path,
@@ -381,7 +381,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             .map_or(self.workspaces.root(), |source| &source.identity)
     }
 
-    pub fn tracker_scope(&self) -> &str {
+    pub fn tracker_scope(&self) -> std::borrow::Cow<'_, str> {
         self.workflow.settings.tracker.scope()
     }
 
@@ -539,7 +539,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 && (!workflow
                     .settings
                     .tracker
-                    .matches_scope(self.tracker_scope())
+                    .matches_scope(&self.tracker_scope())
                     || workflow.settings.workspace.root != self.workflow.settings.workspace.root
                     || workflow.settings.workspace.source
                         != self.workflow.settings.workspace.source)
@@ -557,12 +557,12 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             Ok(Some((content, workflow, (workspaces, tracker, agent, notifier)))) => {
                 let settings = &workflow.settings.tracker;
                 let previous = &self.workflow.settings.tracker;
-                let scope_changed = !settings.matches_scope(previous.scope());
+                let scope_changed = !settings.matches_scope(&previous.scope());
                 let root_changed = workspaces.root() != self.workspaces.root();
                 let next_observability = observability::Store::new(
                     workspaces.root(),
                     Some(&source.identity),
-                    settings.scope(),
+                    &settings.scope(),
                 );
                 let next_recovery = recovery::path(workspaces.root(), Some(&source.identity));
                 if scope_changed {
@@ -583,7 +583,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     let publication_changed = !same_review_publication(
                         workflow.settings.github_publish.as_ref(),
                         self.workflow.settings.github_publish.as_ref(),
-                        settings.scope(),
+                        settings.issue_repository(),
                     );
                     if publication_changed || root_changed {
                         self.pending.retain(|_, retry| {
@@ -944,32 +944,38 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         }
     }
 
-    fn ready_review_labels(&self) -> Option<(&str, Vec<String>)> {
-        let label = &self
+    fn ready_review_mode(&self) -> Option<(Option<String>, Option<String>, Vec<String>)> {
+        let review = self
             .workflow
             .settings
             .github_publish
             .as_ref()?
             .review
-            .as_ref()?
-            .label;
-        let labels = self
-            .workflow
-            .settings
-            .tracker
-            .required_labels
-            .iter()
-            .filter(|required| *required != label)
-            .cloned()
-            .collect();
-        Some((label, labels))
+            .as_ref()?;
+        if let Some(label) = review.label.as_deref() {
+            let labels = self
+                .workflow
+                .settings
+                .tracker
+                .required_labels
+                .iter()
+                .filter(|required| required.as_str() != label)
+                .cloned()
+                .collect();
+            return Some((Some(label.to_owned()), None, labels));
+        }
+        let status = review.status.as_deref()?;
+        Some((
+            None,
+            Some(normalized(status)),
+            self.workflow.settings.tracker.required_labels.clone(),
+        ))
     }
 
     async fn scan_ready_reviews(&mut self) {
-        let Some((label, required_labels)) = self.ready_review_labels() else {
+        let Some((label, review_status, required_labels)) = self.ready_review_mode() else {
             return;
         };
-        let label = label.to_owned();
         let candidates = match self.agent.ready_reviews().await {
             Ok(candidates) => candidates,
             Err(reason) => {
@@ -978,9 +984,19 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             }
         };
         for ReadyReview { identifier, target } in candidates {
-            let routing = Routing {
-                required_labels: &required_labels,
-                ..self.workflow.settings.tracker.routing()
+            let active_states;
+            let routing = if let Some(status) = review_status.as_ref() {
+                active_states = vec![status.clone()];
+                Routing {
+                    active_states: &active_states,
+                    required_labels: &required_labels,
+                    ..self.workflow.settings.tracker.routing()
+                }
+            } else {
+                Routing {
+                    required_labels: &required_labels,
+                    ..self.workflow.settings.tracker.routing()
+                }
             };
             let ticket = match self.tracker.issue_by_identifier(&identifier, routing).await {
                 Ok(Some(ticket)) => ticket,
@@ -990,12 +1006,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     continue;
                 }
             };
+            let still_routed = label
+                .as_deref()
+                .is_some_and(|label| ticket.labels.iter().any(|l| l == label));
             if ticket.identifier != identifier
                 || !ticket.valid()
                 || !ticket.dispatchable
                 || self.workflow.has_blocked_label(&ticket)
                 || !routing.matches(&ticket)
-                || ticket.labels.contains(&label)
+                || still_routed
                 || self.running.values().any(|run| run.ticket.id == ticket.id)
                 || self.pending.contains_key(&ticket.id)
                 || self.blocked.contains_key(&ticket.id)
@@ -1005,7 +1024,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             {
                 continue;
             }
-            if self.claim(&ticket, Some(&label)).is_err() {
+            if self.claim(&ticket, label.as_deref()).is_err() {
                 continue;
             }
             let path = self.workspaces.path(&ticket);
@@ -2011,7 +2030,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let retries = self
             .pending
             .values()
-            .map(|retry| recovery::SavedRetry::new(retry, scope, publication))
+            .map(|retry| recovery::SavedRetry::new(retry, &scope, publication))
             .chain(
                 self.running
                     .values()
@@ -2855,14 +2874,19 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     async fn reconcile_retry(&mut self, retry: &Retry) -> Result<Option<Ticket>, String> {
         let mut routing = self.workflow.settings.tracker.routing();
         let required_labels;
+        let review_active_states;
         if retry
             .review
             .as_ref()
             .is_some_and(|review| review.after_handoff)
-            && let Some((_, labels)) = self.ready_review_labels()
+            && let Some((_, review_status, labels)) = self.ready_review_mode()
         {
             required_labels = labels;
             routing.required_labels = &required_labels;
+            if let Some(status) = review_status {
+                review_active_states = vec![status];
+                routing.active_states = &review_active_states;
+            }
         }
         let current = self
             .tracker
@@ -2910,8 +2934,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                     .review
                     .as_ref()
                     .filter(|review| review.after_handoff)
-                    .and_then(|_| self.ready_review_labels())
-                    .map(|(label, _)| label.to_owned());
+                    .and_then(|_| self.ready_review_mode())
+                    .and_then(|(label, _, _)| label);
                 if let Err(reason) = self.claim(&ticket, review_label.as_deref()) {
                     retry.ticket = ticket;
                     self.defer_retry(retry, reason);

@@ -803,7 +803,8 @@ async fn review_ci_http_contract(unavailable_storage_response: String) {
     )
     .unwrap()
     .with_review(GitHubReviewSettings {
-        label: "meloetta".into(),
+        label: Some("meloetta".into()),
+        status: None,
         workflow: "nix.yml".into(),
     });
     let ticket = Ticket {
@@ -953,6 +954,7 @@ async fn blocked_report_contract_labels_deduplicates_comments_and_respects_error
     .unwrap()
     .with_blocked(GitHubBlockedSettings {
         label: Some("meloetta-blocked".into()),
+        status: None,
         comment: true,
     });
 
@@ -1018,6 +1020,7 @@ async fn blocked_report_contract_labels_deduplicates_comments_and_respects_error
     .unwrap()
     .with_blocked(GitHubBlockedSettings {
         label: Some("meloetta-blocked".into()),
+        status: None,
         comment: true,
     });
     assert!(
@@ -1074,7 +1077,8 @@ async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
         )
         .unwrap()
         .with_review(GitHubReviewSettings {
-            label: "meloetta".into(),
+            label: Some("meloetta".into()),
+            status: None,
             workflow: "nix.yml".into(),
         }),
     );
