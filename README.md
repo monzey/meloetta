@@ -1,8 +1,27 @@
-# Meloetta
+<p align="center">
+  <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/648.png" width="96" alt="Meloetta" />
+</p>
 
-Meloetta orchestre des sessions d’agent à partir de tickets GitHub Issues, avec
-une copie de travail dédiée par ticket et une [concurrence configurable](#concurrence).
-Codex est l’agent par défaut.
+<h1 align="center">Meloetta</h1>
+
+<p align="center">
+  Orchestrateur en <strong>Rust</strong> qui pilote des sessions d’agents IA depuis <strong>GitHub Issues</strong> et <strong>GitHub Projects v2</strong>, avec un workspace Git isolé par ticket et un packaging <strong>Nix</strong>.
+</p>
+
+---
+
+## En bref
+
+Meloetta surveille vos dépôts GitHub, prépare automatiquement une copie de travail dédiée par ticket et orchestre l’exécution d’agents de code en parallèle selon une [concurrence configurable](#concurrence) (`codex` par défaut).
+
+- **Pilotage GitHub natif** — Routing par labels GitHub Issues ou colonnes Kanban [GitHub Projects v2](#utiliser-github-projects-v2-comme-tracker), gestion des [dépendances d’issues](#dépendances-dissues-github) et support [multi-workflows](#charger-plusieurs-workflows).
+- **Multi-agents** — Compatible avec **Codex** (par défaut), [**Claude Code CLI**](#utiliser-claude-code-cli), [**Google Antigravity CLI**](#utiliser-google-antigravity-cli) et [**Grok CLI**](#utiliser-grok-cli).
+- **Résilient en continu** — Workspaces isolés avec [hooks de cycle de vie](#configurer-les-hooks-du-cycle-de-vie-des-workspaces), [reprise après quota](#reprendre-un-ticket-après-épuisement-dun-quota) ou [redémarrage](#reprendre-après-un-redémarrage), plafond d’échecs et [arrêt progressif](#arrêt-progressif-avant-maintenance).
+- **Observabilité & distribution** — [Tableau de bord local](#consulter-le-tableau-de-bord-local), notifications asynchrones, binaire statique Linux (`x86_64` / `aarch64`) et flake **NixOS / Home Manager**.
+
+### Navigation rapide
+
+[Installation Nix](#installer-avec-nixos-ou-home-manager) · [Binaire statique](#installer-le-binaire) · [Lancer le service](#lancer-le-service) · [Sécurité](#posture-de-confiance-et-de-sécurité) · [Tableau de bord](#consulter-le-tableau-de-bord-local) · [Licence](#licence)
 
 ## Installer avec NixOS ou Home Manager
 
@@ -1094,3 +1113,9 @@ tag stable `vX.Y.Z` est poussé. Il teste le code du tag, compile le binaire
 statique, valide l’archive et attache l’archive et sa somme à la release.
 Le même workflow peut être lancé manuellement depuis l’onglet Actions avec un
 tag existant si le déclenchement automatique n’a pas eu lieu.
+
+## Licence
+
+Meloetta est distribué sous licence [Apache-2.0](LICENSE). Les mentions
+d’attribution de Symphony et de Spec Kit figurent dans [NOTICE](NOTICE).
+Les fichiers repris de Spec Kit restent soumis à leur [licence MIT](LICENSES/spec-kit-MIT.txt).
