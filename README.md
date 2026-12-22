@@ -1118,8 +1118,11 @@ tag existant si le déclenchement automatique n’a pas eu lieu.
 
 À chaque push de tag `v*`, [Bump Bonsly](.github/workflows/bump-bonsly.yml)
 propose une PR vers `monzey/bonsly:master` pour `nixos/flake.nix` et
-`nixos/flake.lock`. Le workflow refuse les changements des autres entrées,
-dont `bonsly-private`. La fusion reste manuelle après validation par la CI de Bonsly.
+`nixos/flake.lock`. Il épingle `meloetta` sur `refs/tags/<tag>`, y compris
+lorsque l'entrée est écrite `github:monzey/meloetta/<tag>`. Les autres
+entrées racine, dont `bonsly-private`, restent inchangées. La fermeture de
+dépendances propre à Meloetta peut suivre cette révision. La fusion reste
+manuelle après validation par la CI de Bonsly.
 
 Dans les secrets Actions de Meloetta, configurer `BONSLY_BUMP_TOKEN` avec
 un jeton dédié ayant les droits suivants.

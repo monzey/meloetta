@@ -54,7 +54,7 @@ jobs:
           GIT_CONFIG_VALUE_3: ssh://github.com/monzey/meloetta
         run: python3 "$GITHUB_WORKSPACE/.github/scripts/bump-bonsly.py" "$TAG"
 
-      - uses: peter-evans/create-pull-request@5e914681df9dc83aa4e4905692ca88beb2e91f2d # v7
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ secrets.BONSLY_BUMP_TOKEN }}
           path: bonsly

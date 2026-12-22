@@ -5,8 +5,9 @@ Déclencher la proposition depuis Meloetta et laisser à Bonsly la validation et
 
 ## Technical Context
 Runner Ubuntu, actions checkout et install-nix déjà utilisées, épinglées par SHA.
-Python standard pilote Nix et contrôle les fichiers. create-pull-request épinglée
-gère la branche et la PR inter-dépôts sans maintenance d'un client GitHub.
+Python standard pilote Nix et contrôle les fichiers. Le contrôle du lock
+compare les fermetures des entrées racine. create-pull-request v8.1.4,
+épinglée par SHA, gère la branche et la PR inter-dépôts.
 Les tests locaux simulent Nix sans réseau.
 
 ## Constitution Check
