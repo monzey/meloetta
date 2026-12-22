@@ -558,17 +558,10 @@ fn publish_instructions_are_opt_in() {
             .unwrap()
     };
     assert!(render(content).contains("Changement vérifiable"));
-    // Review instructions are opt-in through review.label. The repository
-    // workflow sets a review status without a routing label.
-    assert!(!render(content).contains("`github_review_feedback`"));
-    assert!(!render(content).contains("`github_handoff`"));
-    let reviewed = CONFIG.replace(
-        "workspace:",
-        "github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\nworkspace:",
-    );
-    let reviewed_prompt = render(&format!("{reviewed}{template}"));
-    assert!(reviewed_prompt.contains("`github_review_feedback`"));
-    assert!(reviewed_prompt.contains("`github_handoff`"));
+    // The repository workflow opts in through review.status (GitHub Projects)
+    // or review.label. Either value renders the review instructions.
+    assert!(render(content).contains("`github_review_feedback`"));
+    assert!(render(content).contains("`github_handoff`"));
     assert!(!render(&format!("{CONFIG}{template}")).contains("`github_publish`"));
     let enabled = CONFIG.replace(
         "workspace:",
