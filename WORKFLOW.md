@@ -1,17 +1,23 @@
 ---
 tracker:
-  kind: github
+  kind: github_project
   provider:
+    owner: monzey
+    project_number: 1
     repository: monzey/meloetta
     token: $MELOETTA_GITHUB_TOKEN
-  required_labels: [meloetta]
-  active_states: [open]
-  terminal_states: [closed]
+    status_field: Status
+  active_states: [Todo, In Progress]
+  terminal_states: [Done]
+  required_labels: []
 github_publish:
   base: main
   review:
-    label: meloetta
+    status: In Review
     workflow: nix.yml
+  blocked:
+    status: Blocked
+    comment: true
 polling:
   interval_ms: 30000
 workspace:
@@ -22,7 +28,7 @@ workspace:
   root: /tmp/meloetta-workspaces-monzey
 agent:
   kind: codex
-  fallback: [antigravity, grok]
+  fallback: [grok]
   max_concurrent_agents: 2
   max_turns: 1
   max_retry_backoff_ms: 300000
@@ -32,6 +38,9 @@ codex:
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
   # model: gpt-5.4  # choix facultatif du modèle Codex
+grok:
+  permission_mode: bypassPermissions
+  sandbox: workspace
 ---
 
 Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dans sa copie de travail.
