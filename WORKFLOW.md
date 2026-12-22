@@ -50,7 +50,7 @@ Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dan
 
 {{ issue.description }}
 
-{% if review_label %}
+{% if review_label or review_status %}
 ## Retours de revue
 
 Appelle `github_review_feedback` avec un objet vide au début de la tentative.
@@ -150,12 +150,12 @@ sur la PR brouillon, y compris les tests HTTP locaux. La PR cible
 `{{ publication_base }}`. Utilise le lien renvoyé dans ton compte rendu et laisse
 l'issue ouverte.
 
-{% if review_label %}
+{% if review_label or review_status %}
 Après la publication, appelle `github_handoff` avec `commit` au même SHA. L’outil
 exige la réussite du workflow CI `{{ review_workflow }}` pour ce SHA et cette PR.
-Il marque le brouillon prêt pour revue et retire le label `{{ review_label }}`.
+Il marque le brouillon prêt pour revue et passe la carte dans `{{ review_status | default: review_label }}`.
 Un relecteur demande une nouvelle révision en écrivant dans cette PR puis en
-remettant ce label sur l’issue.
+remettant le ticket en état actif.
 
 Si la CI est encore en cours, termine le tour en indiquant l’attente. Meloetta
 continue à vérifier le SHA publié après la fin de la tentative. En cas
