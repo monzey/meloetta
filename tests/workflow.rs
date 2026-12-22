@@ -558,6 +558,8 @@ fn publish_instructions_are_opt_in() {
             .unwrap()
     };
     assert!(render(content).contains("Changement vérifiable"));
+    // The repository workflow opts in through review.status (GitHub Projects)
+    // or review.label. Either value renders the review instructions.
     assert!(render(content).contains("`github_review_feedback`"));
     assert!(render(content).contains("`github_handoff`"));
     assert!(!render(&format!("{CONFIG}{template}")).contains("`github_publish`"));
