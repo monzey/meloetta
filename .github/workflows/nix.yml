@@ -23,6 +23,7 @@ jobs:
           npm --prefix dashboard ci
           npm --prefix dashboard test
           npm --prefix dashboard run build
+      - run: python3 tests/test_bump_bonsly.py
       - run: cargo +stable test --locked
 
   build:

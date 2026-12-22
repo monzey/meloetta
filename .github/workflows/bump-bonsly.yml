@@ -1,0 +1,68 @@
+name: Bump Bonsly
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag v* existant (par défaut, le tag sélectionné)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-bonsly-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  bump:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: monzey/bonsly
+          ref: master
+          path: bonsly
+          token: ${{ secrets.BONSLY_BUMP_TOKEN }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+
+      - name: Mettre à jour uniquement Meloetta
+        working-directory: bonsly/nixos
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ secrets.BONSLY_BUMP_TOKEN }}
+          BONSLY_BUMP_TOKEN: ${{ secrets.BONSLY_BUMP_TOKEN }}
+          GIT_CONFIG_COUNT: '4'
+          GIT_CONFIG_KEY_0: url.https://github.com/monzey/meloetta.insteadOf
+          GIT_CONFIG_VALUE_0: ssh://git@github.com/monzey/meloetta
+          GIT_CONFIG_KEY_1: credential.https://github.com/monzey/meloetta.helper
+          GIT_CONFIG_VALUE_1: &helper '!f() { echo username=x-access-token; echo "password=$BONSLY_BUMP_TOKEN"; }; f'
+          GIT_CONFIG_KEY_2: credential.https://github.com/monzey/meloetta.git.helper
+          GIT_CONFIG_VALUE_2: *helper
+          GIT_CONFIG_KEY_3: url.https://github.com/monzey/meloetta.insteadOf
+          GIT_CONFIG_VALUE_3: ssh://github.com/monzey/meloetta
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/bump-bonsly.py" "$TAG"
+
+      - uses: peter-evans/create-pull-request@5e914681df9dc83aa4e4905692ca88beb2e91f2d # v7
+        with:
+          token: ${{ secrets.BONSLY_BUMP_TOKEN }}
+          path: bonsly
+          base: master
+          branch: automation/meloetta-${{ env.TAG }}
+          add-paths: |
+            nixos/flake.nix
+            nixos/flake.lock
+          title: 'chore(meloetta): passer à ${{ env.TAG }}'
+          commit-message: 'chore(meloetta): passer à ${{ env.TAG }}'
+          body: 'Mise à jour de monzey/meloetta vers `${{ env.TAG }}`. Vérifier la CI de Bonsly avant fusion.'
