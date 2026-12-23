@@ -104,6 +104,8 @@ codex:
     await expect(page.locator('.retry-id .ticket-id')).toHaveCSS('color', 'rgb(251, 146, 60)');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('[aria-labelledby="retrying"]')).toHaveCSS('border-top-color', 'rgb(250, 204, 21)');
+    await expect(page.locator('.usage-global .metrics > div').nth(1)).toBeHidden();
+    await expect(page.locator('.usage-global .metrics > div').last()).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole('button', { name: 'Détails' }).first().click();

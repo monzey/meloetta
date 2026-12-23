@@ -220,10 +220,7 @@ fieldset.filters { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
 .share-fill[data-agent="codex"] { background: var(--info); }
 .share-fill[data-agent="claude"] { background: var(--warning); }
 .share-fill[data-agent="grok"] { background: var(--accent-alt); }
-.token-share { min-width: 140px; color: var(--muted); font-size: 12px; }
 .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0 0; }
-.agent-metrics { padding: 8px 0; border-top: 1px solid var(--border); }
-.agent-metrics h3 { margin: 0; }
 
 .results-table { overflow-x: auto; }
 table { width: 100%; border-spacing: 0 8px; table-layout: fixed; }
@@ -388,15 +385,20 @@ dialog.detail-overlay::backdrop { background: rgb(0 0 0 / 72%); }
 .ops-side .status-block p { margin: 4px 68px 0 0; color: var(--muted); font: 11px/1.5 var(--mono); }
 .ops-side .detail-trigger { position: absolute; right: 0; bottom: 0; padding: 2px 6px; }
 .share-label { float: right; font-weight: normal; }
-.agent-metrics { position: relative; border: none; padding: 0 0 10px; }
-.agent-metrics h3 { text-transform: none; }
+.agent-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 6px;
+  padding-bottom: 10px;
+}
+.agent-metrics h3 { margin: 0; text-transform: none; }
 .agent-metrics .badge { padding: 0; background: none; font-size: 12px; }
-.agent-metrics .metrics { position: absolute; right: 0; top: 0; margin: 0; }
+.agent-metrics .metrics { margin: 0; }
 .agent-metrics dd, .token-share strong { font: 11px/1.5 var(--mono); color: var(--muted); }
 .agent-metrics dd::before { content: "· "; }
-.agent-metrics-heading { display: block; }
-.token-share strong { position: absolute; top: 0; right: 130px; }
-.share-track { margin-top: 4px; height: 5px; }
+.agent-metrics-heading, .token-share { display: contents; }
+.share-track { grid-area: 2 / 1 / 3 / -1; margin-top: 4px; height: 5px; }
 .limits, .limits h3:not(:first-child) { border-top: 1px solid var(--border); padding-top: 10px; }
 .limits { color: var(--muted); }
 #limits { color: var(--accent); }
@@ -409,7 +411,7 @@ dialog.detail-overlay::backdrop { background: rgb(0 0 0 / 72%); }
 .attempt-card + .attempt-card { margin-top: 8px; }
 .attempt-head, .ticket-identity, .attempt-line { display: flex; align-items: center; gap: 8px; }
 .ticket-identity { gap: 16px; }
-.ticket-identity h3 { font-size: 13px; }
+.ticket-identity h3 { font-size: 13px; white-space: nowrap; }
 .ticket-identity .ticket-title { font-size: 14px; font-weight: bold; margin: 0; }
 .ticket-actions, .attempt-line, .ops-main .panel-heading .metadata { font: 11px/1.4 var(--mono); }
 .ticket-actions .ci-link { padding: 0; border: 0; }
