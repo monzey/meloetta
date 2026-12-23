@@ -1,12 +1,38 @@
 import { Show, createMemo } from 'solid-js';
-import { absoluteTime, duration, exactDuration, plural, relativeTime } from './format.js';
-import { activityKinds, activityStatuses, agents, ciLabels, labels, reason } from './labels.js';
+import { absoluteTime, countdown, exactDuration, plural, relativeTime } from './format.js';
+import { activityColumns, activityKinds, activityStatuses, agents, ciLabels, labels, reason } from './labels.js';
 
 const phases = {
-  running: { label: 'En cours', tone: 'info' },
-  stopping: { label: 'Arrêt en cours', tone: 'warning' },
-  handing_off: { label: 'Remise en revue', tone: 'accent' },
+  running: { label: 'EN COURS', tone: 'info' },
+  stopping: { label: 'ARRÊT EN COURS', tone: 'warning' },
+  handing_off: { label: 'REMISE EN REVUE', tone: 'accent' },
 };
+
+const resultLabels = {
+  review_ready: 'PR PRÊTE',
+  local_handoff: 'COPIE REMISE',
+  failed: 'ÉCHEC DÉFINITIF',
+  retryable_failure: 'ÉCHEC',
+  ci_waiting: 'CI EN COURS',
+  published: 'PUBLIÉE',
+  completed: 'TERMINÉE',
+  cancelled: 'ANNULÉE',
+  pr_merge_conflict: 'CONFLIT',
+  agent_quota_exhausted: 'QUOTA',
+  publication_pending: 'PUBLICATION',
+};
+
+export function resultBadgeLabel(event) {
+  return resultLabels[event] ?? labels[event] ?? event;
+}
+
+export function activityText(step) {
+  if (!step) return '';
+  if (step.kind === 'command') return `$ ${step.summary}`;
+  if (step.kind === 'tool') return `> ${step.summary}`;
+  const label = activityColumns[step.kind] ?? activityKinds[step.kind] ?? step.kind;
+  return `${label} · ${step.summary}`;
+}
 
 const statusTones = {
   pending: 'warning',
@@ -87,7 +113,7 @@ export function RetryStatus(props) {
       <p>{reason(props.row.reason)}</p>
       <p class="status-row metadata">
         <strong class="countdown" title={exactDuration(remaining())}>
-          {remaining() > 0 ? `Dans ${duration(Math.ceil(remaining()))}` : 'Échéance atteinte'}
+          {remaining() > 0 ? countdown(remaining()) : 'Échéance atteinte'}
         </strong>
         <Timestamp value={props.row.due_at} now={props.now} absolute />
       </p>
@@ -100,7 +126,7 @@ export function ResultStatus(props) {
     <div class="status-block">
       <p class="status-row metadata">
         <Show when={props.prefix}><span>{props.prefix}</span></Show>
-        <Badge tone={resultTones[props.result.event]}>{labels[props.result.event] ?? props.result.event}</Badge>
+        <Badge tone={resultTones[props.result.event]}>{resultBadgeLabel(props.result.event)}</Badge>
         <Timestamp value={props.result.at} now={props.now} />
       </p>
       <Show when={props.result.reason}><p>{reason(props.result.reason)}</p></Show>
@@ -129,7 +155,7 @@ export function CiStatus(props) {
 export function ActivityHeading(props) {
   return (
     <div class="status-row metadata">
-      <strong class="activity-kind">{activityKinds[props.step.kind] ?? props.step.kind}</strong>
+      <strong class="activity-kind">{activityColumns[props.step.kind] ?? activityKinds[props.step.kind] ?? props.step.kind}</strong>
       <Show when={props.step.status}>
         <Badge tone={statusTones[props.step.status]}>{activityStatuses[props.step.status] ?? props.step.status}</Badge>
       </Show>
@@ -144,8 +170,10 @@ export function CurrentActivity(props) {
       {(step) => (
         // biome-ignore lint/a11y/useSemanticElements: groupe de statut, pas un formulaire ; les tests exigent role=group
         <div class="current-activity" data-status={step().status} aria-label="Activité courante" role="group">
-          <ActivityHeading step={step()} now={props.now} />
-          <p class="activity-summary">{step().summary}</p>
+          <p class="activity-line">
+            <span class="activity-command">{activityText(step())}</span>
+            <Show when={step().at}><Timestamp value={step().at} now={props.now} /></Show>
+          </p>
         </div>
       )}
     </Show>

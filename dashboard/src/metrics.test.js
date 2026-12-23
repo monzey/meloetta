@@ -28,12 +28,12 @@ test('renders global, per-agent and active metrics with live durations', async (
     };
     const props = { snapshot, now: Date.parse(generated_at) + 1000, live: true };
     const totals = renderToString(() => createComponent(Metrics, props));
-    assert.match(totals, /Métriques globales.*>29<.*>3<.*>15<.*>6 s</s);
+    assert.match(totals, /Tokens cumulés.*>15<.*>29<.*>3<.*>6 s</s);
     assert.match(totals, /class="token-input" style="width:90.625%/);
     assert.match(totals, /Part du total de tokens.*class="share-fill" style="width:100%/s);
     assert.match(totals, /Antigravity.*Part du total de tokens.*class="share-fill" style="width:0%/s);
-    assert.match(totals, /Métriques par agent.*Codex.*>12<.*>3<.*>15<.*>2 s</s);
-    assert.match(totals, /Antigravity.*>17<.*>0<.*>0<.*>4 s</s);
+    assert.match(totals, /Agents.*Codex.*>15<.*>12<.*>3<.*>2 s</s);
+    assert.match(totals, /Antigravity.*>0<.*>17<.*>0<.*>4 s</s);
 
     const active = renderToString(() => createComponent(Metrics, { ...props, attempt }));
     assert.match(active, /Durée de la tentative.*title="4 s">4 s<.*>17<.*>0<.*>—</s);
@@ -58,8 +58,8 @@ test('renders global, per-agent and active metrics with live durations', async (
       },
       live: false,
     }));
-    assert.match(idleTotals, /Métriques globales.*>5 s</s);
-    assert.doesNotMatch(idleTotals, /Métriques par agent/);
+    assert.match(idleTotals, /Tokens cumulés.*>5 s</s);
+    assert.doesNotMatch(idleTotals, />Agents</);
     assert.doesNotMatch(idleTotals, /class="token-input"|class="token-output"/);
   } finally {
     await server.close();
@@ -147,10 +147,10 @@ async function assertAgentMetrics(kind, label) {
       now: Date.parse(generated_at) + 1000,
       live: true,
     }));
-    assert.match(html, new RegExp(`Métriques par agent.*${label}.*aria-label="Compteurs ${label}".*>100<.*>7<.*>107<.*>5 s<`, 's'));
-    assert.match(html, /Synthèse des tickets.*Tentatives actives<\/dt><dd>1.*Relances<\/dt><dd>1.*Tickets suivis<\/dt><dd>3.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
-    assert.match(html, new RegExp(`Tentatives actives.*GH-43.*En cours.*${label}.*1 tour`, 's'));
-    assert.match(html, /title="59 s">Dans 59 s/);
+    assert.match(html, new RegExp(`Agents.*${label}.*aria-label="Compteurs ${label}".*>107<.*>100<.*>7<.*>5 s<`, 's'));
+    assert.match(html, /Synthèse des tickets.*Actives<\/dt><dd>1.*Relances<\/dt><dd>1.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
+    assert.match(html, new RegExp(`Tentatives actives.*GH-43.*EN COURS.*${label}.*1 tour`, 's'));
+    assert.match(html, /title="59 s">T-00:59/);
     assert.match(html, /Antigravity.*Quota épuisé/s);
     assert.match(html, new RegExp(`Relances.*GH-44.*${label}.*Délai de la tentative ${label} dépassé`, 's'));
     assert.ok(html.includes(`Authentification ${label} requise`));

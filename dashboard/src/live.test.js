@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectDashboard, fetchIssueDetail, retryIssue } from './live.js';
+import { connectCatalog, connectDashboard, fetchIssueDetail, loadWorkflowCatalog, postOperator, retryIssue } from './live.js';
 
 test('fetches details and sends retry requests in the selected workflow', async () => {
   const location = globalThis.location;
@@ -162,4 +162,103 @@ test('retries an issue via POST without disrupting the SSE stream and surfaces A
     code: 'network_error',
     message: null,
   });
+});
+
+test('posts refresh and drain on the same origin and reports transport errors', async () => {
+  const seen = [];
+  const refresh = await postOperator('refresh', {
+    post: async (url, options) => {
+      seen.push({ url, options });
+      return { ok: true, status: 202, json: async () => ({ queued: true, coalesced: false }) };
+    },
+  });
+  assert.equal(seen[0].url, '/api/v1/refresh');
+  assert.equal(seen[0].options.method, 'POST');
+  assert.equal(seen[0].options.body, '{}');
+  assert.equal(refresh.ok, true);
+  assert.equal(refresh.payload.coalesced, false);
+
+  const drain = await postOperator('drain', {
+    post: async (url) => {
+      assert.equal(url, '/workflows/1/api/v1/drain');
+      return {
+        ok: false,
+        status: 403,
+        json: async () => ({ error: { code: 'forbidden_origin', message: 'cross-origin' } }),
+      };
+    },
+    path: '/workflows/1/api/v1/drain',
+  });
+  assert.deepEqual(drain, {
+    ok: false,
+    status: 403,
+    code: 'forbidden_origin',
+    message: 'cross-origin',
+  });
+
+  const offline = await postOperator('refresh', {
+    post: async () => {
+      throw new Error('offline');
+    },
+  });
+  assert.equal(offline.code, 'network_error');
+});
+
+test('loads the workflow catalog only on the instance root', async () => {
+  const nested = await loadWorkflowCatalog({
+    pathname: '/workflows/2/',
+    fetchCatalog: async () => {
+      throw new Error('should not fetch');
+    },
+  });
+  assert.equal(nested, null);
+
+  const catalog = await loadWorkflowCatalog({
+    pathname: '/',
+    fetchCatalog: async (url) => {
+      assert.equal(url, '/api/v1/workflows');
+      return { ok: true, json: async () => ({ workflows: [{ rank: 1 }] }) };
+    },
+  });
+  assert.equal(catalog.workflows[0].rank, 1);
+
+  const mono = await loadWorkflowCatalog({
+    pathname: '/',
+    fetchCatalog: async () => ({ ok: false, status: 404 }),
+  });
+  assert.equal(mono, null);
+});
+
+test('refreshes the catalog when any workflow stream emits state', async () => {
+  const catalogs = [];
+  const statuses = [];
+  const sources = [];
+  let revision = 0;
+  const disconnect = connectCatalog({
+    update: (catalog) => catalogs.push(catalog.revision),
+    status: (status) => statuses.push(status),
+    fetchCatalog: async () => {
+      revision += 1;
+      return { ok: true, json: async () => ({ revision, workflows: [{ prefix: '/workflows/1/' }] }) };
+    },
+    openEvents: (url) => {
+      assert.equal(url, '/workflows/1/api/v1/events');
+      const events = {
+        addEventListener(name, callback) {
+          assert.equal(name, 'state');
+          this.receive = callback;
+        },
+        close() { this.closed = true; },
+      };
+      sources.push(events);
+      return events;
+    },
+  });
+  await new Promise(setImmediate);
+  sources[0].receive();
+  await new Promise(setImmediate);
+  disconnect();
+  assert.deepEqual(catalogs, [1, 2]);
+  assert.deepEqual(statuses, ['live']);
+  assert.ok(sources[0].closed);
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { absoluteTime, duration, exactDuration, exactTokens, plural, relativeTime, tokens } from './format.js';
+import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, relativeTime, tokens } from './format.js';
 
 test('formats durations at each unit boundary and retains exact seconds', () => {
   for (const [seconds, expected] of [
@@ -44,6 +44,14 @@ test('formats recent events relative to the local calendar and current clock', (
 test('formats absolute timestamps with date, hours, minutes and seconds', () => {
   const at = new Date(2026, 11, 11, 11, 30, 12).getTime();
   assert.equal(absoluteTime(at), '11 déc. 2026, 11:30:12');
+});
+
+test('formats a retry countdown as T-MM:SS and clamps negatives', () => {
+  assert.equal(countdown(59), 'T-00:59');
+  assert.equal(countdown(119.5), 'T-02:00');
+  assert.equal(countdown(0), 'T-00:00');
+  assert.equal(countdown(-4), 'T-00:00');
+  assert.equal(countdown(3600), 'T-60:00');
 });
 
 test('uses French singular for zero and one and plural for several', () => {

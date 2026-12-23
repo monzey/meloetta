@@ -754,15 +754,25 @@ L’écoute est limitée à `127.0.0.1` et se configure au démarrage. Sans port
 configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
-La page affiche les cumuls de tokens et de durée pour l’ensemble du service,
-puis par agent. Chaque carte (tentatives actives, relances et derniers résultats)
-affiche le titre du ticket aux côtés de son identifiant. Chaque tentative active
-affiche sa durée en direct, ses compteurs dès qu’ils sont disponibles ainsi que
-l’action normalisée en cours (`Commande`, `Fichier`, `Outil`, `Message`,
-`Réflexion` ou `Cycle de vie`), mise à jour en direct via SSE quel que soit
-l’agent (`Codex`, `Antigravity` ou `Grok`). Pour chaque publication suivie, elle
-indique le dernier état CI observé, son horodatage et le lien du run GitHub
-Actions dès qu’il est disponible.
+La page Pulse Terminal affiche les cumuls de tokens et de durée pour l’ensemble
+du service, puis par agent (`Antigravity`, `Codex`, `Claude`, `Grok`). Chaque
+carte (tentatives actives, relances et derniers résultats) affiche le titre du
+ticket aux côtés de son identifiant. Les derniers résultats se filtrent côté
+client (`Tous`, `PR prêtes`, `Échecs`) sans interrompre le flux SSE. Chaque
+tentative active affiche sa durée en direct, ses compteurs dès qu’ils sont
+disponibles ainsi que l’action normalisée en cours (`$` commande, `>` outil,
+sinon `Fichier`, `Message`, `Réflexion` ou `Cycle`), mise à jour en direct via
+SSE. Pour chaque publication suivie, elle indique le dernier état CI observé,
+son horodatage et le lien du run GitHub Actions dès qu’il est disponible.
+
+Les boutons **Rafraîchir** et **Drainer** appellent, sur la même origine,
+`POST /api/v1/refresh` et `POST /api/v1/drain`. Le drain demande une seconde
+confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même
+bundle et `GET /api/v1/workflows` décrit l’instance (rangs, préfixes
+`/workflows/<rang>/`, compteurs, créneaux, tokens et activité assainie, sans
+secret). Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
+mode mono-workflow, `/api/v1/workflows` reste une route de ticket et répond
+`404`.
 
 Meloetta conserve les tokens cumulés, la durée des tentatives terminées par
 agent et les 50 derniers résultats de tickets distincts, dont le dernier état

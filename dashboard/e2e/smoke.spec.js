@@ -97,8 +97,8 @@ codex:
 
   try {
     await page.goto(url);
-    await expect(page.getByRole('heading', { name: 'Tableau de bord' })).toBeVisible();
-    await expect(page.locator('[data-connection]')).toContainText('En direct');
+    await expect(page.getByRole('heading', { name: 'MELOETTA // OPS' })).toBeVisible();
+    await expect(page.locator('[data-connection]')).toContainText('SSE LIVE');
     await page.getByRole('button', { name: 'Détails' }).first().click();
     await expect(page.getByRole('heading', { level: 2, name: 'GH-122' })).toBeVisible();
     await page.getByRole('button', { name: 'Relancer' }).click();

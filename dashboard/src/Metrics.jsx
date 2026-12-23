@@ -29,9 +29,9 @@ function TokenMetric(props) {
 function Counters(props) {
   return (
     <>
-      <TokenMetric label="Tokens d’entrée" value={props.usage.input_tokens} segment={props.legend && 'input'} />
-      <TokenMetric label="Tokens de sortie" value={props.usage.output_tokens} segment={props.legend && 'output'} />
-      <TokenMetric label="Total de tokens" value={props.usage.total_tokens} />
+      <TokenMetric label="Total" value={props.usage.total_tokens} />
+      <TokenMetric label="Entrée" value={props.usage.input_tokens} segment={props.legend && 'input'} />
+      <TokenMetric label="Sortie" value={props.usage.output_tokens} segment={props.legend && 'output'} />
     </>
   );
 }
@@ -72,56 +72,62 @@ function TokenShare(props) {
       <strong>{ratio() === undefined ? '—' : percent.format(ratio())}</strong>
       <div class="share-track" aria-hidden="true">
         <Show when={ratio() !== undefined}>
-          <span class="share-fill" style={{ width: `${ratio() * 100}%` }} />
+          <span class="share-fill" style={{ width: `${ratio() * 100}%` }} data-agent={props.agent} />
         </Show>
       </div>
     </div>
   );
 }
 
+const agentOrder = ['antigravity', 'codex', 'claude', 'grok'];
+const emptyUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0 };
+
 export default function Metrics(props) {
   const elapsed = createMemo(() =>
     props.live ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000 : 0
   );
-  const agentKinds = createMemo(() => Object.keys(props.snapshot.metrics_by_agent ?? {}));
+  const agentKinds = createMemo(() => {
+    const present = new Set(Object.keys(props.snapshot.metrics_by_agent ?? {}));
+    for (const kind of props.snapshot.workflow?.agents ?? []) present.add(kind);
+    return agentOrder.filter((kind) => present.has(kind));
+  });
+  const part = () => props.part ?? 'all';
 
   return (
     <Show
       when={props.attempt}
       fallback={
         <>
-          <section class="usage-panel usage-global" aria-labelledby="metrics-global">
-            <h2 id="metrics-global">Métriques globales</h2>
-            <Totals
-              usage={props.snapshot.agent_totals}
-              duration={props.snapshot.agent_totals.seconds_running + elapsed() * props.snapshot.running.length}
-              label="Compteurs globaux"
-            />
-          </section>
-          <Show when={agentKinds().length > 0}>
-            <section aria-labelledby="metrics-by-agent">
-              <h2 id="metrics-by-agent">Métriques par agent</h2>
+          <Show when={part() !== 'agents'}>
+            <section class="usage-panel usage-global" aria-labelledby={props.totalsId ?? 'metrics-global'}>
+              <h2 id={props.totalsId ?? 'metrics-global'}>Tokens cumulés</h2>
+              <Totals
+                usage={props.snapshot.agent_totals}
+                duration={props.snapshot.agent_totals.seconds_running + elapsed() * props.snapshot.running.length}
+                label="Compteurs globaux"
+              />
+            </section>
+          </Show>
+          <Show when={part() !== 'totals' && agentKinds().length > 0}>
+            <section aria-labelledby={props.agentsId ?? 'metrics-by-agent'}>
+              <h2 id={props.agentsId ?? 'metrics-by-agent'}>Agents</h2>
               <div class="agent-breakdown">
                 <For each={agentKinds()}>
                   {(kind) => {
-                    const usage = () => props.snapshot.metrics_by_agent[kind];
+                    const usage = () => props.snapshot.metrics_by_agent?.[kind] ?? emptyUsage;
                     const activeCount = createMemo(() => props.snapshot.running.filter((row) => row.agent_kind === kind).length);
                     return (
-                      <Show when={usage()}>
-                        {(current) => (
-                          <div class="agent-metrics">
-                            <div class="agent-metrics-heading">
-                              <h3><AgentBadge kind={kind} /></h3>
-                              <TokenShare tokens={current().total_tokens} total={props.snapshot.agent_totals.total_tokens} />
-                            </div>
-                            <Totals
-                              usage={current()}
-                              duration={current().seconds_running + elapsed() * activeCount()}
-                              label={`Compteurs ${agents[kind] ?? kind}`}
-                            />
-                          </div>
-                        )}
-                      </Show>
+                      <div class="agent-metrics">
+                        <div class="agent-metrics-heading">
+                          <h3><AgentBadge kind={kind} /></h3>
+                          <TokenShare agent={kind} tokens={usage().total_tokens} total={props.snapshot.agent_totals.total_tokens} />
+                        </div>
+                        <Totals
+                          usage={usage()}
+                          duration={usage().seconds_running + elapsed() * activeCount()}
+                          label={`Compteurs ${agents[kind] ?? kind}`}
+                        />
+                      </div>
                     );
                   }}
                 </For>
@@ -133,15 +139,18 @@ export default function Metrics(props) {
     >
       {(attempt) => (
         <>
-          <dl class="attempt-metrics">
-            <DurationMetric label="Durée de la tentative" value={attempt().seconds_running + elapsed()} />
-            <Show when={attempt().tokens}>
-              {(usage) => <Counters usage={usage()} />}
+          <dl class="attempt-metrics metric-grid" aria-label="Durée de la tentative">
+            <DurationMetric label="DURÉE" value={attempt().seconds_running + elapsed()} />
+            <Show when={attempt().tokens} fallback={<p class="metadata">Aucun compteur de tokens reçu.</p>}>
+              {(usage) => (
+                <>
+                  <TokenMetric label="ENTRÉE" value={usage().input_tokens} />
+                  <TokenMetric label="SORTIE" value={usage().output_tokens} />
+                  <TokenMetric label="TOTAL" value={usage().total_tokens} />
+                </>
+              )}
             </Show>
           </dl>
-          <Show when={!attempt().tokens}>
-            <p class="metadata">Aucun compteur de tokens reçu.</p>
-          </Show>
         </>
       )}
     </Show>

@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderName, StatusCode, header},
     response::{
-        Html, IntoResponse, Response, Sse,
+        IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
     routing::{get, post},
@@ -26,7 +26,6 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
-    fmt::Write,
     io,
     net::Ipv4Addr,
     path::PathBuf,
@@ -299,6 +298,10 @@ struct Projection {
     pub retryable: HashSet<String>,
     pub metrics_by_agent: HashMap<AgentKind, Totals>,
     pub rate_limits: Option<Map<String, Value>>,
+    slots_configured: u64,
+    workflow_tracker: String,
+    workflow_path: String,
+    workflow_agents: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -339,6 +342,10 @@ pub(crate) struct Dashboard {
     issues: BTreeMap<String, Issue>,
     recent_results: VecDeque<String>,
     pub observability_dirty: bool,
+    slots_configured: u64,
+    workflow_tracker: String,
+    workflow_path: String,
+    workflow_agents: Vec<String>,
 }
 
 impl Dashboard {
@@ -348,7 +355,24 @@ impl Dashboard {
             issues: BTreeMap::new(),
             recent_results: VecDeque::new(),
             observability_dirty: false,
+            slots_configured: 0,
+            workflow_tracker: String::new(),
+            workflow_path: String::new(),
+            workflow_agents: Vec::new(),
         }
+    }
+
+    pub(crate) fn note_context(
+        &mut self,
+        tracker: String,
+        path: String,
+        agents: Vec<String>,
+        slots_configured: u64,
+    ) {
+        self.workflow_tracker = tracker;
+        self.workflow_path = path;
+        self.workflow_agents = agents;
+        self.slots_configured = slots_configured;
     }
 
     #[cfg(test)]
@@ -608,6 +632,10 @@ impl Dashboard {
             retryable,
             metrics_by_agent,
             rate_limits: rate_limits.and_then(sanitize_rate_limits),
+            slots_configured: self.slots_configured,
+            workflow_tracker: self.workflow_tracker.clone(),
+            workflow_path: self.workflow_path.clone(),
+            workflow_agents: self.workflow_agents.clone(),
         };
         self.sender.send_if_modified(|current| {
             if **current == projection {
@@ -902,8 +930,25 @@ impl Projection {
             "metrics_by_agent": by_agent,
             "codex_totals": codex.json(),
             "rate_limits": self.rate_limits,
+            "version": env!("MELOETTA_VERSION"),
+            "slots": {
+                "used": running.len(),
+                "configured": self.slots_configured,
+            },
+            "workflow": workflow_context(self),
         })
     }
+}
+
+fn workflow_context(projection: &Projection) -> Value {
+    if projection.workflow_tracker.is_empty() && projection.workflow_path.is_empty() {
+        return Value::Null;
+    }
+    json!({
+        "tracker": projection.workflow_tracker,
+        "path": projection.workflow_path,
+        "agents": projection.workflow_agents,
+    })
 }
 
 /// A reader can clone the current state without waiting for an orchestration tick.
@@ -940,28 +985,165 @@ impl DashboardState {
     }
 }
 
-pub fn workflows_router(
-    workflows: impl IntoIterator<Item = (PathBuf, String, DashboardState)>,
-) -> Router {
-    let mut router = Router::new().route("/assets/{name}", get(asset));
-    let mut page = String::from(
-        "<!doctype html><html lang=\"fr\"><meta charset=\"utf-8\">\
-         <title>Workflows Meloetta</title><h1>Workflows Meloetta</h1><ul>",
-    );
-    for (position, (path, tracker, dashboard)) in workflows.into_iter().enumerate() {
-        let prefix = format!("/workflows/{}", position + 1);
-        let title = format!("{tracker} · {}", path.display())
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        write!(&mut page, "<li><a href=\"{prefix}/\">{title}</a></li>")
-            .expect("write workflow link");
+pub struct WorkflowSurface {
+    pub path: PathBuf,
+    pub tracker: String,
+    pub agents: Vec<String>,
+    pub slots_configured: u64,
+    pub instance_slots: u64,
+    pub dashboard: DashboardState,
+}
+
+#[derive(Clone)]
+struct CatalogSource {
+    rank: usize,
+    prefix: String,
+    tracker: String,
+    path: String,
+    agents: Vec<String>,
+    slots_configured: u64,
+    state: DashboardState,
+}
+
+pub fn workflows_router(workflows: impl IntoIterator<Item = WorkflowSurface>) -> Router {
+    let mut router = Router::new()
+        .route("/assets/{name}", get(asset))
+        .route("/", get(index));
+    let mut sources = Vec::new();
+    let mut instance_slots = 0u64;
+    for (position, surface) in workflows.into_iter().enumerate() {
+        if position == 0 {
+            instance_slots = surface.instance_slots;
+        }
+        let rank = position + 1;
+        let prefix = format!("/workflows/{rank}");
+        sources.push(CatalogSource {
+            rank,
+            prefix: format!("{prefix}/"),
+            tracker: surface.tracker,
+            path: surface.path.display().to_string(),
+            agents: surface.agents,
+            slots_configured: surface.slots_configured,
+            state: surface.dashboard.clone(),
+        });
         router = router
             .route(&format!("{prefix}/"), get(index))
-            .nest(&prefix, dashboard.api_router());
+            .nest(&prefix, surface.dashboard.api_router());
     }
-    page.push_str("</ul></html>");
-    router.route("/", get(move || async move { no_store(Html(page)) }))
+    router.route(
+        "/api/v1/workflows",
+        get(move || {
+            let sources = sources.clone();
+            async move { no_store(Json(catalog_body(&sources, instance_slots))) }
+        }),
+    )
+}
+
+fn catalog_body(sources: &[CatalogSource], instance_slots: u64) -> Value {
+    let mut used = 0u64;
+    let mut draining = false;
+    let mut workflows = Vec::with_capacity(sources.len());
+    for source in sources {
+        let snapshot = source.state.projection.borrow().snapshot();
+        let running = snapshot["counts"]["running"].as_u64().unwrap_or(0);
+        let retrying = snapshot["counts"]["retrying"].as_u64().unwrap_or(0);
+        let (ready, failed) = result_counts(&snapshot);
+        let row_draining = snapshot["draining"].as_bool().unwrap_or(false);
+        draining |= row_draining;
+        used = used.saturating_add(running);
+        workflows.push(json!({
+            "rank": source.rank,
+            "prefix": source.prefix,
+            "tracker": source.tracker,
+            "workflow_path": source.path,
+            "agents": source.agents,
+            "counts": {
+                "running": running,
+                "retrying": retrying,
+                "ready": ready,
+                "failed": failed,
+            },
+            "slots": { "used": running, "configured": source.slots_configured },
+            "tokens": snapshot.get("agent_totals").cloned().unwrap_or_else(|| json!({
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "seconds_running": 0.0
+            })),
+            "activity": activity_line(&snapshot),
+            "draining": row_draining,
+        }));
+    }
+    json!({
+        "version": env!("MELOETTA_VERSION"),
+        "draining": draining,
+        "slots": { "used": used, "configured": instance_slots },
+        "workflows": workflows,
+    })
+}
+
+fn result_counts(snapshot: &Value) -> (u64, u64) {
+    let mut ready = 0;
+    let mut failed = 0;
+    let Some(issues) = snapshot.get("issues").and_then(Value::as_array) else {
+        return (0, 0);
+    };
+    for issue in issues {
+        match issue.pointer("/last_result/event").and_then(Value::as_str) {
+            Some("review_ready") => ready += 1,
+            Some("failed") => failed += 1,
+            _ => {}
+        }
+    }
+    (ready, failed)
+}
+
+fn activity_line(snapshot: &Value) -> Option<String> {
+    let mut best: Option<(String, String)> = None;
+    if let Some(rows) = snapshot.get("running").and_then(Value::as_array) {
+        for row in rows {
+            let Some(summary) = row
+                .pointer("/current_activity/summary")
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let at = row
+                .pointer("/current_activity/at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let identifier = row
+                .get("issue_identifier")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let kind = row
+                .pointer("/current_activity/kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let prefix = match kind {
+                "command" => "$ ",
+                "tool" => "> ",
+                _ => "",
+            };
+            let line = format!("{identifier} · {prefix}{summary}");
+            if best
+                .as_ref()
+                .is_none_or(|(previous, _)| at >= previous.as_str())
+            {
+                best = Some((at.to_owned(), line));
+            }
+        }
+    }
+    if let Some((_, line)) = best {
+        return Some(line);
+    }
+    let retry = snapshot
+        .get("retrying")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())?;
+    let identifier = retry.get("issue_identifier").and_then(Value::as_str)?;
+    let reason = retry.get("reason").and_then(Value::as_str).unwrap_or("");
+    Some(format!("{identifier} · relance · {reason}"))
 }
 
 pub async fn bind(port: Option<u16>) -> io::Result<Option<TcpListener>> {
@@ -1445,34 +1627,118 @@ mod tests {
 
     #[tokio::test]
     async fn workflow_routes_distinguish_tickets_with_the_same_number() {
-        let view = |name| {
+        let view = |name, event: &'static str| {
             let (mut dashboard, state) = Dashboard::new();
-            dashboard.record(
-                &Ticket {
-                    id: "1".into(),
-                    identifier: "GH-1".into(),
-                    title: format!("Ticket {name}"),
-                    ..Ticket::default()
-                },
-                "completed",
-                None,
-                true,
+            let ticket = Ticket {
+                id: "1".into(),
+                identifier: "GH-1".into(),
+                title: format!("Ticket {name}"),
+                ..Ticket::default()
+            };
+            dashboard.record(&ticket, event, None, true);
+            if name == "first" {
+                dashboard.record_activity(
+                    &ticket,
+                    ActivityStep::new(
+                        ActivityKind::Command,
+                        "cargo test ghp_catalogsecretvalue",
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut limits = Map::new();
+            limits.insert(
+                "token".into(),
+                Value::String("ghp_catalogsecretvalue".into()),
             );
-            dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
-            (
-                PathBuf::from(format!("{name}/<WORKFLOW>.md")),
-                format!("test/{name}"),
-                state,
-            )
+            limits.insert("remaining".into(), json!(7));
+            dashboard.publish(
+                None,
+                vec![Active {
+                    issue_id: "1".into(),
+                    state: "open".into(),
+                    session_id: None,
+                    agent_kind: AgentKind::Codex,
+                    resumed_from: None,
+                    resume_reason: None,
+                    quota_retry_at: None,
+                    attempt: 1,
+                    turn_count: 1,
+                    started_at: date(OffsetDateTime::now_utc()),
+                    tokens: None,
+                    phase: "running",
+                    started: Instant::now(),
+                }],
+                vec![],
+                HashSet::new(),
+                HashMap::new(),
+                Some(&limits),
+            );
+            WorkflowSurface {
+                path: PathBuf::from(format!("{name}/<WORKFLOW>.md")),
+                tracker: format!("test/{name}"),
+                agents: vec!["codex".into(), "claude".into()],
+                slots_configured: 2,
+                instance_slots: 3,
+                dashboard: state,
+            }
         };
-        let router = workflows_router([view("first"), view("second")]);
-        let index = to_bytes(get(&router, "/").await.into_body(), 4096)
-            .await
-            .unwrap();
-        let index = std::str::from_utf8(&index).unwrap();
-        assert!(index.contains("/workflows/1/"));
-        assert!(index.contains("/workflows/2/"));
-        assert!(index.contains("first/&lt;WORKFLOW&gt;.md"));
+        let router = workflows_router([view("first", "review_ready"), view("second", "failed")]);
+        let catalog = get(&router, "/api/v1/workflows").await;
+        assert_eq!(catalog.status(), StatusCode::OK);
+        assert_eq!(catalog.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = to_bytes(catalog.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(!body.contains("ghp_catalogsecretvalue"));
+        assert!(!body.contains("rate_limits"));
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["slots"]["configured"], 3);
+        assert_eq!(json["slots"]["used"], 2);
+        assert_eq!(json["workflows"][0]["rank"], 1);
+        assert_eq!(json["workflows"][0]["prefix"], "/workflows/1/");
+        assert_eq!(json["workflows"][0]["tracker"], "test/first");
+        assert_eq!(json["workflows"][0]["workflow_path"], "first/<WORKFLOW>.md");
+        assert_eq!(json["workflows"][0]["agents"], json!(["codex", "claude"]));
+        assert_eq!(json["workflows"][0]["counts"]["ready"], 1);
+        assert_eq!(json["workflows"][0]["counts"]["failed"], 0);
+        assert_eq!(json["workflows"][0]["counts"]["running"], 1);
+        assert_eq!(json["workflows"][0]["slots"]["configured"], 2);
+        assert!(
+            json["workflows"][0]["activity"]
+                .as_str()
+                .unwrap()
+                .contains("GH-1 · $ cargo test")
+        );
+        assert_eq!(json["workflows"][1]["prefix"], "/workflows/2/");
+        assert_eq!(json["workflows"][1]["counts"]["failed"], 1);
+        assert_eq!(json["workflows"][1]["counts"]["ready"], 0);
+
+        let root = get(&router, "/").await;
+        let nested = get(&router, "/workflows/1/").await;
+        assert_eq!(root.status(), nested.status());
+        assert_eq!(
+            root.headers()[header::CONTENT_TYPE],
+            nested.headers()[header::CONTENT_TYPE]
+        );
+        if !ASSETS.is_empty() {
+            assert_eq!(root.status(), StatusCode::OK);
+            let html = std::str::from_utf8(&to_bytes(root.into_body(), 64 * 1024).await.unwrap())
+                .unwrap()
+                .to_owned();
+            assert!(html.contains("id=\"app\""));
+            assert!(!html.contains("<h1>Workflows Meloetta</h1>"));
+        }
+
+        let mono = Dashboard::new().1.router();
+        let missing = get(&mono, "/api/v1/workflows").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing_body = to_bytes(missing.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&missing_body).unwrap()["error"]["code"],
+            "issue_not_found"
+        );
+
         for (position, name) in [(1, "first"), (2, "second")] {
             let detail = get(&router, &format!("/workflows/{position}/api/v1/GH-1")).await;
             assert_eq!(detail.status(), StatusCode::OK);

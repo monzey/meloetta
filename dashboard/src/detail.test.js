@@ -106,13 +106,13 @@ test('renders ticket titles across all sections and live current_activity on act
     })));
 
     assert.match(html, /GH-40.*Afficher le fil d’activité en direct/s);
-    assert.match(html, /role="group"[^>]*>.*Commande.*En cours.*cargo test --locked/s);
+    assert.match(html, /role="group"[^>]*>.*\$ cargo test --locked/s);
     assert.match(html, /data-agent="codex">Codex<.*1 tour/s);
     assert.match(html, /<time\b[^>]*datetime="2026-12-10T12:00:00Z" title="[^"]+">à l’instant<\/time>/);
-    assert.match(html, /data-tone="accent">Remise en revue</);
+    assert.match(html, /data-tone="accent">REMISE EN REVUE</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /data-tone="failure">CI en échec<.*href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42"/s);
+    assert.match(html, /data-tone="failure">CI ÉCHEC<.*href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42"/s);
     assert.match(html, /aria-expanded="true".*Détails/s);
   });
 });
@@ -196,20 +196,20 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     })));
 
     assert.match(fullHtml, /GH-40.*Fil d’activité et détail Git/s);
-    assert.match(fullHtml, /Ticket GitHub.*Pull Request.*Run GitHub Actions/s);
-    assert.match(fullHtml, /data-tone="success">CI réussie/);
-    assert.match(fullHtml, /data-tone="success">PR prête pour revue/);
+    assert.match(fullHtml, /Issue ↗.*PR ↗.*Run CI ↗/s);
+    assert.match(fullHtml, /data-tone="success">CI OK/);
+    assert.match(fullHtml, /data-tone="success">PR PRÊTE/);
     assert.match(fullHtml, /aria-label="Activité courante" role="group".*github_publish/s);
     assert.match(fullHtml, /Implémentation terminée\.\nTous les tests passent\./);
     assert.match(fullHtml, /meloetta\/GH-40/);
     assert.match(fullHtml, /0123456.*feat\(dashboard\): live activity feed/s);
     assert.match(fullHtml, /Affichage du commit le plus récent sur 25/);
-    assert.match(fullHtml, /Modifié.*src\/dashboard\.rs.*>\+42 \/ -8</s);
+    assert.match(fullHtml, /MODIFIÉ.*src\/dashboard\.rs.*class="git-add">\+42<\/span><span class="git-del">-8</s);
     assert.match(fullHtml, /class="git-additions" style="width:84%/);
     assert.match(fullHtml, /class="git-additions" style="width:0%/);
-    assert.match(fullHtml, /README.md.*>\+0 \/ -1</s);
-    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span>\+0 \/ -0<\/span><\/span>/);
-    assert.match(fullHtml, /Non suivi.*dashboard\/src\/TicketDetail\.jsx/s);
+    assert.match(fullHtml, /README.md.*class="git-add">\+0<\/span><span class="git-del">-1</s);
+    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span class="git-add">\+0<\/span><span class="git-del">-0<\/span><\/span>/);
+    assert.match(fullHtml, /NON SUIVI.*dashboard\/src\/TicketDetail\.jsx/s);
     assert.match(fullHtml, /Affichage de 4 fichiers sur 52/);
     // Reverse-chronological order: latest step (github_publish) rendered before earlier step
     const toolIndex = fullHtml.indexOf('github_publish');
@@ -243,7 +243,7 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     assert.match(emptyHtml, /Aucun compte rendu de fin de tour enregistré/);
     assert.match(emptyHtml, /Aucune activité enregistrée/);
     assert.match(emptyHtml, /Relance \(tentative 2\).*Conflit de fusion avec la branche de base/s);
-    assert.match(emptyHtml, /title="119,5 s">Dans 2 min 00 s/);
+    assert.match(emptyHtml, /title="119,5 s">T-02:00/);
 
     // Overdue retry keeps exact due date visible
     const overdueHtml = plainHtml(renderToString(() => createComponent(TicketDetail, {

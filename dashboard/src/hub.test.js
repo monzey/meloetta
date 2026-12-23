@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer } from 'vite';
+import solid from 'vite-plugin-solid';
+import { catalogTotals } from './catalog.js';
+
+const catalog = {
+  version: '0.0.5',
+  draining: false,
+  slots: { used: 1, configured: 4 },
+  workflows: [
+    {
+      rank: 1,
+      prefix: '/workflows/1/',
+      tracker: 'monzey/meloetta',
+      workflow_path: '/srv/WORKFLOW.md',
+      agents: ['antigravity', 'codex', 'claude', 'grok'],
+      counts: { running: 1, retrying: 2, ready: 3, failed: 0 },
+      tokens: { total_tokens: 1200, seconds_running: 40 },
+      activity: 'GH-9 · $ cargo test',
+    },
+    {
+      rank: 2,
+      prefix: '/workflows/2/',
+      tracker: 'monzey/arceus',
+      workflow_path: '/srv/other/WORKFLOW.md',
+      agents: ['codex'],
+      counts: { running: 0, retrying: 0, ready: 1, failed: 4 },
+      tokens: { total_tokens: 30, seconds_running: 5 },
+      activity: null,
+    },
+  ],
+};
+
+test('sums the instance catalog without counting retryable failures as definitive', () => {
+  assert.deepEqual(catalogTotals(catalog), {
+    loaded: 2,
+    active: 1,
+    running: 1,
+    retrying: 2,
+    ready: 4,
+    failed: 4,
+    tokens: 1230,
+    seconds: 45,
+  });
+});
+
+test('renders the workflow selector', async () => {
+  const server = await createServer({
+    configFile: false,
+    plugins: [solid({ ssr: true })],
+    server: { middlewareMode: true, ws: false },
+  });
+  try {
+    const { default: Hub } = await server.ssrLoadModule('/src/Hub.jsx');
+    const { createComponent, renderToString } = await server.ssrLoadModule('solid-js/web');
+    const html = renderToString(() => createComponent(Hub, {
+      catalog,
+      now: Date.parse('2026-12-10T12:00:01Z'),
+      receivedAt: Date.parse('2026-12-10T12:00:00Z'),
+      live: true,
+    })).replaceAll(/<!--.*?-->/g, '');
+    assert.match(html, /Workflows actifs<\/dt><dd>1/);
+    assert.match(html, /Tentatives actives<\/dt><dd>1/);
+    assert.match(html, /Échecs définitifs<\/dt><dd>4/);
+    assert.match(html, /data-agent="claude">Claude/);
+    assert.match(html, /data-agent="grok">Grok/);
+    assert.match(html, /href="\/workflows\/1\/".*Ouvrir →/s);
+    assert.match(html, /class="ticket-id">GH-9<\/span> · \$ cargo test/);
+    assert.match(html, /monzey\/arceus/);
+  } finally {
+    await server.close();
+  }
+});
