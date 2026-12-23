@@ -1,5 +1,5 @@
 import { For, Show, createMemo } from 'solid-js';
-import { duration, exactDuration, exactTokens, tokens } from './format.js';
+import { duration, exactDuration, exactTokens, shortDuration, tokens } from './format.js';
 import { agents } from './labels.js';
 import { AgentBadge } from './TicketStatus.jsx';
 
@@ -9,7 +9,7 @@ function DurationMetric(props) {
   return (
     <div>
       <dt>{props.label}</dt>
-      <dd title={exactDuration(props.value)}>{duration(props.value)}</dd>
+      <dd title={exactDuration(props.value)}>{props.compact ? shortDuration(props.value) : duration(props.value)}</dd>
     </div>
   );
 }
@@ -58,7 +58,7 @@ function Totals(props) {
       <TokenSplit usage={props.usage} />
       <dl class="metrics" aria-label={props.label}>
         <Counters usage={props.usage} legend />
-        <DurationMetric label="Durée cumulée" value={props.duration} />
+        <DurationMetric label="Durée cumulée" value={props.duration} compact={props.compact} />
       </dl>
     </>
   );
@@ -68,7 +68,7 @@ function TokenShare(props) {
   const ratio = () => props.tokens != null && props.total > 0 ? props.tokens / props.total : undefined;
   return (
     <div class="token-share">
-      <span>Part du total de tokens</span>
+      <span class="sr-only">Part du total de tokens</span>
       <strong>{ratio() === undefined ? '—' : percent.format(ratio())}</strong>
       <div class="share-track" aria-hidden="true">
         <Show when={ratio() !== undefined}>
@@ -100,17 +100,18 @@ export default function Metrics(props) {
         <>
           <Show when={part() !== 'agents'}>
             <section class="usage-panel usage-global" aria-labelledby={props.totalsId ?? 'metrics-global'}>
-              <h2 id={props.totalsId ?? 'metrics-global'}>Tokens cumulés</h2>
+              <h2 id={props.totalsId ?? 'metrics-global'}><span class="desktop-only">Tokens cumulés</span><span class="mobile-label">Tokens ·</span></h2>
               <Totals
                 usage={props.snapshot.agent_totals}
                 duration={props.snapshot.agent_totals.seconds_running + elapsed() * props.snapshot.running.length}
                 label="Compteurs globaux"
               />
+              <span class="mobile-agents">{`· ${agentKinds().length} agent${agentKinds().length > 1 ? 's' : ''}`}</span>
             </section>
           </Show>
           <Show when={part() !== 'totals' && agentKinds().length > 0}>
             <section aria-labelledby={props.agentsId ?? 'metrics-by-agent'}>
-              <h2 id={props.agentsId ?? 'metrics-by-agent'}>Agents</h2>
+              <h2 id={props.agentsId ?? 'metrics-by-agent'}>Agents ({agentKinds().length}) <span class="share-label">Part tokens</span></h2>
               <div class="agent-breakdown">
                 <For each={agentKinds()}>
                   {(kind) => {
@@ -126,6 +127,7 @@ export default function Metrics(props) {
                           usage={usage()}
                           duration={usage().seconds_running + elapsed() * activeCount()}
                           label={`Compteurs ${agents[kind] ?? kind}`}
+                          compact
                         />
                       </div>
                     );

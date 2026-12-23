@@ -154,6 +154,12 @@ struct Review {
     ci: Option<Ci>,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+struct AttemptSummary {
+    agent_kind: AgentKind,
+    seconds_running: f64,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 struct Issue {
     issue_id: String,
@@ -162,6 +168,7 @@ struct Issue {
     issue_url: Option<String>,
     last_event: Stamp,
     last_result: Option<Stamp>,
+    last_attempt: Option<AttemptSummary>,
     #[serde(skip)]
     last_error: Option<String>,
     review: Option<Review>,
@@ -208,6 +215,7 @@ pub(crate) struct SavedIssue {
     issue_url: Option<String>,
     last_event: SavedStamp,
     last_result: SavedStamp,
+    last_attempt: Option<AttemptSummary>,
     review: Option<Review>,
 }
 
@@ -219,6 +227,7 @@ impl SavedIssue {
             issue_title: persisted_title(&issue.issue_title),
             issue_url: issue.issue_url.as_deref().and_then(persisted_url),
             last_event: (&issue.last_event).into(),
+            last_attempt: issue.last_attempt,
             last_result: issue.last_result.as_ref()?.into(),
             review: issue.review.clone().and_then(persisted_review),
         })
@@ -232,6 +241,7 @@ impl SavedIssue {
             issue_url: self.issue_url.as_deref().and_then(persisted_url),
             last_event: self.last_event.into(),
             last_result: Some(self.last_result.into()),
+            last_attempt: self.last_attempt,
             last_error: None,
             review: self.review.and_then(persisted_review),
             current_activity: None,
@@ -272,6 +282,7 @@ pub(crate) struct Active {
     pub quota_retry_at: Option<String>,
     pub attempt: u32,
     pub turn_count: u64,
+    pub max_turns: u64,
     pub started_at: String,
     pub tokens: Option<TokenUsage>,
     pub phase: &'static str,
@@ -445,6 +456,7 @@ impl Dashboard {
                 issue_url: None,
                 last_event: stamp.clone(),
                 last_result: None,
+                last_attempt: None,
                 last_error: None,
                 review: None,
                 current_activity: None,
@@ -478,9 +490,15 @@ impl Dashboard {
         event: &'static str,
         reason: Option<&str>,
         error_detail: Option<&str>,
+        agent_kind: AgentKind,
+        duration: Duration,
     ) {
         self.record(ticket, event, reason, true);
         if let Some(issue) = self.issues.get_mut(&ticket.id) {
+            issue.last_attempt = Some(AttemptSummary {
+                agent_kind,
+                seconds_running: duration.as_secs_f64(),
+            });
             issue.last_error = error_detail.map(str::to_owned);
         }
     }
@@ -1071,6 +1089,9 @@ fn catalog_body(sources: &[CatalogSource], instance_slots: u64) -> Value {
                 "seconds_running": 0.0
             })),
             "activity": activity_line(&snapshot),
+            "next_retry_at": earliest_retry(&snapshot),
+            "ci_ok": ci_ok_count(&snapshot),
+            "failed_identifier": failed_identifier(&snapshot),
             "draining": row_draining,
         }));
     }
@@ -1098,8 +1119,46 @@ fn result_counts(snapshot: &Value) -> (u64, u64) {
     (ready, failed)
 }
 
+fn earliest_retry(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("retrying")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| row.get("due_at").and_then(Value::as_str))
+        .min()
+        .map(str::to_owned)
+}
+
+fn ci_ok_count(snapshot: &Value) -> u64 {
+    snapshot
+        .get("issues")
+        .and_then(Value::as_array)
+        .map(|issues| {
+            issues
+                .iter()
+                .filter(|issue| {
+                    issue.pointer("/last_result/event").and_then(Value::as_str)
+                        == Some("review_ready")
+                        && issue.pointer("/review/ci/status").and_then(Value::as_str)
+                            == Some("success")
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+fn failed_identifier(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("issues")?
+        .as_array()?
+        .iter()
+        .find(|issue| issue.pointer("/last_result/event").and_then(Value::as_str) == Some("failed"))
+        .and_then(|issue| issue.get("issue_identifier").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
 fn activity_line(snapshot: &Value) -> Option<String> {
-    let mut best: Option<(String, String)> = None;
+    let mut activities = Vec::new();
     if let Some(rows) = snapshot.get("running").and_then(Value::as_array) {
         for row in rows {
             let Some(summary) = row
@@ -1125,17 +1184,25 @@ fn activity_line(snapshot: &Value) -> Option<String> {
                 "tool" => "> ",
                 _ => "",
             };
-            let line = format!("{identifier} · {prefix}{summary}");
-            if best
-                .as_ref()
-                .is_none_or(|(previous, _)| at >= previous.as_str())
-            {
-                best = Some((at.to_owned(), line));
-            }
+            let body = format!("{prefix}{summary}");
+            let line = if identifier.is_empty() {
+                body
+            } else if body.is_empty() {
+                identifier.to_owned()
+            } else {
+                format!("{identifier} {body}")
+            };
+            activities.push((at, line));
         }
     }
-    if let Some((_, line)) = best {
-        return Some(line);
+    activities.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    if !activities.is_empty() {
+        let lines: Vec<_> = activities
+            .into_iter()
+            .take(2)
+            .map(|(_, line)| line)
+            .collect();
+        return Some(lines.join(" · "));
     }
     let retry = snapshot
         .get("retrying")
@@ -1625,6 +1692,22 @@ mod tests {
     use futures_util::{Stream, StreamExt};
     use tower::ServiceExt;
 
+    #[test]
+    fn hub_shows_the_two_latest_active_tickets_before_retries() {
+        let snapshot = json!({
+            "running": [
+                {"issue_identifier":"GH-1","current_activity":{"at":"10:01","kind":"tool","summary":"publish"}},
+                {"issue_identifier":"GH-2","current_activity":{"at":"10:00","summary":"older"}},
+                {"issue_identifier":"GH-3","current_activity":{"at":"10:02","kind":"command","summary":"cargo test"}}
+            ],
+            "retrying": [{"issue_identifier":"GH-4","reason":"quota"}]
+        });
+        assert_eq!(
+            activity_line(&snapshot).as_deref(),
+            Some("GH-3 $ cargo test · GH-1 > publish")
+        );
+    }
+
     #[tokio::test]
     async fn workflow_routes_distinguish_tickets_with_the_same_number() {
         let view = |name, event: &'static str| {
@@ -1665,6 +1748,7 @@ mod tests {
                     quota_retry_at: None,
                     attempt: 1,
                     turn_count: 1,
+                    max_turns: 5,
                     started_at: date(OffsetDateTime::now_utc()),
                     tokens: None,
                     phase: "running",
@@ -1708,11 +1792,16 @@ mod tests {
             json["workflows"][0]["activity"]
                 .as_str()
                 .unwrap()
-                .contains("GH-1 · $ cargo test")
+                .contains("GH-1 $ cargo test")
         );
         assert_eq!(json["workflows"][1]["prefix"], "/workflows/2/");
         assert_eq!(json["workflows"][1]["counts"]["failed"], 1);
         assert_eq!(json["workflows"][1]["counts"]["ready"], 0);
+        assert!(json["workflows"][0]["next_retry_at"].is_null());
+        assert_eq!(json["workflows"][0]["ci_ok"], 0);
+        assert!(json["workflows"][0]["failed_identifier"].is_null());
+        assert_eq!(json["workflows"][1]["failed_identifier"], "GH-1");
+        assert_eq!(json["workflows"][1]["ci_ok"], 0);
 
         let root = get(&router, "/").await;
         let nested = get(&router, "/workflows/1/").await;
@@ -1873,12 +1962,16 @@ mod tests {
             "retryable_failure",
             Some("agent_turn_failed"),
             Some("Commande refusée [REDACTED]"),
+            AgentKind::Codex,
+            Duration::from_secs(42),
         );
         dashboard.record(&ticket, "retry_scheduled", None, false);
         dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
         let response = get(&router, "/api/v1/GH-1").await;
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["last_attempt"]["agent_kind"], "codex");
+        assert_eq!(detail["last_attempt"]["seconds_running"], 42.0);
         assert_eq!(detail["last_error"], "Commande refusée [REDACTED]");
 
         dashboard.record(&ticket, "completed", None, true);
@@ -2551,6 +2644,7 @@ mod tests {
                 quota_retry_at: None,
                 attempt: 1,
                 turn_count: 0,
+                max_turns: 5,
                 started_at: date(OffsetDateTime::now_utc()),
                 tokens: None,
                 phase: "running",
@@ -2596,6 +2690,7 @@ mod tests {
             assert_eq!(view["running"][0]["state"], "In Progress");
             assert!(view["running"][0]["session_id"].is_null());
             assert_eq!(view["running"][0]["issue_identifier"], "GH-81");
+            assert_eq!(view["running"][0]["max_turns"], 5);
             assert_eq!(view["running"][0]["agent_kind"], "codex");
         }
 
@@ -2628,6 +2723,7 @@ mod tests {
                 quota_retry_at: None,
                 attempt: 1,
                 turn_count: 1,
+                max_turns: 5,
                 started_at: date(OffsetDateTime::now_utc()),
                 tokens: None,
                 phase: "running",

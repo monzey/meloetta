@@ -16,3 +16,8 @@ test('filters results on the client without dropping retained rows', () => {
   assert.equal(definitiveFailures(issues), 1);
   assert.deepEqual(visibleResults(undefined, 'failed'), []);
 });
+
+test('orders completed outcomes and excludes tickets without results', () => {
+  const rows = [{ last_result: { at: '2026-01-01' } }, {}, { last_result: { at: '2026-02-01' } }];
+  assert.deepEqual(visibleResults(rows, 'all'), [rows[2], rows[0]]);
+});

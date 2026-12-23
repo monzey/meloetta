@@ -1,0 +1,1 @@
+Les maquettes privilégient des lignes compactes. Conserver un DOM commun avec réorganisation CSS pour éviter de dupliquer les contrôles et les abonnements. Les exigences écrites priment sur les couleurs mobiles et la largeur des mesures du tiroir.

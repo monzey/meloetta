@@ -15,10 +15,22 @@ export function duration(value) {
   const minutes = Math.floor(total / 60);
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
-  if (days) return `${number.format(days)} j ${hours % 24} h`;
-  if (hours) return `${hours} h ${padded(minutes % 60)} min`;
-  if (minutes) return `${minutes} min ${padded(total % 60)} s`;
-  return `${total} s`;
+  if (days) return `${number.format(days)}j ${hours % 24}h`;
+  if (hours) return `${hours}h ${padded(minutes % 60)}m`;
+  if (minutes) return `${minutes}m ${padded(total % 60)}s`;
+  return `${total}s`;
+}
+
+export function shortDuration(value) {
+  const total = Math.max(0, Math.floor(value));
+  const seconds = total % 60;
+  const minutes = Math.floor(total / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days) return hours % 24 ? `${number.format(days)}j ${hours % 24}h` : `${number.format(days)}j`;
+  if (hours) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  if (minutes) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  return `${total}s`;
 }
 
 export function exactTokens(value) {
@@ -37,8 +49,10 @@ export function absoluteTime(value) {
 
 export function relativeTime(value, now) {
   if (value > now) return undefined;
-  const minutes = Math.floor((now - value) / 60_000);
-  if (minutes === 0) return 'à l’instant';
+  const seconds = Math.floor((now - value) / 1000);
+  if (seconds < 5) return 'à l’instant';
+  if (seconds < 60) return `il y a ${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `il y a ${minutes} min`;
 
   const midnight = new Date(now);

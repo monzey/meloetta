@@ -74,8 +74,11 @@ test('renders ticket titles across all sections and live current_activity on act
         },
       ],
       issues: [
+        { issue_identifier: 'GH-43', last_result: { event: 'local_handoff', at: generated_at } },
+        { issue_identifier: 'GH-44', last_result: { event: 'review_ready', at: generated_at }, review: { ci: { status: 'success' } } },
         {
           issue_id: '42',
+          last_attempt: { agent_kind: 'grok', seconds_running: 65 },
           issue_identifier: 'GH-42',
           issue_title: 'Nettoyer la copie terminée',
           issue_url: null,
@@ -111,8 +114,10 @@ test('renders ticket titles across all sections and live current_activity on act
     assert.match(html, /<time\b[^>]*datetime="2026-12-10T12:00:00Z" title="[^"]+">à l’instant<\/time>/);
     assert.match(html, /data-tone="accent">REMISE EN REVUE</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
+    assert.match(html, /GH-43.*data-tone="accent">COPIE REMISE/s);
+    assert.match(html, /GH-44.*data-tone="success">PR PRÊTE · CI OK/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /data-tone="failure">CI ÉCHEC<.*href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42"/s);
+    assert.match(html, /href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42".*data-tone="failure">CI ÉCHEC<.*Grok · .*1m 5s/s);
     assert.match(html, /aria-expanded="true".*Détails/s);
   });
 });
@@ -154,6 +159,8 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
         quota_retry_at: '2026-12-10T13:00:00Z',
         attempt: 2,
         turn_count: 1,
+        max_turns: 5,
+        session_id: 'agy-7f2c9a1b',
         started_at: at,
         seconds_running: 8,
         tokens: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
@@ -195,8 +202,9 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
       live: true,
     })));
 
+    assert.match(fullHtml, /Tentative 2 · Tour 1\/5.*session · agy-7f2c9a1b/s);
     assert.match(fullHtml, /GH-40.*Fil d’activité et détail Git/s);
-    assert.match(fullHtml, /Issue ↗.*PR ↗.*Run CI ↗/s);
+    assert.match(fullHtml, /Issue #40 ↗.*PR #50 ↗.*CI réussie ↗/s);
     assert.match(fullHtml, /data-tone="success">CI OK/);
     assert.match(fullHtml, /data-tone="success">PR PRÊTE/);
     assert.match(fullHtml, /aria-label="Activité courante" role="group".*github_publish/s);
@@ -208,13 +216,23 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     assert.match(fullHtml, /class="git-additions" style="width:84%/);
     assert.match(fullHtml, /class="git-additions" style="width:0%/);
     assert.match(fullHtml, /README.md.*class="git-add">\+0<\/span><span class="git-del">-1</s);
-    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span class="git-add">\+0<\/span><span class="git-del">-0<\/span><\/span>/);
+    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span class="split-bar git-bar" aria-hidden="true"><\/span><span class="git-add">\+0<\/span><span class="git-del">-0<\/span><\/span>/);
     assert.match(fullHtml, /NON SUIVI.*dashboard\/src\/TicketDetail\.jsx/s);
     assert.match(fullHtml, /Affichage de 4 fichiers sur 52/);
     // Reverse-chronological order: latest step (github_publish) rendered before earlier step
     const toolIndex = fullHtml.indexOf('github_publish');
     const launchIndex = fullHtml.indexOf('Tentative lancée (Antigravity)');
     assert.ok(toolIndex !== -1 && launchIndex !== -1 && toolIndex < launchIndex);
+
+    const history = Array.from({ length: 7 }, (_, index) => ({
+      kind: 'command', summary: `commande-${index}`, status: 'completed', at,
+    }));
+    const preview = plainHtml(renderToString(() => createComponent(TicketDetail, {
+      identifier: 'GH-40', detail: { ...detail, activity: history }, status: 'ready',
+      snapshot: { generated_at: at, running: [detail.running] }, now: Date.parse(at),
+    })));
+    assert.match(preview, /7 \/ 50.*commande-6.*commande-1.*Afficher tout/s);
+    assert.doesNotMatch(preview, /commande-0/);
 
     // Absent Git copy, detached/empty states
     const emptyHtml = plainHtml(renderToString(() => createComponent(TicketDetail, {

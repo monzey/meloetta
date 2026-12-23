@@ -1,10 +1,22 @@
-import { For, Show, createMemo } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import Metrics from './Metrics.jsx';
 import { number, plural } from './format.js';
 import { gitFileStatuses } from './labels.js';
 import {
   ActivityHeading, AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus, Timestamp,
 } from './TicketStatus.jsx';
+
+function linkedNumber(url, kind) {
+  const match = String(url ?? '').match(new RegExp(`/${kind}/(\\d+)`));
+  return match ? ` #${match[1]}` : '';
+}
+
+function ciLinkLabel(status) {
+  if (status === 'success') return 'CI réussie';
+  if (status === 'pending') return 'CI en cours';
+  if (status === 'failed') return 'CI échec';
+  return 'CI';
+}
 
 function GitStat(props) {
   const additions = () => props.file.additions ?? 0;
@@ -13,12 +25,12 @@ function GitStat(props) {
   return (
     <Show when={props.file.additions != null || props.file.deletions != null}>
       <span class="git-stat">
-        <Show when={total() > 0}>
-          <span class="split-bar git-bar" aria-hidden="true">
+        <span class="split-bar git-bar" aria-hidden="true">
+          <Show when={total() > 0}>
             <span class="git-additions" style={{ width: `${additions() / total() * 100}%` }} />
             <span class="git-deletions" />
-          </span>
-        </Show>
+          </Show>
+        </span>
         <span class="git-add">+{number.format(additions())}</span>
         <span class="git-del">-{number.format(deletions())}</span>
       </span>
@@ -97,6 +109,9 @@ export function createRetryController({
 
 export default function TicketDetail(props) {
   const timeline = createMemo(() => [...(props.detail?.activity ?? [])].reverse());
+  const [expandedTicket, setExpandedTicket] = createSignal(null);
+  const expanded = () => expandedTicket() === props.identifier;
+  const previewSize = 6;
   const ci = () => props.detail?.review?.ci;
   const canRetry = () => isRetryable(props.detail);
   const activeRetryState = () => {
@@ -123,13 +138,13 @@ export default function TicketDetail(props) {
     <aside class="detail-panel" aria-labelledby="ticket-detail-heading">
       <div class="detail-header">
         <div>
-          <p class="detail-kicker">{`DÉTAIL TICKET // ${props.detail?.issue_identifier ?? props.identifier}`}</p>
+          <span class="detail-kicker">{'DÉTAIL TICKET // '}</span>
           <h2 id="ticket-detail-heading">{props.detail?.issue_identifier ?? props.identifier}</h2>
-          <Show when={props.detail?.issue_title}>
-            <p class="detail-title">{props.detail.issue_title}</p>
-          </Show>
           <Show when={props.detail?.running?.state}>
             <span class="badge" data-tone="info">{props.detail.running.state}</span>
+          </Show>
+          <Show when={props.detail?.issue_title}>
+            <p class="detail-title">{props.detail.issue_title}</p>
           </Show>
         </div>
         <button
@@ -139,7 +154,7 @@ export default function TicketDetail(props) {
           onClick={() => props.onClose?.()}
           aria-label="Fermer le détail du ticket"
         >
-          Fermer <kbd>Esc</kbd>
+          Fermer <kbd>[Esc]</kbd>
         </button>
       </div>
 
@@ -161,13 +176,13 @@ export default function TicketDetail(props) {
               <div class="detail-links">
                 <div class="detail-links-main">
                   <Show when={detail().issue_url}>
-                    <a href={detail().issue_url}>Issue ↗</a>
+                    <a href={detail().issue_url}>Issue{linkedNumber(detail().issue_url, 'issues')} ↗</a>
                   </Show>
                   <Show when={detail().review}>
-                    <a href={detail().review.pull_url}>PR ↗</a>
+                    <a class="pr-link" href={detail().review.pull_url}>PR{linkedNumber(detail().review.pull_url, 'pull')} ↗</a>
                   </Show>
                   <Show when={ci()?.run_url}>
-                    <a href={ci().run_url}>Run CI ↗</a>
+                    <a href={ci().run_url} data-ci={ci().status}>{ciLinkLabel(ci().status)} ↗</a>
                   </Show>
                 </div>
                 <Show when={canRetry()}>
@@ -193,7 +208,7 @@ export default function TicketDetail(props) {
               <Show when={detail().running}>
                 {(running) => (
                   <>
-                    <AttemptStatus row={running()} />
+                    <AttemptStatus row={running()} detail />
                     <p class="metadata">Début <Timestamp value={running().started_at} now={props.now} /></p>
                     <Show when={props.snapshot}>
                       <Metrics snapshot={props.snapshot} now={props.now} live={props.live} attempt={running()} />
@@ -214,9 +229,6 @@ export default function TicketDetail(props) {
               </Show>
               <Show when={!detail().running && !detail().retry && !detail().last_result}>
                 <p class="empty-inline">Aucune tentative active ou relance planifiée.</p>
-              </Show>
-              <Show when={detail().running?.session_id}>
-                <p class="metadata mono">session {detail().running.session_id}</p>
               </Show>
               <Show when={activeRetryState()?.message}>
                 {(message) => (
@@ -243,7 +255,25 @@ export default function TicketDetail(props) {
             </section>
 
             <section aria-labelledby="detail-git">
-              <h3 id="detail-git">Aperçu Git (copie isolée)</h3>
+              <header class="panel-heading git-heading">
+                <h3 id="detail-git">Aperçu Git (copie isolée)</h3>
+                <Show when={detail().git}>
+                  {(git) => (
+                    <p class="git-meta">
+                      <span>{git().branch ?? 'HEAD détaché'}</span>
+                      <Show when={git().head_short_sha}>
+                        {' · '}HEAD <code title={git().head_sha}>{git().head_short_sha}</code>
+                      </Show>
+                      <Show when={git().base_ref}>
+                        {' · '}base <code>{git().base_ref}</code>
+                      </Show>
+                      <Show when={git().commits_ahead_total != null}>
+                        {' '}(+{number.format(git().commits_ahead_total)} {git().commits_ahead_total > 1 ? 'commits' : 'commit'})
+                      </Show>
+                    </p>
+                  )}
+                </Show>
+              </header>
               <Show
                 when={detail().git}
                 fallback={
@@ -254,50 +284,34 @@ export default function TicketDetail(props) {
               >
                 {(git) => (
                   <div class="git-overview">
-                    <dl class="git-meta">
-                      <div>
-                        <dt>Branche</dt>
-                        <dd>{git().branch ?? 'HEAD détaché'}</dd>
-                      </div>
-                      <div>
-                        <dt>HEAD</dt>
-                        <dd><code title={git().head_sha}>{git().head_short_sha}</code></dd>
-                      </div>
-                      <Show when={git().base_ref}>
-                        <div>
-                          <dt>Base</dt>
-                          <dd><code>{git().base_ref}</code></dd>
-                        </div>
+                    <details>
+                      <summary>Commits locaux en avance <span class="section-count">{number.format(git().commits_ahead_total)}</span>
+                      </summary>
+                      <Show
+                        when={git().commits_ahead.length > 0}
+                        fallback={<p class="empty-inline">Aucun commit local en avance.</p>}
+                      >
+                        <ul class="git-commits">
+                          <For each={git().commits_ahead}>
+                            {(commit) => (
+                              <li>
+                                <code>{commit.sha}</code> <span>{commit.subject}</span>
+                              </li>
+                            )}
+                          </For>
+                        </ul>
+                        <Show when={git().commits_ahead_total > git().commits_ahead.length}>
+                          <p class="metadata">
+                            {git().commits_ahead.length === 1
+                              ? 'Affichage du commit le plus récent'
+                              : `Affichage des ${plural(git().commits_ahead.length, 'commit')} les plus récents`}
+                            {' sur '}{number.format(git().commits_ahead_total)}.
+                          </p>
+                        </Show>
                       </Show>
-                    </dl>
 
-                    <h4>
-                      Commits locaux en avance <span class="section-count">{number.format(git().commits_ahead_total)}</span>
-                    </h4>
-                    <Show
-                      when={git().commits_ahead.length > 0}
-                      fallback={<p class="empty-inline">Aucun commit local en avance.</p>}
-                    >
-                      <ul class="git-commits">
-                        <For each={git().commits_ahead}>
-                          {(commit) => (
-                            <li>
-                              <code>{commit.sha}</code> <span>{commit.subject}</span>
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                      <Show when={git().commits_ahead_total > git().commits_ahead.length}>
-                        <p class="metadata">
-                          {git().commits_ahead.length === 1
-                            ? 'Affichage du commit le plus récent'
-                            : `Affichage des ${plural(git().commits_ahead.length, 'commit')} les plus récents`}
-                          {' sur '}{number.format(git().commits_ahead_total)}.
-                        </p>
-                      </Show>
-                    </Show>
-
-                    <h4>
+                    </details>
+                    <h4 class="sr-only">
                       Fichiers touchés <span class="section-count">{number.format(git().files_total)}</span>
                     </h4>
                     <Show
@@ -336,16 +350,29 @@ export default function TicketDetail(props) {
                 when={timeline().length > 0}
                 fallback={<p class="empty-inline">Aucune activité enregistrée.</p>}
               >
-                <ol class="timeline">
-                  <For each={timeline()}>
+                <ol class="timeline" id="activity-steps">
+                  <For each={expanded() ? timeline() : timeline().slice(0, previewSize)}>
                     {(step) => (
                       <li data-kind={step.kind} data-status={step.status ?? ''}>
                         <ActivityHeading step={step} now={props.now} />
-                        <p class="activity-summary">{step.summary}</p>
+                        <p class="activity-summary">{step.kind === 'command' ? '$ ' : step.kind === 'tool' ? '> ' : ''}{step.summary}</p>
                       </li>
                     )}
                   </For>
                 </ol>
+                <div class="pager timeline-foot">
+                  <span>{timeline().length} / 50 étapes en mémoire</span>
+                  <Show when={timeline().length > previewSize}>
+                    <button
+                      type="button"
+                      aria-controls="activity-steps"
+                      aria-expanded={expanded()}
+                      onClick={() => setExpandedTicket(expanded() ? null : props.identifier)}
+                    >
+                      {expanded() ? 'Réduire' : 'Afficher tout →'}
+                    </button>
+                  </Show>
+                </div>
               </Show>
             </section>
           </div>

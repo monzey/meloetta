@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, relativeTime, tokens } from './format.js';
+import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, relativeTime, shortDuration, tokens } from './format.js';
 
 test('formats durations at each unit boundary and retains exact seconds', () => {
   for (const [seconds, expected] of [
-    [-2, '0 s'], [42.5, '42 s'], [59, '59 s'], [60, '1 min 00 s'], [185, '3 min 05 s'],
-    [3599, '59 min 59 s'], [3600, '1 h 00 min'], [3842, '1 h 04 min'],
-    [86399, '23 h 59 min'], [86400, '1 j 0 h'], [93600, '1 j 2 h'],
+    [-2, '0s'], [42.5, '42s'], [59, '59s'], [60, '1m 00s'], [185, '3m 05s'],
+    [3599, '59m 59s'], [3600, '1h 00m'], [3842, '1h 04m'],
+    [86399, '23h 59m'], [86400, '1j 0h'], [93600, '1j 2h'],
   ]) {
     assert.equal(duration(seconds), expected);
   }
   assert.equal(exactDuration(3842.5), '3\u202f842,5 s');
   assert.equal(exactDuration(-2), '0 s');
+  for (const [seconds, expected] of [
+    [0, '0s'], [65, '1m 5s'], [60, '1m'], [185, '3m 5s'], [3600, '1h'], [3842, '1h 4m'], [86400, '1j'],
+  ]) {
+    assert.equal(shortDuration(seconds), expected);
+  }
 });
 
 test('formats French token counts with fixed scale thresholds and full titles', () => {
@@ -29,7 +34,7 @@ test('formats French token counts with fixed scale thresholds and full titles', 
 test('formats recent events relative to the local calendar and current clock', () => {
   const now = new Date(2026, 11, 11, 11, 30).getTime();
   for (const [beforeMs, expected] of [
-    [-1000, undefined], [0, 'à l’instant'], [59999, 'à l’instant'], [60000, 'il y a 1 min'],
+    [-1000, undefined], [0, 'à l’instant'], [8000, 'il y a 8 s'], [59999, 'il y a 59 s'], [60000, 'il y a 1 min'],
     [180000, 'il y a 3 min'], [3599999, 'il y a 59 min'], [3600000, 'il y a 1 h'],
     [7200000, 'il y a 2 h'],
   ]) {

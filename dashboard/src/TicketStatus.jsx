@@ -45,7 +45,7 @@ const statusTones = {
 const resultTones = {
   review_ready: 'success',
   completed: 'success',
-  local_handoff: 'success',
+  local_handoff: 'accent',
   published: 'info',
   ci_waiting: 'warning',
   publication_pending: 'warning',
@@ -79,7 +79,15 @@ export function AttemptStatus(props) {
     <div class="status-row">
       <Badge tone={phase().tone}>{phase().label}</Badge>
       <AgentBadge kind={props.row.agent_kind} />
-      <span class="metadata">{plural(props.row.turn_count, 'tour')}</span>
+      <span class="metadata">
+        <Show when={props.detail}>Tentative {props.row.attempt} · </Show>
+        <Show when={props.row.max_turns} fallback={plural(props.row.turn_count, 'tour')}>
+          Tour {props.row.turn_count}/{props.row.max_turns}
+        </Show>
+      </span>
+      <Show when={props.detail && props.row.session_id}>
+        <span class="session">session · {props.row.session_id}</span>
+      </Show>
     </div>
   );
 }
@@ -122,6 +130,26 @@ export function RetryStatus(props) {
 }
 
 export function ResultStatus(props) {
+  if (props.compact) {
+    const event = () => props.result.event;
+    const ci = () => props.ci?.status;
+    const showCi = () => ['review_ready', 'completed', 'ci_waiting', 'published'].includes(event());
+    const badge = () => {
+      if (showCi() && (ci() === 'failed' || ci() === 'pending')) {
+        return <Badge tone={statusTones[ci()]}>{ciLabels[ci()]}</Badge>;
+      }
+      return (
+        <Badge tone={resultTones[event()]}>
+          {resultBadgeLabel(event())}{showCi() && ci() === 'success' ? ' · CI OK' : ''}
+        </Badge>
+      );
+    };
+    return (
+      <Show when={showCi() && props.ci?.run_url} fallback={badge()}>
+        {(url) => <a href={url()}>{badge()}</a>}
+      </Show>
+    );
+  }
   return (
     <div class="status-block">
       <p class="status-row metadata">
@@ -137,18 +165,29 @@ export function ResultStatus(props) {
 export function CiStatus(props) {
   const ci = () => props.review?.ci;
   const status = () => ci()?.status ?? 'unknown';
+  if (props.compact) {
+    const badge = () => <Badge tone={statusTones[status()]}>{ciLabels[status()] ?? ciLabels.unknown}</Badge>;
+    return (
+      <Show when={ci()}>
+        <Show when={ci().run_url} fallback={badge()}>
+          {(url) => <a class="ci-link" href={url()} title={ci().observed_at}>{badge()}</a>}
+        </Show>
+      </Show>
+    );
+  }
   return (
-    <p class="status-row metadata">
-      <Badge tone={statusTones[status()]}>{ciLabels[status()] ?? ciLabels.unknown}</Badge>
-      <Show when={status() === 'pending' && !ci()?.run_url}><span>En attente du run CI</span></Show>
-      <Show when={ci()?.observed_at}>
-        <Timestamp value={ci().observed_at} now={props.now} />
-      </Show>
-      <Show when={props.showLink && ci()?.run_url}><a href={ci().run_url}>Run GitHub Actions</a></Show>
-      <Show when={props.review?.awaiting_review}>
-        <Badge tone="accent">En attente de remise en revue</Badge>
-      </Show>
-    </p>
+    <Show when={props.review}>
+      <p class="status-row metadata">
+        <Badge tone={statusTones[status()]}>{ciLabels[status()] ?? ciLabels.unknown}</Badge>
+        <Show when={status() === 'pending' && !ci()?.run_url}><span>En attente du run CI</span></Show>
+        <Show when={ci()?.observed_at}>
+          <Timestamp value={ci().observed_at} now={props.now} />
+        </Show>
+        <Show when={props.review?.awaiting_review}>
+          <Badge tone="accent">En attente de remise en revue</Badge>
+        </Show>
+      </p>
+    </Show>
   );
 }
 

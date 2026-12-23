@@ -1,18 +1,18 @@
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
-import { catalogTotals } from './catalog.js';
+import { catalogTotals, trackerContext } from './catalog.js';
 import Hub from './Hub.jsx';
 import { visibleResults } from './filters.js';
-import { duration, exactDuration, exactTokens, tokens as formatTokens } from './format.js';
-import { connectionLabels, labels, reason } from './labels.js';
+import { countdown, duration, exactDuration, exactTokens, plural, shortDuration, tokens as formatTokens } from './format.js';
+import { agents, connectionLabels, labels, reason } from './labels.js';
 import { connectCatalog, connectDashboard, fetchIssueDetail, loadWorkflowCatalog, postOperator, retryIssue } from './live.js';
 import Metrics from './Metrics.jsx';
 import TicketDetail, { createRetryController } from './TicketDetail.jsx';
 import {
-  AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus,
+  AgentBadge, AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus,
 } from './TicketStatus.jsx';
 
-const PAGE_SIZE = 12;
+const PAGE_SIZE = 7;
 const FILTERS = [
   { id: 'all', label: 'TOUS' },
   { id: 'ready', label: 'PR PRÊTES' },
@@ -64,6 +64,30 @@ function TicketIdentity(props) {
   );
 }
 
+function pullNumber(url) {
+  const match = String(url ?? '').match(/\/pull\/(\d+)/);
+  return match ? `#${match[1]}` : '';
+}
+
+function copyStatus(row) {
+  if (row.review?.pull_url) return 'PR publiée';
+  if (row.phase === 'handing_off') return 'remise en revue';
+  if (row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')) return 'en attente';
+  return 'copie active';
+}
+
+function ResultAgent(props) {
+  const seconds = () => props.attempt.seconds_running;
+  return (
+    <>
+      {agents[props.attempt.agent_kind] ?? props.attempt.agent_kind ?? '—'}
+      <Show when={seconds() != null}>
+        {' · '}<span title={exactDuration(seconds())}>{shortDuration(seconds())}</span>
+      </Show>
+    </>
+  );
+}
+
 function DetailButton(props) {
   return (
     <button
@@ -98,15 +122,25 @@ function LimitList(props) {
 export function SnapshotView(props) {
   const [filter, setFilter] = createSignal('all');
   const [page, setPage] = createSignal(0);
+  const [mobile, setMobile] = createSignal(false);
+  onMount(() => {
+    const query = window.matchMedia('(max-width: 48rem)');
+    const update = () => { setMobile(query.matches); setPage(0); };
+    update();
+    query.addEventListener('change', update);
+    onCleanup(() => query.removeEventListener('change', update));
+  });
+  const pageSize = () => mobile() ? 3 : PAGE_SIZE;
   createEffect(() => {
     filter();
     setPage(0);
   });
   const results = createMemo(() => visibleResults(props.snapshot.issues, filter()));
-  const pageCount = createMemo(() => Math.max(1, Math.ceil(results().length / PAGE_SIZE)));
+  const pageCount = createMemo(() => Math.max(1, Math.ceil(results().length / pageSize())));
+  createEffect(() => setPage((value) => Math.min(value, pageCount() - 1)));
   const pageRows = createMemo(() => {
-    const start = page() * PAGE_SIZE;
-    return results().slice(start, start + PAGE_SIZE);
+    const start = page() * pageSize();
+    return results().slice(start, start + pageSize());
   });
   const ready = createMemo(() => props.snapshot.issues.filter((row) => row.last_result?.event === 'review_ready').length);
   const failed = createMemo(() => props.snapshot.issues.filter((row) => {
@@ -118,6 +152,10 @@ export function SnapshotView(props) {
     ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000
     : 0;
   const quotas = createMemo(() => (props.snapshot.running ?? []).filter((row) => row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')));
+  const nextRetryAt = createMemo(() => {
+    const times = (props.snapshot.retrying ?? []).map((row) => Date.parse(row.due_at)).filter(Number.isFinite);
+    return times.length ? Math.min(...times) : null;
+  });
 
   return (
     <div class="ops">
@@ -130,7 +168,7 @@ export function SnapshotView(props) {
             </Show>
           </header>
           <dl class="kpi-grid" aria-label="Synthèse des tickets">
-            <div class="kpi" data-tone="info"><dt>Actives</dt><dd>{props.snapshot.counts.running}</dd></div>
+            <div class="kpi" data-tone="info"><dt>Actives<Show when={slots()?.configured}><span class="mobile-slots"> ({slots().used}/{slots().configured})</span></Show></dt><dd>{props.snapshot.counts.running}</dd></div>
             <div class="kpi"><dt>Relances</dt><dd>{props.snapshot.counts.retrying}</dd></div>
             <div class="kpi"><dt>PR prêtes</dt><dd>{ready()}</dd></div>
             <div class="kpi" data-tone="danger"><dt>Échecs</dt><dd>{failed()}</dd></div>
@@ -139,12 +177,26 @@ export function SnapshotView(props) {
         </section>
 
         <section class="panel" aria-labelledby="retrying">
-          <h2 id="retrying">Relances <span class="section-count">{props.snapshot.counts.retrying}</span></h2>
+          <header class="panel-heading">
+            <h2 id="retrying">Relances <span class="section-count">{props.snapshot.counts.retrying}</span></h2>
+            <Show when={nextRetryAt() != null}>
+              <strong class="countdown panel-countdown" title={exactDuration((nextRetryAt() - props.now) / 1000)}>
+                {countdown((nextRetryAt() - props.now) / 1000)}
+              </strong>
+            </Show>
+          </header>
           <For each={props.snapshot.retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
             {(row) => (
               <article class="subcard">
-                <TicketIdentity row={row} />
-                <p class="mono retry-id">{row.issue_identifier} · Tentative {row.attempt} · {row.agent_kind ?? 'agent'}</p>
+                <p class="mono retry-id">
+                  <span class="retry-kicker">Relance · </span>
+                  <Show when={row.issue_url} fallback={<span class="ticket-id">{row.issue_identifier}</span>}>
+                    <a class="ticket-id" href={row.issue_url}>{row.issue_identifier}</a>
+                  </Show>
+                  <span class="retry-attempt">{' · '}Tentative {row.attempt}</span>
+                  <Show when={row.agent_kind}> · <AgentBadge kind={row.agent_kind} /></Show>
+                </p>
+                <p class="ticket-title">{row.issue_title}</p>
                 <RetryStatus row={row} now={props.now} />
                 <DetailButton row={row} selected={props.selected} onSelect={props.onSelect} />
               </article>
@@ -156,20 +208,25 @@ export function SnapshotView(props) {
           <h2 id="agents-panel" class="sr-only">Agents et limites</h2>
           <Metrics snapshot={props.snapshot} now={props.now} live={props.live} part="agents" agentsId="agents-heading" />
           <section class="limits" aria-labelledby="limits">
-            <h3 id="limits">Limites de débit et système</h3>
+            <h3 id="limits">Limites de débit &amp; système</h3>
             <LimitList value={props.snapshot.rate_limits} />
             <Show when={quotas().length > 0}>
               <ul class="quota-list">
                 <For each={quotas()}>
-                  {(row) => <li>{row.issue_identifier} · {reason(row.resume_reason)}</li>}
+                  {(row) => <li><span class="ticket-id">{row.issue_identifier}</span> · {reason(row.resume_reason)}</li>}
                 </For>
               </ul>
             </Show>
-            <h3>Copies actives</h3>
+            <h3>Workspaces isolés ({props.snapshot.running.length})</h3>
             <Show when={props.snapshot.running.length > 0} fallback={<p class="empty">Aucune copie active.</p>}>
               <ul class="copy-list">
                 <For each={props.snapshot.running}>
-                  {(row) => <li class="ticket-id">{row.issue_identifier}</li>}
+                  {(row) => (
+                    <li>
+                      <span class="ticket-id">{row.issue_identifier}</span>
+                      <span class="copy-status">{copyStatus(row)}</span>
+                    </li>
+                  )}
                 </For>
               </ul>
             </Show>
@@ -179,31 +236,49 @@ export function SnapshotView(props) {
 
       <div class="ops-main">
         <section class="panel" aria-labelledby="running">
-          <h2 id="running">Tentatives actives <span class="section-count">{props.snapshot.counts.running}</span></h2>
+          <header class="panel-heading">
+            <h2 id="running">Tentatives actives <span class="section-count">{props.snapshot.counts.running}</span></h2>
+            <Show when={slots()?.configured}>
+              <span class="metadata">STREAM {props.live ? 'TEMPS RÉEL' : 'EN PAUSE'} · {slots().used} / {slots().configured} CRÉNEAUX</span>
+            </Show>
+          </header>
           <For each={props.snapshot.running} fallback={<p class="empty">Aucune tentative active.</p>}>
             {(row) => (
               <article class="subcard attempt-card" data-selected={props.selected === row.issue_identifier}>
                 <header class="attempt-head">
                   <TicketIdentity row={row} />
                   <div class="ticket-actions">
-                    <Show when={row.review}>
-                      <a href={row.review.pull_url} aria-label={`PR de ${row.issue_identifier}`}>PR ↗</a>
+                    <Show when={row.review?.pull_url}>
+                      <a href={row.review.pull_url} aria-label={`PR de ${row.issue_identifier}`}>PR {pullNumber(row.review.pull_url) || '↗'}</a>
                     </Show>
-                    <CiStatus review={row.review} now={props.now} showLink />
+                    <CiStatus review={row.review} now={props.now} compact />
                     <DetailButton row={row} selected={props.selected} onSelect={props.onSelect} />
                   </div>
                 </header>
-                <AttemptStatus row={row} />
-                <p class="attempt-metrics-line mono">
-                  <span title={exactDuration(row.seconds_running + elapsed())}>{duration(row.seconds_running + elapsed())}</span>
-                  {' · '}
-                  <span title={exactTokens(row.tokens?.input_tokens)}>{formatTokens(row.tokens?.input_tokens)}</span>
-                  {' / '}
-                  <span title={exactTokens(row.tokens?.output_tokens)}>{formatTokens(row.tokens?.output_tokens)}</span>
-                </p>
+                <div class="attempt-line">
+                  <AttemptStatus row={row} />
+                  <p class="attempt-metrics-line mono">
+                    <Show when={row.turn_count != null}>
+                      <span class="mobile-tour">
+                        <Show when={row.max_turns} fallback={plural(row.turn_count ?? 0, 'tour')}>
+                          Tour {row.turn_count}/{row.max_turns}
+                        </Show>
+                        {' · '}
+                      </span>
+                    </Show>
+                    <span title={exactDuration(row.seconds_running + elapsed())}>{duration(row.seconds_running + elapsed())}</span>
+                    {' · '}
+                    <span title={exactTokens(row.tokens?.input_tokens)}>{formatTokens(row.tokens?.input_tokens)} in</span>
+                    {' / '}
+                    <span title={exactTokens(row.tokens?.output_tokens)}>{formatTokens(row.tokens?.output_tokens)} out</span>
+                    <Show when={row.review?.pull_url}>
+                      <a class="mobile-pr" href={row.review.pull_url}>{' · '}PR {pullNumber(row.review.pull_url) || '↗'}</a>
+                    </Show>
+                  </p>
+                </div>
                 <CurrentActivity step={row.current_activity} now={props.now} />
                 <ResumeStatus row={row} now={props.now} />
-                <Show when={row.last_event}>
+                <Show when={row.last_event && !row.current_activity}>
                   <p class="metadata">{labels[row.last_event.event] ?? row.last_event.event}</p>
                 </Show>
               </article>
@@ -255,16 +330,10 @@ export function SnapshotView(props) {
                           </span>
                         </td>
                         <td class="col-status">
-                          <Show when={row.last_result} fallback={<span>Aucun résultat enregistré.</span>}>
-                            {(result) => <ResultStatus result={result()} now={props.now} />}
-                          </Show>
-                          <CiStatus review={row.review} now={props.now} showLink />
+                          <ResultStatus result={row.last_result} compact ci={row.review?.ci} />
                         </td>
                         <td class="col-agent mono">
-                          {row.agent_kind ?? '—'}
-                          <Show when={row.seconds_running != null}>
-                            {' · '}<span title={exactDuration(row.seconds_running)}>{duration(row.seconds_running)}</span>
-                          </Show>
+                          <ResultAgent attempt={row.last_attempt ?? row} />
                         </td>
                         <td class="col-action"><DetailButton row={row} selected={props.selected} onSelect={props.onSelect} /></td>
                       </tr>
@@ -275,7 +344,7 @@ export function SnapshotView(props) {
             </div>
           </Show>
           <p class="table-foot">
-            {pageRows().length} tickets affichés / {props.snapshot.issues.length} conservés
+            Affichage {results().length ? page() * pageSize() + 1 : 0}–{page() * pageSize() + pageRows().length} sur {results().length} tickets
           </p>
           <Show when={pageCount() > 1}>
             <div class="pager">
@@ -292,14 +361,17 @@ export function SnapshotView(props) {
 
 function ConnectionPill(props) {
   return (
-    <span class="connection" data-connection={props.connection} role="status">
+    <span class="connection" data-connection={props.connection} role="status" aria-live="polite">
       <span class="connection-dot" aria-hidden="true" />
-      {connectionLabels[props.connection] ?? props.connection}
+      <Show when={props.connection === 'live'} fallback={connectionLabels[props.connection] ?? props.connection}>
+        <span><span class="desktop-only">SSE </span>LIVE</span>
+      </Show>
     </span>
   );
 }
 
 function OperatorControls(props) {
+  const [expanded, setExpanded] = createSignal(false);
   const [refreshState, setRefreshState] = createSignal({ status: 'idle', message: null });
   const [drainArmed, setDrainArmed] = createSignal(false);
   const [drainState, setDrainState] = createSignal({ status: 'idle', message: null });
@@ -324,40 +396,45 @@ function OperatorControls(props) {
   }
 
   return (
-    <div class="operator-controls">
-      <Show when={props.refresh}>
-        <button type="button" class="button" aria-busy={refreshState().status === 'pending' ? 'true' : undefined} onClick={() => { void refresh(); }}>
-          Rafraîchir
-        </button>
-      </Show>
-      <button
-        type="button"
-        class="button button-primary"
-        aria-busy={drainState().status === 'pending' ? 'true' : undefined}
-        disabled={draining() || drainState().status === 'pending'}
-        onClick={() => { void drain(); }}
-      >
-        {drainArmed() ? 'Confirmer le drain' : props.drainLabel}
+    <>
+      <button type="button" class="operator-toggle" aria-label="Actions du workflow" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
+        ⋯
       </button>
-      <Show when={draining()}>
-        <span class="pill" data-tone="warning" role="status">Drain en cours</span>
-      </Show>
-      <Show when={refreshState().message}>
-        <p class="operator-feedback" role="status" aria-live="polite" data-tone={refreshState().status === 'error' ? 'failure' : 'info'}>
-          {refreshState().message}
-        </p>
-      </Show>
-      <Show when={drainState().message}>
-        <p
-          class="operator-feedback"
-          role={drainState().status === 'error' ? 'alert' : 'status'}
-          aria-live="polite"
-          data-tone={drainState().status === 'error' ? 'failure' : 'info'}
+      <div class="operator-controls" data-expanded={expanded()}>
+        <Show when={props.refresh}>
+          <button type="button" class="button" aria-busy={refreshState().status === 'pending' ? 'true' : undefined} onClick={() => { void refresh(); }}>
+            Rafraîchir
+          </button>
+        </Show>
+        <button
+          type="button"
+          class="button button-primary"
+          aria-busy={drainState().status === 'pending' ? 'true' : undefined}
+          disabled={draining() || drainState().status === 'pending'}
+          onClick={() => { void drain(); }}
         >
-          {drainState().message}
-        </p>
-      </Show>
-    </div>
+          {drainArmed() ? 'Confirmer le drain' : props.drainLabel}
+        </button>
+        <Show when={draining()}>
+          <span class="pill" data-tone="warning" role="status">Drain en cours</span>
+        </Show>
+        <Show when={refreshState().message}>
+          <p class="operator-feedback" role="status" aria-live="polite" data-tone={refreshState().status === 'error' ? 'failure' : 'info'}>
+            {refreshState().message}
+          </p>
+        </Show>
+        <Show when={drainState().message}>
+          <p
+            class="operator-feedback"
+            role={drainState().status === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            data-tone={drainState().status === 'error' ? 'failure' : 'info'}
+          >
+            {drainState().message}
+          </p>
+        </Show>
+      </div>
+    </>
   );
 }
 
@@ -488,7 +565,7 @@ export default function App() {
     });
   });
 
-  const context = () => state.snapshot?.workflow?.tracker || 'Workflow';
+  const context = () => trackerContext(state.snapshot?.workflow?.tracker || 'Workflow');
   const hubSlots = () => {
     const current = catalog();
     if (!current) return null;
@@ -509,8 +586,8 @@ export default function App() {
               </Show>
               <span class="mark" aria-hidden="true">M</span>
               <div>
-                <h1>{'MELOETTA // OPS'}</h1>
-                <p class="context">{context()}</p>
+                <h1>MELOETTA<span class="desktop-only">{' // OPS'}</span></h1>
+                <p class="context">{context().repository}<span class="desktop-only"> [{context().tracker}]</span></p>
               </div>
             </div>
             <div class="topbar-actions">
@@ -540,30 +617,34 @@ export default function App() {
           </main>
         </Show>
       }>
-        <header class="topbar">
-          <div class="brand">
-            <span class="mark" aria-hidden="true">M</span>
-            <div>
-              <h1>{'MELOETTA // INSTANCE'}</h1>
-              <p class="context">{catalogTotals(catalog()).loaded} workflows chargés</p>
+        <div class="hub-shell">
+          <header class="topbar">
+            <div class="brand">
+              <span class="mark" aria-hidden="true">M</span>
+              <div>
+                <h1>{'MELOETTA // INSTANCE'}</h1>
+                <p class="context">{catalogTotals(catalog()).loaded} workflows chargés · {globalThis.location?.host}</p>
+              </div>
             </div>
-          </div>
-          <div class="topbar-actions">
-            <Show when={hubSlots()}>
-              {(slots) => <span class="pill">SLOTS INSTANCE {slots().used} / {slots().configured}</span>}
-            </Show>
-            <ConnectionPill connection={connection()} />
-            <OperatorControls drainLabel="Drainer l'instance" drainPath="/workflows/1/api/v1/drain" draining={catalog()?.draining} />
-          </div>
-        </header>
-        <main class="shell-body">
-          <Hub catalog={catalog()} now={now()} receivedAt={receivedAt()} live={connection() === 'live'} />
-        </main>
-        <footer class="instance-footer">
-          <span class="mono">meloetta {catalog().version}</span>
-          <span>{catalog().draining ? 'Drain en cours' : 'Instance active'}</span>
-          <span>{catalogTotals(catalog()).loaded} workflows · {hubSlots()?.used ?? 0}/{hubSlots()?.configured ?? 0} slots</span>
-        </footer>
+            <div class="topbar-actions">
+              <Show when={hubSlots()}>
+                {(slots) => <span class="pill">SLOTS INSTANCE {slots().used} / {slots().configured}</span>}
+              </Show>
+              <ConnectionPill connection={connection()} />
+              <OperatorControls drainLabel="Drainer l'instance" drainPath="/workflows/1/api/v1/drain" draining={catalog()?.draining} />
+            </div>
+          </header>
+          <main class="shell-body">
+            <Hub catalog={catalog()} now={now()} receivedAt={receivedAt()} live={connection() === 'live'} />
+          </main>
+          <footer class="instance-footer">
+            <span class="mono">meloetta {catalog().version} · API locale {globalThis.location?.host}</span>
+            <span>
+              Workspaces isolés : {hubSlots()?.used ?? 0} {(hubSlots()?.used ?? 0) > 1 ? 'copies actives' : 'copie active'}
+              {' · '}Drain : {catalog().draining ? 'en cours' : 'inactif'}
+            </span>
+          </footer>
+        </div>
       </Show>
 
       <dialog

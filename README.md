@@ -779,12 +779,25 @@ sinon `Fichier`, `Message`, `Réflexion` ou `Cycle`), mise à jour en direct via
 SSE. Pour chaque publication suivie, elle indique le dernier état CI observé,
 son horodatage et le lien du run GitHub Actions dès qu’il est disponible.
 
+Les résultats sont triés du plus récent au plus ancien, par pages de sept
+sur ordinateur et de trois sur mobile. Sur mobile, le menu **⋯** regroupe les
+actions. Le champ facultatif `last_attempt` conserve l’agent (`agent_kind`) et
+la durée (`seconds_running`) de la dernière tentative terminée. Les historiques
+antérieurs restent lisibles. Les tentatives actives indiquent aussi la limite
+de tours configurée (`max_turns`).
+
 Les boutons **Rafraîchir** et **Drainer** appellent, sur la même origine,
 `POST /api/v1/refresh` et `POST /api/v1/drain`. Le drain demande une seconde
 confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même
 bundle et `GET /api/v1/workflows` décrit l’instance (rangs, préfixes
 `/workflows/<rang>/`, compteurs, créneaux, tokens et activité assainie, sans
-secret). Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
+secret). Le hub affiche les deux activités en cours les plus récentes par
+workflow (`GH-104 $ commande · GH-107 > outil`) ou, à défaut, la première
+relance disponible. Les tuiles indiquent la prochaine relance, le nombre de CI
+vertes parmi les PR prêtes et un identifiant d’échec définitif lorsque ces
+données sont présentes. Le catalogue ajoute pour cela `next_retry_at`, `ci_ok`
+et `failed_identifier` (nuls s’ils manquent).
+Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
 mode mono-workflow, `/api/v1/workflows` reste une route de ticket et répond
 `404`.
 
@@ -808,6 +821,9 @@ La granularité dépend du flux natif de l’agent. Codex peut fournir le texte 
 (`agy --output-format stream-json`) fournit uniquement le compteur
 `usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
 Antigravity et ajoute le message assemblé à la clôture de l’étape.
+
+Le tiroir affiche les six étapes les plus récentes en premier. Si davantage
+d’étapes sont disponibles, « Afficher tout » déplie l’historique conservé.
 
 Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
 `GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant

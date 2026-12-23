@@ -11,3 +11,10 @@ export function catalogTotals(catalog) {
     seconds: workflows.reduce((sum, item) => sum + (item.tokens?.seconds_running ?? 0), 0),
   };
 }
+
+export function trackerContext(scope) {
+  const project = /^github_project:[^/]+\/(\d+)\/(.+)$/.exec(scope);
+  return project
+    ? { repository: project[2], tracker: `github_project #${project[1]}` }
+    : { repository: scope, tracker: 'github' };
+}
