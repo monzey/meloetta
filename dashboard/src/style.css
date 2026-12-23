@@ -467,6 +467,8 @@ td { background: var(--surface-alt); border: none; }
 .git-add, .git-del { min-width: 4ch; text-align: right; }
 .timeline li { grid-template-columns: 86px minmax(0, 1fr) auto auto; }
 .timeline .status-row { display: contents; }
+.timeline-foot { margin-top: 8px; color: var(--subtle); }
+.timeline-foot span { margin-right: auto; }
 .timeline .activity-summary { grid-column: 2; grid-row: 1; margin: 0; font-size: 12px; }
 .timeline .badge { background: none; padding: 0; font-weight: normal; }
 .timeline [data-status="running"] { border-color: var(--info); }

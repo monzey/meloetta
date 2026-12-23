@@ -1,4 +1,4 @@
-import { For, Show, createMemo } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import Metrics from './Metrics.jsx';
 import { number, plural } from './format.js';
 import { gitFileStatuses } from './labels.js';
@@ -97,6 +97,9 @@ export function createRetryController({
 
 export default function TicketDetail(props) {
   const timeline = createMemo(() => [...(props.detail?.activity ?? [])].reverse());
+  const [expandedTicket, setExpandedTicket] = createSignal(null);
+  const expanded = () => expandedTicket() === props.identifier;
+  const previewSize = 6;
   const ci = () => props.detail?.review?.ci;
   const canRetry = () => isRetryable(props.detail);
   const activeRetryState = () => {
@@ -334,8 +337,8 @@ export default function TicketDetail(props) {
                 when={timeline().length > 0}
                 fallback={<p class="empty-inline">Aucune activité enregistrée.</p>}
               >
-                <ol class="timeline">
-                  <For each={timeline()}>
+                <ol class="timeline" id="activity-steps">
+                  <For each={expanded() ? timeline() : timeline().slice(0, previewSize)}>
                     {(step) => (
                       <li data-kind={step.kind} data-status={step.status ?? ''}>
                         <ActivityHeading step={step} now={props.now} />
@@ -344,6 +347,19 @@ export default function TicketDetail(props) {
                     )}
                   </For>
                 </ol>
+                <div class="pager timeline-foot">
+                  <span>{timeline().length} / 50 étapes en mémoire</span>
+                  <Show when={timeline().length > previewSize}>
+                    <button
+                      type="button"
+                      aria-controls="activity-steps"
+                      aria-expanded={expanded()}
+                      onClick={() => setExpandedTicket(expanded() ? null : props.identifier)}
+                    >
+                      {expanded() ? 'Réduire' : 'Afficher tout →'}
+                    </button>
+                  </Show>
+                </div>
               </Show>
             </section>
           </div>

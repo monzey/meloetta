@@ -6,18 +6,12 @@ import { agents } from './labels.js';
 export { catalogTotals };
 
 function ActivityLine(props) {
-  const text = () => props.text ?? '';
-  const identifier = () => text().match(/^(GH-\d+)/)?.[1];
+  const parts = () => (props.text || 'Aucune activité').split(/\b(GH-\d+)\b/);
   return (
     <p class="activity-line">
-      <Show when={identifier()} fallback={text() || 'Aucune activité'}>
-        {(id) => (
-          <>
-            <span class="ticket-id">{id()}</span>
-            {text().slice(id().length)}
-          </>
-        )}
-      </Show>
+      <For each={parts()}>
+        {(part, index) => index() % 2 ? <span class="ticket-id">{part}</span> : part}
+      </For>
     </p>
   );
 }

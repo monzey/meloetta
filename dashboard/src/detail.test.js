@@ -224,6 +224,16 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     const launchIndex = fullHtml.indexOf('Tentative lancée (Antigravity)');
     assert.ok(toolIndex !== -1 && launchIndex !== -1 && toolIndex < launchIndex);
 
+    const history = Array.from({ length: 7 }, (_, index) => ({
+      kind: 'command', summary: `commande-${index}`, status: 'completed', at,
+    }));
+    const preview = plainHtml(renderToString(() => createComponent(TicketDetail, {
+      identifier: 'GH-40', detail: { ...detail, activity: history }, status: 'ready',
+      snapshot: { generated_at: at, running: [detail.running] }, now: Date.parse(at),
+    })));
+    assert.match(preview, /7 \/ 50.*commande-6.*commande-1.*Afficher tout/s);
+    assert.doesNotMatch(preview, /commande-0/);
+
     // Absent Git copy, detached/empty states
     const emptyHtml = plainHtml(renderToString(() => createComponent(TicketDetail, {
       identifier: 'GH-40',

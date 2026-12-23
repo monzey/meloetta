@@ -816,6 +816,9 @@ La granularité dépend du flux natif de l’agent. Codex peut fournir le texte 
 `usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
 Antigravity et ajoute le message assemblé à la clôture de l’étape.
 
+Le tiroir affiche les six étapes les plus récentes en premier. Si davantage
+d’étapes sont disponibles, « Afficher tout » déplie l’historique conservé.
+
 Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
 `GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
 l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou

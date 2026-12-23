@@ -18,7 +18,7 @@ const catalog = {
       agents: ['antigravity', 'codex', 'claude', 'grok'],
       counts: { running: 1, retrying: 2, ready: 3, failed: 0 },
       tokens: { total_tokens: 1200, seconds_running: 40 },
-      activity: 'GH-9 · $ cargo test',
+      activity: 'GH-9 · $ cargo test · GH-12 > github_publish',
     },
     {
       rank: 2,
@@ -69,6 +69,7 @@ test('renders the workflow selector', async () => {
     assert.match(html, /data-agent="grok">Grok/);
     assert.match(html, /href="\/workflows\/1\/".*Ouvrir →/s);
     assert.match(html, /class="ticket-id">GH-9<\/span> · \$ cargo test/);
+    assert.match(html, /class="ticket-id">GH-12<\/span>/);
     assert.match(html, /class="button" href="\/workflows\/2\/"/);
     assert.match(html, /monzey\/arceus/);
   } finally {
