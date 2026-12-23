@@ -133,6 +133,9 @@ tracker:
 
 github_publish:
   base: main
+  branches:
+    sources: [feature/, hotfix/]
+    targets: [main]
   review:
     status: In Review
     workflow: ci.yml
@@ -920,6 +923,9 @@ workspace:
 github_publish:
   repository: monzey/rotom
   base: main
+  branches:
+    sources: [feature/, hotfix/]
+    targets: [main]
   review:
     label: meloetta
     workflow: nix.yml
@@ -956,7 +962,7 @@ diagnostic dans la réponse JSON. Meloetta effectue le push et les appels
 GitHub côté hôte avec son jeton dédié.
 
 Après les contrôles prescrits par le workflow, l’agent demande `github_publish`
-avec `commit` (le SHA complet de HEAD), `title` et une description Markdown
+avec `source`, `target`, `commit` (le SHA complet de HEAD), `title` et une description Markdown
 `body` qui suit le workflow du dépôt. Ce dépôt utilise le titre
 `GH-<numéro> — <résumé concis>` et son [modèle de PR](.github/PULL_REQUEST_TEMPLATE.md).
 À la création, si `title` est omis, il est dérivé du titre du ticket. À la
@@ -965,8 +971,47 @@ peuvent toujours fournir `summary` et `checks` à la place de `body`.
 
 Le champ `draft: true` crée la PR en brouillon. Une demande explicite déclenche
 le push et l’ouverture ou la réutilisation de la PR dans le dépôt de publication.
-La branche est `meloetta/GH-<numéro>` à dépôt unique. Avec deux dépôts distincts,
-elle inclut le tracker, par exemple `meloetta/tracker/monzey/arceus/GH-12`.
+
+### Branches et déclaration de PR
+
+`base` désigne le départ de la copie. Le workflow ou un skill choisit les
+branches dans le périmètre accordé par l’opérateur. Par exemple, avec
+`branches: {sources: [feature/, hotfix/], targets: [main, develop]}`, créer
+la branche locale avec `git switch -c feature/cart refs/remotes/meloetta/develop`.
+Les cibles sont importées à la création sous `refs/remotes/meloetta/`.
+Un nom de source terminé par `/` autorise un préfixe, sinon il est exact.
+`{issue}` représente le numéro du ticket. Les cibles sont des noms exacts.
+La source doit être distincte des cibles et du départ. Pour GitHub Flow,
+envoyer `source: feature/cart` et `target: main`. En Git Flow, choisir
+`develop` pour la feature et `main` pour `hotfix/cart`.
+
+Un outil externe utilise ses propres accès explicitement configurés. Ne lui
+transmets aucun jeton de l’hôte. Pour déclarer sa PR ouverte dans le dépôt
+configuré, inclure ce bloc dans sa description en adaptant le tracker,
+le numéro et le SHA complet, puis appeler `github_publish` avec uniquement
+`source`, `target`, `commit` (HEAD) et `pull_number` (numéro de PR).
+
+```markdown
+<!-- meloetta:review -->
+Issue: https://github.com/monzey/arceus/issues/12
+
+Commit: `0123456789abcdef0123456789abcdef01234567`
+<!-- /meloetta:review -->
+```
+
+Conserve `workspace.root/.meloetta-publications/` entre redémarrages et
+réserve son écriture au service. Le registre associe tracker et ticket au dépôt,
+aux branches, au SHA et au numéro de PR. Une réservation avant le push protège
+les reprises après perte de réponse. En cas de changement de périmètre, rétablis
+les autorisations initiales pour reprendre une PR. Les forks sont exclus.
+
+Pour migrer, ajoute `branches` et passe les deux noms à chaque publication.
+Garde la cible historique et autorise `"meloetta/GH-{issue}"` ou, pour un
+tracker distinct, `"meloetta/tracker/monzey/arceus/GH-{issue}"` dans les sources
+pendant la reprise. Consulte `github_review_feedback` avant tout nouveau push.
+Sans `branches`, le périmètre par défaut reste limité à cette branche et à
+`base`. Les révisions gardent le même numéro et la même paire de branches.
+
 Le bloc de publication contient le lien complet de l’issue d’origine. Pour
 lier également la fermeture de l’issue à la fusion dans la branche par défaut,
 la description peut employer `Closes monzey/arceus#12`. Le prompt livré utilise
@@ -979,12 +1024,15 @@ conservées. Le résultat donne le lien de la PR ou l’étape en échec.
 La même demande peut être rejouée avec le commit conservé dans la copie, y
 compris quand Antigravity reprend une copie déjà utilisée par Codex.
 
-Le workflow de Meloetta active `github_publish.review` avec le label de
-routage `meloetta` et le fichier de CI `nix.yml` du dépôt de publication.
+Le workflow de Meloetta active `github_publish.review` avec le statut de projet
+`In Review` et le fichier de CI `nix.yml` du dépôt de publication. Les workflows
+de suivi par issue peuvent configurer un label de routage à la place du statut.
+Sans `review`, la publication ou la déclaration termine la tentative sans étape
+de remise supplémentaire.
 GitHub Actions exécute la suite complète sur la PR brouillon, y compris les tests
 qui utilisent un socket local. `github_handoff` vérifie la réussite de la CI pour
-la PR et le SHA publiés, marque la PR prête pour revue, puis retire le label de
-l’issue dans le tracker. Si l’agent termine après une publication vérifiée, Meloetta libère son
+la PR et le SHA publiés, marque la PR prête pour revue, puis applique le statut
+de revue ou retire le label de routage. Si l’agent termine après une publication vérifiée, Meloetta libère son
 créneau et prend en charge les contrôles suivants. Il attend au moins 30 secondes
 entre les vérifications, respecte les délais signalés par GitHub et reprend la
 remise automatiquement après réussite. Un échec définitif déclenche une reprise
@@ -1005,11 +1053,11 @@ du workflow et republier sur la même PR avec `github_publish` puis
 Après la remise, Meloetta continue à vérifier les PR ouvertes et prêtes pour
 revue qui correspondent à une publication et à une copie du workflow. Si une
 évolution de la branche de base introduit un conflit confirmé, il synchronise
-la base, repasse la même PR en brouillon et rétablit le label de routage.
+la base, repasse la même PR en brouillon et réactive le ticket.
 La résolution reprend dans la copie existante. Le commit de correction doit
 passer la CI avant que la PR soit remise en revue.
 
-Pour demander une révision, écris dans la PR et remets le label sur l'issue.
+Pour demander une révision, écris dans la PR et réactive le ticket dans le tracker.
 Le prochain cycle éligible reprend la même copie, même après un redémarrage.
 `github_review_feedback` y fournit les revues, les commentaires et les fils
 non résolus. La permission `actions: read` permet aussi de lire jusqu’à trois

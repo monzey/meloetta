@@ -390,6 +390,7 @@ fn configure_with_credentials(
             &tracker_token,
         )?
         .with_tracker_repository(repository)?
+        .with_policy(publication.branches.clone(), &config.workspace.root)?
         .with_log_secrets(extra_secrets);
         if let Some(review) = &publication.review {
             publisher = publisher.with_review(review.clone());

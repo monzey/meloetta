@@ -109,10 +109,9 @@ a échoué.
 
 Les opérations sont attachées à la tentative et à sa configuration effective.
 Le contexte interne fournit le ticket et sa copie. Les arguments ne permettent
-de choisir ni le dépôt, ni le numéro d’issue, ni les branches. Meloetta limite
-la publication au dépôt du tracker, à sa branche de base configurée et à
-`meloetta/GH-<number>` dans ce même dépôt. Les branches `meloetta` et
-`meloetta/*` sont réservées, quelle que soit la casse.
+de choisir ni le dépôt ni le numéro d’issue. Le workflow autorise les branches
+via `github_publish.branches` dans le dépôt de publication, éventuellement
+distinct du tracker. Voir [configuration et migration](../README.md#branches-et-déclaration-de-pr).
 
 `github_publish` est exposé si le bloc homonyme définit `base`. Les deux autres
 outils requièrent aussi `github_publish.review` avec un `label` de routage et
@@ -126,7 +125,8 @@ est effectué par le service et requiert aussi `Issues: Read and write`.
 
 | Outil | Objet JSON d’entrée | Effets et texte renvoyé en cas de succès |
 | --- | --- | --- |
-| `github_publish` | `commit` requis, SHA hexadécimal minuscule de 40 caractères, égal au HEAD local. `title` facultatif, non blanc, sur une ligne, au plus 200 caractères. `body` Markdown non blanc de 8 000 caractères maximum, ou `summary` et `checks` ensemble, chacun non blanc et limité à 4 000 caractères. `draft` booléen facultatif, défaut `false`. | Pousse le commit sans force sur la branche du ticket, ouvre ou actualise la PR et renvoie son URL. Une nouvelle PR est en brouillon si `draft: true` ou si le mode revue est actif. Le titre omis est dérivé du ticket à la création et conservé sur une PR existante. |
+| `github_publish` | `source` et `target` sont les noms courts des branches. `commit` requis, SHA hexadécimal minuscule de 40 caractères, égal au HEAD local. `title` facultatif, non blanc, sur une ligne, au plus 200 caractères. `body` Markdown non blanc de 8 000 caractères maximum, ou `summary` et `checks` ensemble, chacun non blanc et limité à 4 000 caractères. `draft` booléen facultatif, défaut `false`. | Pousse le commit sans force sur la branche du ticket, ouvre ou actualise la PR et renvoie son URL. Une nouvelle PR est en brouillon si `draft: true` ou si le mode revue est actif. Le titre omis est dérivé du ticket à la création et conservé sur une PR existante. |
+| `github_publish` (déclaration) | `source`, `target`, `commit`, `pull_number` entier positif. | Vérifie la PR ouverte, les deux dépôts de branche, le ticket et le SHA via GitHub. Enregistre son identité et renvoie son URL sans écriture sur GitHub. |
 | `github_review_feedback` | Objet vide `{}`. | Lecture seule sur GitHub. Renvoie le texte d’un objet JSON avec `pull_request: null` pour une première publication. Sinon `pull_request` (URL), `commit`, `publication_verified` (SHA cohérent avec le bloc de publication), `draft`, `reviews` (revues soumises), `comments`, `threads` (fils non résolus) et `ci` (état, URL du run et, si disponibles, diagnostics des jobs en échec). |
 | `github_handoff` | `{"commit": "<sha>"}`. Mêmes contraintes de SHA et de HEAD que pour la publication. | Vérifie la publication de ce SHA, l’état de fusion et la réussite du workflow de CI configuré pour cette PR et ce SHA. Marque le brouillon prêt pour revue, retire le label de routage de l’issue ouverte et renvoie l’URL. L’issue reste ouverte. |
 

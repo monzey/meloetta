@@ -94,6 +94,8 @@ impl Api for FakeGitHub {
                 ("GET", "/repos/test/project") => json!({
                     "full_name": if state.wrong_repository { "other/project" } else { "test/project" }
                 }),
+                ("GET", "/repos/test/project/branches/develop") => json!({"name":"develop"}),
+                ("GET", "/repos/test/project/branches/main") => json!({"name":"main"}),
                 ("GET", "/repos/test/project/branches/release%2Fstable") => json!({
                     "name": if state.wrong_base { "main" } else { "release/stable" }
                 }),
@@ -284,9 +286,12 @@ impl Api for FakeGitHub {
                     }
                     assert!(state.pull.is_none(), "duplicate pull request");
                     let payload = payload.unwrap();
-                    assert_eq!(payload["base"], "release/stable");
+                    assert!(matches!(
+                        payload["base"].as_str(),
+                        Some("release/stable" | "main" | "develop")
+                    ));
                     assert_eq!(payload["head"], self.branch);
-                    let mut pull = pull("release/stable");
+                    let mut pull = pull(payload["base"].as_str().unwrap());
                     pull["head"]["ref"] = payload["head"].clone();
                     pull["title"] = payload["title"].clone();
                     pull["body"] = payload["body"].clone();
@@ -3354,15 +3359,23 @@ async fn project_report_blocked_moves_status_and_posts_optional_comment() {
 
 #[tokio::test]
 async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
-    let fixture = Fixture::new();
-    let mut publisher = fake_publisher(&fixture.github, true);
+    let fixture = Fixture::for_tracker("test/project", "feature/cart");
+    let mut publisher = fake_publisher(&fixture.github, true)
+        .with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["feature/".into()],
+                targets: vec!["develop".into()],
+            },
+            fixture.temp.path(),
+        )
+        .unwrap();
     publisher.review.as_mut().unwrap().automatic = Some(crate::workflow::AutomaticReviewSettings {
         agent: crate::workflow::AgentKind::Codex,
         instructions: "audit".into(),
         max_rounds: 2.try_into().unwrap(),
     });
     let ticket = review_ticket(true);
-    let args = json!({"commit":fixture.commit,"summary":"Review","checks":"OK"});
+    let args = json!({"commit":fixture.commit,"source":"feature/cart","target":"develop","summary":"Review","checks":"OK"});
     let target = publisher
         .publish(&ticket, &fixture.cwd, &args)
         .await
@@ -3429,4 +3442,154 @@ async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
     let state = fixture.github.state.lock().unwrap();
     assert_eq!(state.ready_mutations, 0);
     assert!(state.label);
+}
+
+#[tokio::test]
+async fn agent_branch_survives_restart_and_can_be_registered_without_writes() {
+    let f = Fixture::for_tracker("other/issues", "feature/cart");
+    let policy = crate::workflow::BranchPolicy {
+        sources: vec!["feature/".into(), "hotfix/".into()],
+        targets: vec!["main".into(), "develop".into(), "release/stable".into()],
+    };
+    let publisher = || {
+        fake_publisher(&f.github, true)
+            .with_policy(policy.clone(), f.temp.path())
+            .unwrap()
+    };
+    let ticket = review_ticket(true);
+    for (source, target) in [
+        ("feature/cart", "main"),
+        ("feature/cart", "develop"),
+        ("hotfix/cart", "main"),
+    ] {
+        let flow = Fixture::for_tracker("test/project", source);
+        let host = fake_publisher(&flow.github, true)
+            .with_policy(policy.clone(), flow.temp.path())
+            .unwrap();
+        let args = json!({"source":source,"target":target,"commit":flow.commit,"body":"delivery"});
+        host.publish(&ticket, &flow.cwd, &args).await.unwrap();
+        assert_eq!(host.resume(12).unwrap().base, target);
+        assert_eq!(
+            flow.github.state.lock().unwrap().pull.as_ref().unwrap()["base"]["ref"],
+            target
+        );
+    }
+    for (source, target) in [
+        ("main", "develop"),
+        ("feature/../main", "main"),
+        ("feature/cart", "private"),
+    ] {
+        assert!(publisher().select(12, source, target).is_err());
+    }
+    let mut args =
+        json!({"commit":f.commit,"source":"feature/cart","target":"release/stable","body":"Cart"});
+    let target = publisher().publish(&ticket, &f.cwd, &args).await.unwrap();
+    assert_eq!(publisher().resume(12).unwrap().branch(12), "feature/cart");
+    args.as_object_mut().unwrap().remove("body");
+    args["pull_number"] = json!(27);
+    let external = tempfile::tempdir().unwrap();
+    let other = fake_publisher(&f.github, true)
+        .with_policy(policy.clone(), external.path())
+        .unwrap();
+    let original = f.github.state.lock().unwrap().pull.clone().unwrap();
+    for field in [
+        "/body",
+        "/head/repo/full_name",
+        "/base/repo/full_name",
+        "/state",
+        "/number",
+    ] {
+        let mut invalid = original.clone();
+        *invalid.pointer_mut(field).unwrap() = json!("foreign");
+        f.github.state.lock().unwrap().pull = Some(invalid);
+        assert!(other.publish(&ticket, &f.cwd, &args).await.is_err());
+        assert!(other.resume(12).unwrap().binding.is_none());
+    }
+    f.github.state.lock().unwrap().pull = Some(original);
+    f.github.state.lock().unwrap().wrong_head_on = Some(Method::GET);
+    assert!(other.publish(&ticket, &f.cwd, &args).await.is_err());
+    f.github.state.lock().unwrap().wrong_head_on = None;
+    assert_eq!(
+        other.publish(&ticket, &f.cwd, &args).await.unwrap().number,
+        target.number
+    );
+    let restarted = fake_publisher(&f.github, true)
+        .with_policy(policy, external.path())
+        .unwrap();
+    let feedback: Value = serde_json::from_str(
+        &restarted
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(feedback["source"], "feature/cart");
+    assert_eq!(feedback["publication_verified"], true);
+    assert!(matches!(
+        restarted
+            .follow_review(&ticket, &f.cwd, &target)
+            .await
+            .outcome,
+        ReviewOutcome::Waiting
+    ));
+    args["target"] = json!("main");
+    assert!(other.publish(&ticket, &f.cwd, &args).await.is_err());
+    let state = f.github.state.lock().unwrap();
+    assert_eq!((state.create_attempts, state.update_attempts), (1, 0));
+}
+
+#[tokio::test]
+async fn workspace_start_and_available_targets_are_independent() {
+    let f = Fixture::new();
+    let remote = f.github.remote.to_str().unwrap();
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/release/stable"],
+    );
+    let develop = commit_fixture(&f.cwd, "develop changes");
+    git_fixture(&f.cwd, &["push", "-q", remote, "HEAD:refs/heads/develop"]);
+    let host = fake_publisher(&f.github, false)
+        .with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["feature/".into()],
+                targets: vec!["develop".into()],
+            },
+            f.temp.path(),
+        )
+        .unwrap();
+    host.sync(&f.cwd).await.unwrap();
+    assert_eq!(git_ref(&f.cwd, "HEAD"), Some(f.commit));
+    assert_eq!(
+        git_ref(&f.cwd, "refs/remotes/meloetta/develop"),
+        Some(develop)
+    );
+}
+
+#[tokio::test]
+async fn migrate_existing_pull_then_reject_unrelated_branch_and_corrupt_state() {
+    let f = Fixture::new();
+    let ticket = review_ticket(true);
+    let args = json!({"commit":f.commit,"body":"existing"});
+    fake_publisher(&f.github, true)
+        .publish(&ticket, &f.cwd, &args)
+        .await
+        .unwrap();
+    let host = fake_publisher(&f.github, true)
+        .with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["meloetta/GH-{issue}".into(), "feature/".into()],
+                targets: vec!["release/stable".into()],
+            },
+            f.temp.path(),
+        )
+        .unwrap();
+    let other =
+        json!({"commit":f.commit,"source":"feature/new","target":"release/stable","body":"other"});
+    assert!(host.publish(&ticket, &f.cwd, &other).await.is_err());
+    host.feedback(&ticket, &json!({}), |_| {}).await.unwrap();
+    assert_eq!(host.resume(12).unwrap().binding.unwrap().number, Some(27));
+    assert!(host.publish(&ticket, &f.cwd, &other).await.is_err());
+    std::fs::write(host.registry.as_ref().unwrap().join("12.json"), "invalid").unwrap();
+    assert!(host.feedback(&ticket, &json!({}), |_| {}).await.is_err());
+    assert_eq!(f.github.state.lock().unwrap().create_attempts, 1);
 }

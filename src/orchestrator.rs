@@ -1455,7 +1455,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 "\n\nLa CI a échoué pour le SHA {commit}. Run GitHub Actions : {run_url}. Reproduis les vérifications disponibles et corrige la cause avant de publier ou de demander la remise en revue."
             )),
             Some(ReviewRecovery::MergeConflict { base_ref }) => prompt.push_str(&format!(
-                "\n\nLa PR est en conflit avec sa branche de base. Si la fusion reste à faire, fusionne la référence locale `{base_ref}` dans cette copie avec `git merge`, sans rebase. Résous les conflits en préservant les évolutions des deux côtés et termine le commit de fusion pour permettre un push en fast-forward. Exécute les vérifications du workflow, puis republie sur la même PR avec github_publish et appelle github_handoff."
+                "\n\nLa PR est en conflit avec sa branche de base. La référence locale `{base_ref}` contient la cible observée. Résous le conflit selon la stratégie du workflow en préservant les évolutions des deux côtés. Exécute les vérifications du workflow et reprends la publication sur la même PR."
             )),
             None => {}
         }
