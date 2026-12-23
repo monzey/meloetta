@@ -4,4 +4,4 @@ yanked = "deny"
 ignore = []
 
 [output]
-feature_depth = 1
+feature-depth = 1
