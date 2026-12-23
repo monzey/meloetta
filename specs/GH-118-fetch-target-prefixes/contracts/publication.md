@@ -1,0 +1,5 @@
+`github_publish({"target":"feat-dashboard"})` renvoie `refs/remotes/meloetta/feat-dashboard` sans réservation, push ni PR.
+
+Une règle de `sources` ou de `targets` est un nom exact ou un préfixe non vide terminé par une seule étoile. Le nom concret est plus long que le préfixe et la casse compte. Une source terminée par `/` reste un préfixe historique. `{issue}` est le numéro du ticket. `github_publish.branches requires valid sources and targets` refuse une liste vide, une étoile seule, une étoile interne ou un nom de référence invalide.
+
+`request:` refuse une cible invalide, hors règle, ou différente de l’association déjà enregistrée, ainsi qu’une source qui correspond à une cible sans tenir compte de la casse. `destination:` ou `fetch_base:` refuse une branche absente avant le push et la création de PR. `fetch_base:` signale aussi un historique distant qui ne contient plus le commit observé. La publication (`source`, `target`, `commit`, et `body` ou `summary` avec `checks`) et la déclaration (`source`, `target`, `commit`, `pull_number`) restent disponibles. La publication rafraîchit la cible exacte. La reprise conserve cette cible et la même PR.

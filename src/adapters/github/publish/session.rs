@@ -71,6 +71,20 @@ impl PublicationSession {
             }
         }
         match tool {
+            TOOL_NAME
+                if args
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("target")) =>
+            {
+                emit_tool(ActivityStatus::Running);
+                let result = publisher.prepare_target(&run.ticket, &run.cwd, args).await;
+                emit_tool(if result.is_ok() {
+                    ActivityStatus::Completed
+                } else {
+                    ActivityStatus::Failed
+                });
+                result
+            }
             TOOL_NAME => {
                 emit_tool(ActivityStatus::Running);
                 self.publication_requested = true;
