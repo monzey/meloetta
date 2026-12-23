@@ -1,0 +1,1 @@
+github_publish.head_repository accepte owner/repo. MELOETTA_GITHUB_HEAD_TOKEN est réservé à l’hôte. Les outils agent restent inchangés. Créer sur la cible avec owner:branch et head_repo pour une même organisation.

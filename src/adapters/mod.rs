@@ -20,7 +20,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-pub(crate) const HOST_ONLY_ENV: [&str; 1] = [github::publish::TOKEN_ENV];
+pub(crate) const HOST_ONLY_ENV: [&str; 2] =
+    [github::publish::TOKEN_ENV, github::publish::HEAD_TOKEN_ENV];
 
 pub enum WorkflowTracker {
     GitHub(github::GitHub),

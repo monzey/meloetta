@@ -8,7 +8,7 @@ use meloetta::{
         github::{
             GitHub,
             project::GitHubProject,
-            publish::{Publisher, TOKEN_ENV},
+            publish::{HEAD_TOKEN_ENV, Publisher, TOKEN_ENV},
         },
         grok::Grok,
         ntfy::NtfyNotifier,
@@ -383,12 +383,27 @@ fn configure_with_credentials(
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| "GitHub publication credential is missing")?;
         secrets.push(token.clone());
+        let head = publication.head_repository(repository);
+        let head_token = if head.eq_ignore_ascii_case(publication.repository(repository)) {
+            None
+        } else {
+            match std::env::var(HEAD_TOKEN_ENV) {
+                Ok(value) => {
+                    secrets.push(value.clone());
+                    extra_secrets.push(value.clone());
+                    Some(value)
+                }
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return Err("invalid GitHub head credential".into()),
+            }
+        };
         let mut publisher = Publisher::new(
             publication.repository(repository),
             &publication.base,
             token,
             &tracker_token,
         )?
+        .with_head_repository(head, head_token)?
         .with_tracker_repository(repository)?
         .with_policy(publication.branches.clone(), &config.workspace.root)?
         .with_log_secrets(extra_secrets);

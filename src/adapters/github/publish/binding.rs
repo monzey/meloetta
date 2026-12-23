@@ -6,6 +6,9 @@ use std::{fs, path::Path};
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Binding {
     repository: String,
+    // Absent on historical single-repository associations: the head is the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_repository: Option<String>,
     source: String,
     target: String,
     // Reserve the branch before pushing, including when GitHub loses the POST reply.
@@ -142,7 +145,12 @@ impl Publisher {
         };
         let binding: Binding =
             serde_json::from_slice(&bytes).map_err(|_| "invalid publication registry")?;
+        let head = binding
+            .head_repository
+            .as_deref()
+            .unwrap_or(&binding.repository);
         if !binding.repository.eq_ignore_ascii_case(&self.repository)
+            || !head.eq_ignore_ascii_case(self.head_name())
             || !valid_sha(&binding.commit)
             || binding.number == Some(0)
         {
@@ -159,6 +167,7 @@ impl Publisher {
         };
         let binding = Binding {
             repository: self.repository.clone(),
+            head_repository: self.fork.as_ref().map(|fork| fork.repository.clone()),
             source: self.branch(issue),
             target: self.base.clone(),
             number,

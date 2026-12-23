@@ -26,10 +26,9 @@ fn publication_repository_defaults_to_the_tracker_or_accepts_a_separate_reposito
         let settings = workflow.settings;
         let tracker = settings.tracker.issue_repository();
         assert_eq!(tracker, "test/project");
-        assert_eq!(
-            settings.github_publish.unwrap().repository(tracker),
-            expected
-        );
+        let publication = settings.github_publish.unwrap();
+        assert_eq!(publication.repository(tracker), expected);
+        assert_eq!(publication.head_repository(tracker), expected);
         assert_eq!(settings.workspace.source.to_str(), Some("/tmp/source"));
     }
 
@@ -43,17 +42,55 @@ fn publication_repository_defaults_to_the_tracker_or_accepts_a_separate_reposito
         "https://github.com/test/rotom",
         "'test/ro tom'",
     ] {
-        let config = config.replace(
+        let with_repository = config.replace(
             "  base: main",
             &format!("  base: main\n  repository: {invalid}"),
         );
+        let with_head = config.replace(
+            "  base: main",
+            &format!("  base: main\n  head_repository: {invalid}"),
+        );
         assert!(
-            Workflow::parse(&config)
+            Workflow::parse(&with_head)
                 .err()
                 .unwrap()
-                .contains("github_publish.repository")
+                .contains("github_publish.head_repository"),
+            "{invalid}"
+        );
+        assert!(
+            Workflow::parse(&with_repository)
+                .err()
+                .unwrap()
+                .contains("github_publish.repository"),
+            "{invalid}"
         );
     }
+}
+
+#[test]
+fn head_repository_is_optional_and_changes_the_review_target() {
+    let config = CONFIG.replace(
+        "workspace:",
+        "github_publish:\n  repository: org/app\n  head_repository: monzey/app\n  base: main\nworkspace:",
+    );
+    let workflow = Workflow::parse(&config).unwrap();
+    let tracker = workflow.settings.tracker.issue_repository();
+    let publication = workflow.settings.github_publish.unwrap();
+    assert_eq!(publication.repository(tracker), "org/app");
+    assert_eq!(publication.head_repository(tracker), "monzey/app");
+
+    let without = CONFIG.replace(
+        "workspace:",
+        "github_publish:\n  repository: org/app\n  base: main\nworkspace:",
+    );
+    let without = Workflow::parse(&without)
+        .unwrap()
+        .settings
+        .github_publish
+        .unwrap();
+    assert_eq!(without.head_repository(tracker), "org/app");
+    assert!(without.same_review_target(&without, tracker));
+    assert!(!publication.same_review_target(&without, tracker));
 }
 
 #[test]

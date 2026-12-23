@@ -944,6 +944,46 @@ Si les deux rôles utilisent le même dépôt, cumule ces droits sur ce dépôt.
 Pour les jetons à permissions granulaires, GitHub détaille les droits de
 chaque opération. [Documentation GitHub](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
+### Publier depuis un fork
+
+`github_publish.repository` reste le dépôt cible de la PR. `head_repository`,
+facultatif et de la forme `owner/repo`, désigne le dépôt qui reçoit la branche
+source. S’il est omis, la tête est le dépôt cible et le parcours reste celui
+d’un seul dépôt.
+
+```yaml
+github_publish:
+  repository: organisation/application
+  head_repository: monzey/application
+  base: main
+  branches:
+    sources: ["task-{issue}"]
+    targets: [main]
+```
+
+Les deux dépôts doivent appartenir au périmètre configuré et au même réseau de
+forks. Meloetta compare les identifiants de la racine source, pas seulement les
+noms. La récupération de la base et des branches cibles reste sur le dépôt
+cible. Le push de la branche source va uniquement vers le dépôt de tête. La PR
+est ouverte sur la cible avec la tête `owner:branch`. Lorsque les deux dépôts
+ont le même propriétaire, la création envoie aussi `head_repo` avec le nom du
+dépôt de tête, comme l’exige l’API GitHub.
+
+Un jeton fine-grained ne couvre qu’un propriétaire. `MELOETTA_GITHUB_PUBLISH_TOKEN`
+sert aux opérations de PR, à la lecture de la base et au suivi de CI sur la
+cible. `MELOETTA_GITHUB_HEAD_TOKEN`, facultatif, sert au push sur le fork
+lorsqu’il appartient à un autre propriétaire. S’il est absent, le jeton de
+publication est réutilisé. Les deux restent côté hôte et ne sont pas transmis
+à l’agent. Droits minimaux : `Contents: Read and write` sur le fork ;
+`Contents: Read` et `Pull requests: Read and write` sur la cible ; `Actions: Read`
+sur la cible si la CI est suivie, avec les droits de tracker déjà décrits.
+
+GitHub n’injecte pas les secrets du dépôt cible dans un workflow déclenché par
+une PR de fork. Actions peut être désactivé sur le fork, et un mainteneur doit
+souvent approuver le premier workflow. Le diagnostic de CI signale ces limites.
+Meloetta n’élargit pas les jetons et ne bascule pas le workflow vers
+`pull_request_target`. [Workflows des dépôts forkés](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflows-in-forked-repositories)
+
 Avec `github_publish` actif, Meloetta clone `workspace.source` puis initialise
 chaque nouvelle copie au dernier commit de `github_publish.base` dans le dépôt
 de publication, avant les hooks de création et de préparation. La récupération utilise le
@@ -1034,12 +1074,13 @@ Commit: `0123456789abcdef0123456789abcdef01234567`
 ```
 
 Conserve `workspace.root/.meloetta-publications/` entre redémarrages et
-réserve son écriture au service. Le registre associe tracker et ticket au dépôt,
-aux branches réellement choisies, au SHA et au numéro de PR. Une réservation
-avant le push protège les reprises après perte de réponse. Une reprise conserve
-cette cible et cette PR : un autre nom de cible est refusé. En cas de changement
-de périmètre, rétablis les autorisations initiales pour reprendre une PR. Les
-forks sont exclus.
+réserve son écriture au service. Le registre associe tracker et ticket au dépôt
+cible, au dépôt de tête lorsqu’il diffère, aux branches réellement choisies, au
+SHA et au numéro de PR. Une association historique sans dépôt de tête reste
+lisible : la tête est alors le dépôt cible. Une réservation avant le push protège
+les reprises après perte de réponse. Une reprise conserve cette cible et cette PR :
+un autre nom de cible est refusé. En cas de changement de périmètre, rétablis les
+autorisations initiales pour reprendre une PR.
 
 Pour migrer, ajoute `branches` et passe les deux noms à chaque publication.
 Garde la cible historique et autorise `"meloetta/GH-{issue}"` ou, pour un

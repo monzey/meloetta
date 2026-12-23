@@ -725,6 +725,7 @@ impl Publisher {
                 run["event"] == "pull_request"
                     && run["head_branch"] == branch
                     && run["head_sha"] == commit
+                    && self.matches_head_repository(&run["head_repository"])
                     && run["pull_requests"]
                         .as_array()
                         .is_some_and(|pulls| pulls.iter().any(|pull| pull["number"] == number))
@@ -774,10 +775,12 @@ impl Publisher {
                 observed_at,
                 run_url: None,
             });
-            return Err((
-                ReviewOutcome::Waiting,
-                "ci: no run for this pull request and commit yet".into(),
-            ));
+            let mut message = "ci: no run for this pull request and commit yet".to_owned();
+            if let Some(limit) = self.fork_ci_limit() {
+                message.push(' ');
+                message.push_str(limit);
+            }
+            return Err((ReviewOutcome::Waiting, message));
         };
         let run_url = self.ci_run_url(id);
         let result = match status {
@@ -900,11 +903,12 @@ impl Publisher {
             && pull["state"] == "OPEN"
             && pull["headRefName"] == branch
             && pull["baseRefName"] == self.base
-            && ["repository", "headRepository"].into_iter().all(|field| {
-                pull[field]["nameWithOwner"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&self.repository))
-            })
+            && pull["repository"]["nameWithOwner"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.repository))
+            && pull["headRepository"]["nameWithOwner"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(self.head_name()))
     }
 
     pub async fn feedback(
@@ -981,7 +985,7 @@ impl Publisher {
             threads.push(thread);
         }
         let ci = scope.ci_feedback(&branch, number, commit).await;
-        Ok(json!({
+        let mut feedback = json!({
             "pull_request": pull_url,
             "commit": commit,
             "publication_verified": verified,
@@ -994,8 +998,11 @@ impl Publisher {
             "comments": comments,
             "threads": threads,
             "ci": ci,
-        })
-        .to_string())
+        });
+        if scope.head_name() != scope.repository {
+            feedback["head_repository"] = json!(scope.head_name());
+        }
+        Ok(feedback.to_string())
     }
 
     async fn pull_feedback(

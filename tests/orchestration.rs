@@ -2446,6 +2446,7 @@ async fn local_changes_wait_for_an_agent_that_can_publish() {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.agent.fallback = vec![AgentKind::Antigravity];
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -2540,6 +2541,7 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
     workflow.settings.agent.kind = AgentKind::Antigravity;
     workflow.settings.agent.fallback = vec![AgentKind::Codex];
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -4562,6 +4564,7 @@ async fn queue_review_before_restart(
 ) -> (Fixture, meloetta::workflow::GitHubPublishSettings) {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     let publication = meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: repository.map(str::to_owned),
         base: "main".into(),
@@ -5062,6 +5065,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     // 1. Without github_publish.blocked, permanent failure does not invoke report_blocked.
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5105,6 +5109,7 @@ async fn permanent_failure_reports_blocked_when_enabled_and_skips_when_disabled(
     workflow.settings.agent.kind = AgentKind::Antigravity;
     workflow.settings.agent.max_concurrent_agents = 2;
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5193,6 +5198,7 @@ async fn attempt_diagnostic_is_shared_by_the_log_dashboard_and_blocked_report() 
     workflow.settings.agent.max_consecutive_failures = Some(1);
     workflow.settings.agent.max_concurrent_agents = 3;
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5327,6 +5333,7 @@ async fn blocked_report_api_error_logs_warning_and_keeps_orchestrating() {
     );
     let (_temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     workflow.settings.github_publish = Some(GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5477,6 +5484,7 @@ async fn transient_failures_stop_at_max_consecutive_failures_and_report_blocked(
     workflow.settings.agent.max_consecutive_failures = Some(3);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5631,6 +5639,7 @@ async fn ci_failures_and_mixed_failures_respect_max_consecutive_failures() {
     workflow.settings.agent.max_consecutive_failures = Some(3);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),
@@ -5853,6 +5862,7 @@ async fn consecutive_failures_reset_after_review_ready_and_local_handoff_relaunc
     workflow.settings.agent.max_consecutive_failures = Some(2);
     workflow.settings.agent.max_retry_backoff_ms = 1_000;
     workflow.settings.github_publish = Some(meloetta::workflow::GitHubPublishSettings {
+        head_repository: None,
         branches: None,
         repository: None,
         base: "main".into(),

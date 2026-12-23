@@ -22,6 +22,7 @@ const HEAD_BRANCH: &str = "refs/heads/meloetta/GH-12";
 
 #[derive(Default)]
 struct State {
+    fork_root: Option<u64>,
     requests: usize,
     create_attempts: usize,
     fail_creation: bool,
@@ -89,9 +90,18 @@ impl Api for FakeGitHub {
             } else {
                 path
             };
+            let owner = if state.fork_root.is_some() {
+                "alice"
+            } else {
+                "test"
+            };
+            let repo = format!("{owner}/project");
             let head_ref = format!("refs/heads/{}", self.branch);
             let mut response = match (method.as_str(), path) {
-                ("GET", "/repos/test/project") => json!({
+                ("GET", "/repos/alice/project") => {
+                    json!({"full_name":"alice/project","fork":true,"source":{"id":state.fork_root}})
+                }
+                ("GET", "/repos/test/project") => json!({"id":1,"fork":false,
                     "full_name": if state.wrong_repository { "other/project" } else { "test/project" }
                 }),
                 ("GET", "/repos/test/project/branches/develop") => json!({"name":"develop"}),
@@ -132,7 +142,7 @@ impl Api for FakeGitHub {
                         }
                         return Ok(json!(pulls));
                     }
-                    assert_eq!(query["head"], format!("test:{}", self.branch));
+                    assert_eq!(query["head"], format!("{owner}:{}", self.branch));
                     let result = json!(state.pull.iter().collect::<Vec<_>>());
                     if let Some(pull) = state.pull_after_lookup.take() {
                         state.pull = Some(pull);
@@ -157,7 +167,7 @@ impl Api for FakeGitHub {
                     let mut scope = json!({
                         "number": 27, "state": "OPEN", "headRefName": self.branch,
                         "baseRefName": base_name, "repository": {"nameWithOwner": "test/project"},
-                        "headRepository": {"nameWithOwner": "test/project"},
+                        "headRepository": {"nameWithOwner": repo},
                         "isDraft": false, "headRefOid": git_ref(&self.remote, &head_ref)
                     });
                     if query.contains("markPullRequestReadyForReview") {
@@ -223,6 +233,9 @@ impl Api for FakeGitHub {
                     if state.ci == Some("unavailable") {
                         return Err("GitHub returned HTTP 503".into());
                     }
+                    if state.ci == Some("absent") {
+                        return Ok(json!({"workflow_runs": []}));
+                    }
                     if std::mem::take(&mut state.change_head_after_ci) {
                         state.wrong_head_on = Some(Method::GET);
                     }
@@ -236,7 +249,7 @@ impl Api for FakeGitHub {
                         }
                     });
                     let current = json!({
-                        "id": 50, "event": "pull_request", "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+                        "head_repository":{"full_name":repo},"id": 50, "event": "pull_request", "status": if conclusion.is_some() { "completed" } else { "in_progress" },
                         "conclusion": conclusion, "head_branch": self.branch,
                         "head_sha": if state.ci == Some("stale") { "0".repeat(40) } else { query["head_sha"].to_string() },
                         "pull_requests": [{"number": if state.ci == Some("other-pr") { 28 } else { 27 }}]
@@ -308,9 +321,15 @@ impl Api for FakeGitHub {
                         git_ref(&self.remote, &format!("refs/heads/{base_name}")).is_some(),
                         "pull request base {base_name} is absent from the publication repository"
                     );
-                    assert_eq!(payload["head"], self.branch);
+                    if state.fork_root.is_some() {
+                        assert_eq!(payload["head"], format!("alice:{}", self.branch));
+                    } else {
+                        assert_eq!(payload["head"], self.branch);
+                    }
+                    assert!(payload.get("head_repo").is_none());
                     let mut pull = pull(base_name);
-                    pull["head"]["ref"] = payload["head"].clone();
+                    pull["head"]["ref"] = json!(self.branch);
+                    pull["head"]["repo"]["full_name"] = json!(repo);
                     pull["title"] = payload["title"].clone();
                     pull["body"] = payload["body"].clone();
                     pull["draft"] = payload["draft"].clone();
@@ -3122,6 +3141,7 @@ impl Api for ProjectPublishApi {
                     "workflow_runs": [{
                         "id": 501,
                         "event": "pull_request",
+                        "head_repository": { "full_name": "test/repo" },
                         "head_branch": "meloetta/GH-2",
                         "head_sha": self.commit,
                         "status": "completed",
@@ -3644,6 +3664,204 @@ async fn migrate_existing_pull_then_reject_unrelated_branch_and_corrupt_state() 
     std::fs::write(host.registry.as_ref().unwrap().join("12.json"), "invalid").unwrap();
     assert!(host.feedback(&ticket, &json!({}), |_| {}).await.is_err());
     assert_eq!(f.github.state.lock().unwrap().create_attempts, 1);
+}
+
+#[tokio::test]
+async fn fork_publication_registration_revision_and_scope() {
+    let f = Fixture::new();
+    let upstream = f.temp.path().join("upstream");
+    git_fixture(&f.cwd, &["init", "--bare", upstream.to_str().unwrap()]);
+    // The target repository must already contain the base. Publication refreshes
+    // it there before pushing the source branch to the fork only.
+    git_fixture(
+        &f.cwd,
+        &[
+            "push",
+            "-q",
+            upstream.to_str().unwrap(),
+            "HEAD:refs/heads/release/stable",
+        ],
+    );
+    let publisher = |root: &Path| {
+        let mut host = fake_publisher(&f.github, true)
+            .with_head_repository("alice/project", Some("fork-token".into()))
+            .unwrap()
+            .with_policy(None, root)
+            .unwrap();
+        host.remote = upstream.to_str().unwrap().into();
+        let fork = host.fork.as_mut().unwrap();
+        fork.remote = f.github.remote.to_str().unwrap().into();
+        fork.api = f.github.clone();
+        host
+    };
+    let ticket = review_ticket(true);
+    let args = json!({"commit":f.commit,"body":"delivery"});
+    let root = f.temp.path();
+    f.github.state.lock().unwrap().fork_root = Some(2);
+    assert!(
+        publisher(root)
+            .publish(&ticket, &f.cwd, &args)
+            .await
+            .is_err()
+    );
+    assert!(git_ref(&f.github.remote, HEAD_BRANCH).is_none());
+    f.github.state.lock().unwrap().fork_root = Some(1);
+    for _ in 0..2 {
+        assert_eq!(
+            publisher(root)
+                .publish(&ticket, &f.cwd, &args)
+                .await
+                .unwrap()
+                .number,
+            27
+        );
+    }
+    assert!(git_ref(&upstream, HEAD_BRANCH).is_none());
+    assert_eq!(f.github.state.lock().unwrap().create_attempts, 1);
+    assert!(
+        fake_publisher(&f.github, true)
+            .with_policy(None, root)
+            .unwrap()
+            .resume(12)
+            .is_err()
+    );
+    let external = tempfile::tempdir().unwrap();
+    let register = json!({"commit":f.commit,"source":f.github.branch,"target":"release/stable","pull_number":27});
+    for (repo, wrong) in [
+        ("other/project", false),
+        ("alice/project", true),
+        ("alice/project", false),
+    ] {
+        {
+            let mut state = f.github.state.lock().unwrap();
+            state.pull.as_mut().unwrap()["head"]["repo"]["full_name"] = json!(repo);
+            state.wrong_head_on = wrong.then_some(Method::GET);
+        }
+        assert_eq!(
+            publisher(external.path())
+                .publish(&ticket, &f.cwd, &register)
+                .await
+                .is_ok(),
+            repo == "alice/project" && !wrong
+        );
+    }
+    let next = commit_fixture(&f.cwd, "revision");
+    publisher(root)
+        .publish(&ticket, &f.cwd, &json!({"commit":next,"body":"revision"}))
+        .await
+        .unwrap();
+    assert_eq!(git_ref(&f.github.remote, HEAD_BRANCH), Some(next.clone()));
+    let feedback: Value = serde_json::from_str(
+        &publisher(root)
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(feedback["commit"], next);
+    assert_eq!(feedback["repository"], "test/project");
+    assert_eq!(feedback["head_repository"], "alice/project");
+    assert_eq!(feedback["publication_verified"], true);
+    assert!(git_ref(&upstream, HEAD_BRANCH).is_none());
+    f.github.state.lock().unwrap().ci = Some("absent");
+    let waiting: Value = serde_json::from_str(
+        &publisher(root)
+            .feedback(&ticket, &json!({}), |_| {})
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(waiting["ci"]["status"], "pending");
+    assert!(waiting["ci"]["run_url"].is_null());
+    let detail = waiting["ci"]["detail"].as_str().unwrap();
+    assert!(detail.contains("approve Actions"));
+    assert!(detail.contains("secrets"));
+    assert!(detail.contains("does not widen permissions"));
+}
+
+#[test]
+fn same_repository_head_is_unqualified_and_same_owner_sets_head_repo() {
+    assert_eq!(
+        pull_head("org/app", "org/app", "meloetta/GH-1"),
+        ("meloetta/GH-1".into(), None)
+    );
+    assert_eq!(
+        pull_head("org/app", "monzey/app", "task-1"),
+        ("monzey:task-1".into(), None)
+    );
+    assert_eq!(
+        pull_head("org/app", "org/fork", "task-1"),
+        ("org:task-1".into(), Some("fork"))
+    );
+}
+
+#[test]
+fn head_credential_is_rejected_unless_it_is_dedicated_to_a_distinct_repository() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, false);
+    assert!(publisher.fork.is_none());
+    assert!(
+        fake_publisher(&fixture.github, false)
+            .with_head_repository("test/project", None)
+            .unwrap()
+            .fork
+            .is_none()
+    );
+    assert!(
+        fake_publisher(&fixture.github, false)
+            .with_head_repository("test/project", Some("fork-token".into()))
+            .is_err()
+    );
+    assert!(
+        fake_publisher(&fixture.github, false)
+            .with_head_repository("alice/project", Some(String::new()))
+            .is_err()
+    );
+    assert!(
+        fake_publisher(&fixture.github, false)
+            .with_head_repository("alice/project", Some(READ_TOKEN.into()))
+            .is_err()
+    );
+    let fork = fake_publisher(&fixture.github, false)
+        .with_head_repository("alice/project", Some("fork-token".into()))
+        .unwrap();
+    assert_eq!(fork.fork.as_ref().unwrap().repository, "alice/project");
+    assert_eq!(fork.fork.as_ref().unwrap().token.as_ref(), "fork-token");
+    let reused = fake_publisher(&fixture.github, false)
+        .with_head_repository("alice/project", None)
+        .unwrap();
+    assert_eq!(reused.fork.as_ref().unwrap().token.as_ref(), WRITE_TOKEN);
+}
+
+#[test]
+fn historical_same_repository_binding_remains_readable() {
+    let fixture = Fixture::new();
+    let host = fake_publisher(&fixture.github, true)
+        .with_policy(None, fixture.temp.path())
+        .unwrap();
+    let dir = host.registry.clone().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("12.json");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"repository":"test/project","source":"meloetta/GH-12","target":"release/stable","number":27,"commit":"{}"}}"#,
+            fixture.commit
+        ),
+    )
+    .unwrap();
+    let resumed = host.resume(12).unwrap();
+    assert_eq!(resumed.binding.as_ref().unwrap().number, Some(27));
+    assert_eq!(resumed.branch(12), "meloetta/GH-12");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"repository":"test/project","head_repository":"alice/project","source":"meloetta/GH-12","target":"release/stable","number":27,"commit":"{}"}}"#,
+            fixture.commit
+        ),
+    )
+    .unwrap();
+    assert!(host.resume(12).is_err());
 }
 
 #[test]

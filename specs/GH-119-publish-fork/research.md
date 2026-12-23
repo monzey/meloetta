@@ -1,0 +1,1 @@
+Comparer les identifiants des racines source des deux dépôts avant publication. Le nom seul ne prouve pas la parenté. Réutiliser le jeton cible par défaut et accepter un jeton de tête distinct pour les PAT limités à un propriétaire.

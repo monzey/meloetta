@@ -74,6 +74,7 @@ impl Publisher {
                 let secrets = SecretRedactor::new(
                     [self.token.to_string(), self.tracker_token.clone()]
                         .into_iter()
+                        .chain(self.fork.as_ref().map(|fork| fork.token.to_string()))
                         .chain(self.additional_log_secrets.iter().cloned()),
                 );
                 let body = format_blocked_comment(report, &marker, &secrets);
