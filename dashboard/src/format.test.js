@@ -4,9 +4,9 @@ import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, 
 
 test('formats durations at each unit boundary and retains exact seconds', () => {
   for (const [seconds, expected] of [
-    [-2, '0 s'], [42.5, '42 s'], [59, '59 s'], [60, '1 min 00 s'], [185, '3 min 05 s'],
-    [3599, '59 min 59 s'], [3600, '1 h 00 min'], [3842, '1 h 04 min'],
-    [86399, '23 h 59 min'], [86400, '1 j 0 h'], [93600, '1 j 2 h'],
+    [-2, '0s'], [42.5, '42s'], [59, '59s'], [60, '1m 00s'], [185, '3m 05s'],
+    [3599, '59m 59s'], [3600, '1h 00m'], [3842, '1h 04m'],
+    [86399, '23h 59m'], [86400, '1j 0h'], [93600, '1j 2h'],
   ]) {
     assert.equal(duration(seconds), expected);
   }

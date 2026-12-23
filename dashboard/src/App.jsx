@@ -70,7 +70,7 @@ function ResultAgent(props) {
     <>
       {agents[props.attempt.agent_kind] ?? props.attempt.agent_kind ?? '—'}
       <Show when={seconds() != null}>
-        {' · '}<span title={exactDuration(seconds())}>{duration(seconds()).replaceAll(' ', '').replace('min', 'm')}</span>
+        {' · '}<span title={exactDuration(seconds())}>{duration(seconds()).replaceAll(' ', '')}</span>
       </Show>
     </>
   );

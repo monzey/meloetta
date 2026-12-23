@@ -28,27 +28,27 @@ test('renders global, per-agent and active metrics with live durations', async (
     };
     const props = { snapshot, now: Date.parse(generated_at) + 1000, live: true };
     const totals = renderToString(() => createComponent(Metrics, props));
-    assert.match(totals, /Tokens cumulés.*>15<.*>29<.*>3<.*>6 s</s);
+    assert.match(totals, /Tokens cumulés.*>15<.*>29<.*>3<.*>6s</s);
     assert.match(totals, /class="token-input" style="width:90.625%/);
     assert.match(totals, /Part du total de tokens.*class="share-fill" style="width:100%/s);
     assert.match(totals, /Antigravity.*Part du total de tokens.*class="share-fill" style="width:0%/s);
-    assert.match(totals, /Agents.*Codex.*>15<.*>12<.*>3<.*>2 s</s);
-    assert.match(totals, /Antigravity.*>0<.*>17<.*>0<.*>4 s</s);
+    assert.match(totals, /Agents.*Codex.*>15<.*>12<.*>3<.*>2s</s);
+    assert.match(totals, /Antigravity.*>0<.*>17<.*>0<.*>4s</s);
 
     const active = renderToString(() => createComponent(Metrics, { ...props, attempt }));
-    assert.match(active, /Durée de la tentative.*title="4 s">4 s<.*>17<.*>0<.*>—</s);
+    assert.match(active, /Durée de la tentative.*title="4 s">4s<.*>17<.*>0<.*>—</s);
     const compact = renderToString(() => createComponent(Metrics, {
       ...props, attempt: {
         ...attempt, seconds_running: 3842, tokens: { input_tokens: 12393, output_tokens: 0, total_tokens: 1248930 },
       }, live: false,
     }));
-    assert.match(compact, /title="3\u202f842 s">1 h 04 min/);
+    assert.match(compact, /title="3\u202f842 s">1h 04m/);
     assert.match(compact, /title="12\u202f393">12,4 k/);
     assert.match(compact, /title="1\u202f248\u202f930">1,25 M/);
     const noUsage = renderToString(() => createComponent(Metrics, {
       ...props, attempt: { ...attempt, tokens: null }, live: false,
     }));
-    assert.match(noUsage, /Durée de la tentative.*>3 s<.*Aucun compteur de tokens reçu/s);
+    assert.match(noUsage, /Durée de la tentative.*>3s<.*Aucun compteur de tokens reçu/s);
 
     const idleTotals = renderToString(() => createComponent(Metrics, {
       ...props,
@@ -58,7 +58,7 @@ test('renders global, per-agent and active metrics with live durations', async (
       },
       live: false,
     }));
-    assert.match(idleTotals, /Tokens cumulés.*>5 s</s);
+    assert.match(idleTotals, /Tokens cumulés.*>5s</s);
     assert.doesNotMatch(idleTotals, />Agents</);
     assert.doesNotMatch(idleTotals, /class="token-input"|class="token-output"/);
   } finally {
@@ -147,7 +147,7 @@ async function assertAgentMetrics(kind, label) {
       now: Date.parse(generated_at) + 1000,
       live: true,
     })).replaceAll(/<!--.*?-->/g, '');
-    assert.match(html, new RegExp(`Agents.*${label}.*aria-label="Compteurs ${label}".*>107<.*>100<.*>7<.*>5 s<`, 's'));
+    assert.match(html, new RegExp(`Agents.*${label}.*aria-label="Compteurs ${label}".*>107<.*>100<.*>7<.*>5s<`, 's'));
     assert.match(html, /Synthèse des tickets.*Actives<\/dt><dd>1.*Relances<\/dt><dd>1.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
     assert.match(html, new RegExp(`Tentatives actives.*GH-43.*EN COURS.*${label}.*1 tour`, 's'));
     assert.match(html, /title="59 s">T-00:59/);
