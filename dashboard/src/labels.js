@@ -1,7 +1,7 @@
 export const connectionLabels = {
   loading: 'Connexion…',
-  live: 'En direct',
-  reconnecting: 'Connexion interrompue, reconnexion…',
+  live: 'SSE LIVE',
+  reconnecting: 'Reconnexion…',
 };
 
 export const labels = {
@@ -110,10 +110,10 @@ export const reasons = {
 export const agents = { codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok', claude: 'Claude' };
 
 export const ciLabels = {
-  unknown: 'CI inconnue',
-  pending: 'CI en cours',
-  success: 'CI réussie',
-  failed: 'CI en échec',
+  unknown: 'CI INCONNUE',
+  pending: 'CI EN COURS',
+  success: 'CI OK',
+  failed: 'CI ÉCHEC',
 };
 
 export const activityKinds = {
@@ -125,6 +125,15 @@ export const activityKinds = {
   lifecycle: 'Cycle de vie',
 };
 
+export const activityColumns = {
+  command: 'COMMANDE',
+  file: 'FICHIER',
+  tool: 'OUTIL',
+  message: 'MESSAGE',
+  thinking: 'RÉFLEXION',
+  lifecycle: 'CYCLE',
+};
+
 export const activityStatuses = {
   running: 'En cours',
   completed: 'Terminé',
@@ -132,13 +141,13 @@ export const activityStatuses = {
 };
 
 export const gitFileStatuses = {
-  added: 'Ajouté',
-  modified: 'Modifié',
-  deleted: 'Supprimé',
-  renamed: 'Renommé',
-  copied: 'Copié',
-  untracked: 'Non suivi',
-  unmerged: 'Conflit',
+  added: 'AJOUTÉ',
+  modified: 'MODIFIÉ',
+  deleted: 'SUPPRIMÉ',
+  renamed: 'RENOMMÉ',
+  copied: 'COPIÉ',
+  untracked: 'NON SUIVI',
+  unmerged: 'CONFLIT',
 };
 
 export function reason(code) {

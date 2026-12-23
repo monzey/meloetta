@@ -298,6 +298,7 @@ pub struct Orchestrator<T, A> {
     notifications: NotificationQueue,
     drain: DrainHandle,
     draining: bool,
+    instance_limit: u64,
     running: BTreeMap<u64, Running<T>>,
     metrics: SessionMetrics,
     dashboard: Dashboard,
@@ -325,6 +326,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let recovery_path = recovery::path(workspaces.root(), None);
         let observability =
             observability::Store::new(workspaces.root(), None, &workflow.settings.tracker.scope());
+        let instance_limit = workflow.settings.agent.max_concurrent_agents;
         Self {
             member: None,
             source: None,
@@ -336,6 +338,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
             notifications: NotificationQueue::default(),
             drain: DrainHandle(watch::Sender::new(false)),
             draining: false,
+            instance_limit,
             running: BTreeMap::new(),
             metrics: SessionMetrics::default(),
             dashboard: Dashboard::projection(),
@@ -419,6 +422,26 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         self.workflow.settings.tracker.scope()
     }
 
+    pub fn configured_slots(&self) -> u64 {
+        self.workflow.settings.agent.max_concurrent_agents
+    }
+
+    pub fn instance_slots(&self) -> u64 {
+        self.instance_limit
+    }
+
+    pub fn agent_chain(&self) -> Vec<String> {
+        self.workflow
+            .settings
+            .agent
+            .preference()
+            .filter_map(|kind| {
+                let name = kind.as_str();
+                (name != "unknown").then(|| name.to_owned())
+            })
+            .collect()
+    }
+
     pub fn coordinate(workflows: &mut [Self], limit: Option<usize>) -> Result<DrainHandle, String> {
         let drain = workflows
             .first()
@@ -455,6 +478,10 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&limit) {
             return Err("invalid instance agent limit".into());
         }
+        let instance_limit = u64::try_from(limit).unwrap_or(u64::MAX);
+        for workflow in workflows.iter_mut() {
+            workflow.instance_limit = instance_limit;
+        }
         let members = coordination::Member::group(
             workflows
                 .iter()
@@ -469,8 +496,18 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     pub fn enable_dashboard(&mut self) -> DashboardState {
+        self.note_dashboard_context();
         self.dashboard
             .subscribe(Some(self.command_sender.clone()), Some(self.drain_handle()))
+    }
+
+    fn note_dashboard_context(&mut self) {
+        self.dashboard.note_context(
+            self.tracker_scope().into_owned(),
+            self.workflow_path().display().to_string(),
+            self.agent_chain(),
+            self.configured_slots(),
+        );
     }
 
     pub fn drain_handle(&self) -> DrainHandle {
@@ -478,6 +515,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
     }
 
     fn publish_dashboard(&mut self) {
+        self.note_dashboard_context();
         let tracker = &self.workflow.settings.tracker;
         if !self.dashboard.has_subscribers() {
             self.dashboard.retain_headless(|id| {

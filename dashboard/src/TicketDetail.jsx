@@ -19,7 +19,8 @@ function GitStat(props) {
             <span class="git-deletions" />
           </span>
         </Show>
-        <span>+{number.format(additions())} / -{number.format(deletions())}</span>
+        <span class="git-add">+{number.format(additions())}</span>
+        <span class="git-del">-{number.format(deletions())}</span>
       </span>
     </Show>
   );
@@ -122,15 +123,14 @@ export default function TicketDetail(props) {
     <aside class="detail-panel" aria-labelledby="ticket-detail-heading">
       <div class="detail-header">
         <div>
-          <p class="detail-kicker">Détail du ticket</p>
-          <h2 id="ticket-detail-heading">
-            <Show when={props.detail?.issue_url} fallback={props.detail?.issue_identifier ?? props.identifier}>
-              <a href={props.detail.issue_url}>{props.detail.issue_identifier}</a>
-            </Show>
-            <Show when={props.detail?.issue_title}>
-              <span class="detail-title"> — {props.detail.issue_title}</span>
-            </Show>
-          </h2>
+          <p class="detail-kicker">{`DÉTAIL TICKET // ${props.detail?.issue_identifier ?? props.identifier}`}</p>
+          <h2 id="ticket-detail-heading">{props.detail?.issue_identifier ?? props.identifier}</h2>
+          <Show when={props.detail?.issue_title}>
+            <p class="detail-title">{props.detail.issue_title}</p>
+          </Show>
+          <Show when={props.detail?.running?.state}>
+            <span class="badge" data-tone="info">{props.detail.running.state}</span>
+          </Show>
         </div>
         <button
           type="button"
@@ -139,7 +139,7 @@ export default function TicketDetail(props) {
           onClick={() => props.onClose?.()}
           aria-label="Fermer le détail du ticket"
         >
-          Fermer
+          Fermer <kbd>Esc</kbd>
         </button>
       </div>
 
@@ -157,16 +157,29 @@ export default function TicketDetail(props) {
         {(detail) => (
           <div class="detail-sections">
             <section aria-labelledby="detail-links">
-              <h3 id="detail-links">Suivi et liens</h3>
+              <h3 id="detail-links">Liens et actions</h3>
               <div class="detail-links">
-                <Show when={detail().issue_url}>
-                  <a href={detail().issue_url}>Ticket GitHub</a>
-                </Show>
-                <Show when={detail().review}>
-                  <a href={detail().review.pull_url}>Pull Request</a>
-                </Show>
-                <Show when={ci()?.run_url}>
-                  <a href={ci().run_url}>Run GitHub Actions</a>
+                <div class="detail-links-main">
+                  <Show when={detail().issue_url}>
+                    <a href={detail().issue_url}>Issue ↗</a>
+                  </Show>
+                  <Show when={detail().review}>
+                    <a href={detail().review.pull_url}>PR ↗</a>
+                  </Show>
+                  <Show when={ci()?.run_url}>
+                    <a href={ci().run_url}>Run CI ↗</a>
+                  </Show>
+                </div>
+                <Show when={canRetry()}>
+                  <button
+                    type="button"
+                    class="retry-button"
+                    disabled={isSubmitting()}
+                    aria-busy={isSubmitting() ? 'true' : undefined}
+                    onClick={() => props.onRetry?.(detail().issue_identifier)}
+                  >
+                    {isSubmitting() ? 'Relance en cours…' : 'Relancer'}
+                  </button>
                 </Show>
               </div>
               <CiStatus review={detail().review} now={props.now} />
@@ -202,18 +215,8 @@ export default function TicketDetail(props) {
               <Show when={!detail().running && !detail().retry && !detail().last_result}>
                 <p class="empty-inline">Aucune tentative active ou relance planifiée.</p>
               </Show>
-              <Show when={canRetry()}>
-                <div class="retry-actions">
-                  <button
-                    type="button"
-                    class="retry-button"
-                    disabled={isSubmitting()}
-                    aria-busy={isSubmitting() ? 'true' : undefined}
-                    onClick={() => props.onRetry?.(detail().issue_identifier)}
-                  >
-                    {isSubmitting() ? 'Relance en cours…' : 'Relancer'}
-                  </button>
-                </div>
+              <Show when={detail().running?.session_id}>
+                <p class="metadata mono">session {detail().running.session_id}</p>
               </Show>
               <Show when={activeRetryState()?.message}>
                 {(message) => (
@@ -230,7 +233,7 @@ export default function TicketDetail(props) {
             </section>
 
             <section aria-labelledby="detail-summary">
-              <h3 id="detail-summary">Dernier compte rendu de fin de tour</h3>
+              <h3 id="detail-summary">Dernier compte rendu de tour</h3>
               <Show
                 when={detail().last_turn_summary}
                 fallback={<p class="empty-inline">Aucun compte rendu de fin de tour enregistré.</p>}
@@ -240,7 +243,7 @@ export default function TicketDetail(props) {
             </section>
 
             <section aria-labelledby="detail-git">
-              <h3 id="detail-git">Aperçu Git de la copie</h3>
+              <h3 id="detail-git">Aperçu Git (copie isolée)</h3>
               <Show
                 when={detail().git}
                 fallback={
@@ -326,7 +329,9 @@ export default function TicketDetail(props) {
             </section>
 
             <section aria-labelledby="detail-timeline">
-              <h3 id="detail-timeline">Timeline d’activité <span class="section-count">{number.format(timeline().length)}</span></h3>
+              <h3 id="detail-timeline">
+                Timeline d’activité <span class="section-count">{number.format(timeline().length)} / 50</span>
+              </h3>
               <Show
                 when={timeline().length > 0}
                 fallback={<p class="empty-inline">Aucune activité enregistrée.</p>}

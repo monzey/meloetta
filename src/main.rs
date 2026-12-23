@@ -584,11 +584,19 @@ async fn run() -> Result<(), String> {
             workflows[0].enable_dashboard().router()
         } else {
             dashboard::workflows_router(workflows.iter_mut().map(|workflow| {
-                (
-                    workflow.workflow_path().to_path_buf(),
-                    workflow.tracker_scope().into_owned(),
-                    workflow.enable_dashboard(),
-                )
+                let path = workflow.workflow_path().to_path_buf();
+                let tracker = workflow.tracker_scope().into_owned();
+                let agents = workflow.agent_chain();
+                let slots_configured = workflow.configured_slots();
+                let instance_slots = workflow.instance_slots();
+                dashboard::WorkflowSurface {
+                    path,
+                    tracker,
+                    agents,
+                    slots_configured,
+                    instance_slots,
+                    dashboard: workflow.enable_dashboard(),
+                }
             }))
         };
         let (stop_http, stopped) = oneshot::channel();

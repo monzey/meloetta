@@ -51,3 +51,10 @@ export function relativeTime(value, now) {
 export function plural(count, singular, multiple = `${singular}s`) {
   return `${number.format(count)} ${Math.abs(count) < 2 ? singular : multiple}`;
 }
+
+export function countdown(seconds) {
+  const total = Math.max(0, Math.ceil(seconds));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `T-${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`;
+}
