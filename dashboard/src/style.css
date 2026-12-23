@@ -556,17 +556,17 @@ td { background: var(--surface-alt); border: none; }
   .results-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; }
   .results-table tr {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas: "id agent status" "ticket ticket action";
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "id agent status status" "ticket ticket ticket action";
     gap: 4px 8px;
     padding: 7px;
   }
   .results-table td { border: 0; padding: 0; }
   .col-id { grid-area: id; }
-  .col-status { grid-area: status; text-align: right; }
+  .col-status { grid-area: status; justify-self: end; }
   .col-ticket { grid-area: ticket; }
-  .col-agent { grid-area: agent; color: var(--muted); }
-  .col-action { grid-area: action; text-align: right; }
+  .col-agent { grid-area: agent; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+  .col-action { grid-area: action; justify-self: end; }
 }
 
 @media (prefers-reduced-motion: reduce) {

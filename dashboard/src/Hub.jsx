@@ -64,7 +64,7 @@ export default function Hub(props) {
                     </For>
                   </p>
                 </div>
-                <a class="button button-primary" href={workflow.prefix}>Ouvrir →</a>
+                <a class={workflow.counts.running > 0 ? 'button button-primary' : 'button'} href={workflow.prefix}>Ouvrir →</a>
               </header>
               <div class="workflow-summary">
                 <ul class="count-pills">

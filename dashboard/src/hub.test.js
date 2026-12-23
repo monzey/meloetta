@@ -69,6 +69,7 @@ test('renders the workflow selector', async () => {
     assert.match(html, /data-agent="grok">Grok/);
     assert.match(html, /href="\/workflows\/1\/".*Ouvrir →/s);
     assert.match(html, /class="ticket-id">GH-9<\/span> · \$ cargo test/);
+    assert.match(html, /class="button" href="\/workflows\/2\/"/);
     assert.match(html, /monzey\/arceus/);
   } finally {
     await server.close();

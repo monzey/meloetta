@@ -13,12 +13,12 @@ function GitStat(props) {
   return (
     <Show when={props.file.additions != null || props.file.deletions != null}>
       <span class="git-stat">
-        <Show when={total() > 0}>
-          <span class="split-bar git-bar" aria-hidden="true">
+        <span class="split-bar git-bar" aria-hidden="true">
+          <Show when={total() > 0}>
             <span class="git-additions" style={{ width: `${additions() / total() * 100}%` }} />
             <span class="git-deletions" />
-          </span>
-        </Show>
+          </Show>
+        </span>
         <span class="git-add">+{number.format(additions())}</span>
         <span class="git-del">-{number.format(deletions())}</span>
       </span>

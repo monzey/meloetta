@@ -216,7 +216,7 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
     assert.match(fullHtml, /class="git-additions" style="width:84%/);
     assert.match(fullHtml, /class="git-additions" style="width:0%/);
     assert.match(fullHtml, /README.md.*class="git-add">\+0<\/span><span class="git-del">-1</s);
-    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span class="git-add">\+0<\/span><span class="git-del">-0<\/span><\/span>/);
+    assert.match(fullHtml, /empty\.txt<\/code><span\b[^>]*class="git-stat"><span class="split-bar git-bar" aria-hidden="true"><\/span><span class="git-add">\+0<\/span><span class="git-del">-0<\/span><\/span>/);
     assert.match(fullHtml, /NON SUIVI.*dashboard\/src\/TicketDetail\.jsx/s);
     assert.match(fullHtml, /Affichage de 4 fichiers sur 52/);
     // Reverse-chronological order: latest step (github_publish) rendered before earlier step
