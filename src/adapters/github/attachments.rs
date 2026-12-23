@@ -730,7 +730,7 @@ fn classify(raw: &str, repository: &str) -> Class {
             Class::Direct
         }
         "raw.githubusercontent.com"
-            if segments.len() >= 3 && same_repository(&segments[0], &segments[1], repository) =>
+            if segments.len() >= 3 && same_repository(segments[0], segments[1], repository) =>
         {
             Class::Raw
         }
@@ -1225,15 +1225,9 @@ fn content_names(url: &str, alt: &str) -> Vec<String> {
 
 fn file_name_of(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
-    let name = url
-        .path_segments()?
-        .filter(|part| !part.is_empty())
-        .next_back()?;
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_owned())
-    }
+    url.path_segments()?
+        .rfind(|part| !part.is_empty())
+        .map(str::to_owned)
 }
 
 fn media_of(bytes: &[u8], names: &[String]) -> Option<&'static str> {
@@ -1649,10 +1643,12 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    type SeenRequest = (String, Option<String>, Option<String>);
+
     struct Scripted {
         html: Mutex<Result<String, HtmlError>>,
         hops: Mutex<Vec<ScriptHop>>,
-        seen: Mutex<Vec<(String, Option<String>, Option<String>)>>,
+        seen: Mutex<Vec<SeenRequest>>,
     }
 
     struct ScriptHop {
