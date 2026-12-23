@@ -111,7 +111,17 @@ Les opérations sont attachées à la tentative et à sa configuration effective
 Le contexte interne fournit le ticket et sa copie. Les arguments ne permettent
 de choisir ni le dépôt ni le numéro d’issue. Le workflow autorise les branches
 via `github_publish.branches` dans le dépôt de publication, éventuellement
-distinct du tracker. Voir [configuration et migration](../README.md#branches-et-déclaration-de-pr).
+distinct du tracker. `base` reste le départ de la copie. Chaque entrée de
+`sources` et de `targets` est un nom exact ou un préfixe explicite terminé par
+une seule étoile (`feat-*`) : le préfixe n’est pas vide et le nom concret doit
+être plus long. L’étoile finale n’est pas un glob. Une source terminée par `/`
+reste un préfixe historique. `{issue}` désigne le numéro du ticket. La
+correspondance respecte la casse. Une source qui correspond à une cible, sans
+tenir compte de la casse, est refusée, de même qu’une source égale à `base`.
+Les cibles exactes sont importées à la création sous
+`refs/remotes/meloetta/<cible>`. Un préfixe n’est pas énuméré : l’agent demande
+la branche exacte, et le service la relit avant chaque publication. Voir
+[configuration et migration](../README.md#branches-et-déclaration-de-pr).
 
 `github_publish` est exposé si le bloc homonyme définit `base`. Les deux autres
 outils requièrent aussi `github_publish.review` avec un `label` de routage et
@@ -128,7 +138,8 @@ est effectué par le service et requiert aussi `Issues: Read and write`.
 
 | Outil | Objet JSON d’entrée | Effets et texte renvoyé en cas de succès |
 | --- | --- | --- |
-| `github_publish` | `source` et `target` sont les noms courts des branches. `commit` requis, SHA hexadécimal minuscule de 40 caractères, égal au HEAD local. `title` facultatif, non blanc, sur une ligne, au plus 200 caractères. `body` Markdown non blanc de 8 000 caractères maximum, ou `summary` et `checks` ensemble, chacun non blanc et limité à 4 000 caractères. `draft` booléen facultatif, défaut `false`. | Pousse le commit sans force sur la branche du ticket, ouvre ou actualise la PR et renvoie son URL. Une nouvelle PR est en brouillon si `draft: true` ou si le mode revue est actif. Le titre omis est dérivé du ticket à la création et conservé sur une PR existante. |
+| `github_publish` (préparation) | Uniquement `{"target":"<branche>"}`. Le nom est un nom court, pas une référence `refs/`. | Vérifie le nom, la règle du workflow et l’existence de la branche dans le dépôt de publication. Importe seulement `refs/remotes/meloetta/<target>` et renvoie cette référence. Ne réserve rien, ne pousse pas et n’ouvre pas de PR. |
+| `github_publish` | `source` et `target` sont les noms courts des branches. `commit` requis, SHA hexadécimal minuscule de 40 caractères, égal au HEAD local. `title` facultatif, non blanc, sur une ligne, au plus 200 caractères. `body` Markdown non blanc de 8 000 caractères maximum, ou `summary` et `checks` ensemble, chacun non blanc et limité à 4 000 caractères. `draft` booléen facultatif, défaut `false`. | Rafraîchit la cible, pousse le commit sans force sur la branche du ticket, ouvre ou actualise la PR et renvoie son URL. Une cible absente, invalide ou hors périmètre est refusée avant le push. Une nouvelle PR est en brouillon si `draft: true` ou si le mode revue est actif. Le titre omis est dérivé du ticket à la création et conservé sur une PR existante. |
 | `github_publish` (déclaration) | `source`, `target`, `commit`, `pull_number` entier positif. | Vérifie la PR ouverte, les dépôts cible et de tête configurés, les branches, le ticket et le SHA via GitHub. Enregistre son identité et renvoie son URL sans écriture sur GitHub. Une tête issue d’un autre dépôt est refusée. |
 | `github_review_feedback` | Objet vide `{}`. | Lecture seule sur GitHub. Renvoie le texte d’un objet JSON avec `pull_request: null` pour une première publication. Sinon `pull_request` (URL), `commit`, `publication_verified` (SHA cohérent avec le bloc de publication), `draft`, `reviews` (revues soumises), `comments`, `threads` (fils non résolus) et `ci` (état, URL du run et, si disponibles, diagnostics des jobs en échec). |
 | `github_handoff` | `{"commit": "<sha>"}`. Mêmes contraintes de SHA et de HEAD que pour la publication. | Vérifie la publication de ce SHA, l’état de fusion et la réussite du workflow de CI configuré pour cette PR et ce SHA. Marque le brouillon prêt pour revue, retire le label de routage de l’issue ouverte et renvoie l’URL. L’issue reste ouverte. |
@@ -180,8 +191,9 @@ classer d’abord le diagnostic interne selon le tableau précédent.
 | --- | --- | --- |
 | `GitHub publication credential is missing` | `missing_tracker_secret` | Charge le jeton de publication dans l’environnement du service. |
 | `GitHub publication requires a dedicated credential` / `invalid publication repository` / `invalid GitHub publication base branch` | `invalid_tracker_config` | Vérifie le jeton dédié, le dépôt et la branche de base. |
+| `github_publish.branches requires valid sources and targets` | `invalid_tracker_config` | `sources` et `targets` ne sont pas vides. Chaque règle est un nom de branche valide ou un préfixe non vide terminé par une seule étoile. |
 | `GitHub review requires a routing label and a CI workflow file` / `github_publish.blocked.label must be nonempty and single-line` / `github_publish.blocked.label must not match a routing label` | `invalid_tracker_config` | Renseigne un label de routage et un fichier de CI valides pour la revue, ou corrige le label distinct de blocage. |
-| `request: …` / `workspace: …` / `push: …` / `publication channel: …` | `tracker_request` | Corrige l’appel ou son contexte de tentative, vérifie le HEAD ou réessaie l’opération Git après résolution de l’échec indiqué. |
+| `request: …` / `workspace: …` / `push: …` / `fetch_base: …` / `publication channel: …` | `tracker_request` | Corrige l’appel ou son contexte. Une cible absente, invalide, hors périmètre ou différente de l’association enregistrée est refusée avant le push. `fetch_base` signale un échec de lecture Git ou un historique distant qui ne contient plus le commit observé. |
 | `find_pr: no published pull request`, PR fermée ou fusionnée, brouillon requis ou label de routage absent | `tracker_status` | L’état GitHub ne permet pas l’opération demandée. Relis le statut de la PR et de l’issue. |
 | `read_pr: GitHub is still computing mergeability` / `read_pr: merge conflict with …` et `ci: …` signalant une CI absente, active, de statut inconnu ou en échec | `tracker_status` | La fusion ou la CI n’a pas satisfait la condition de remise. Le texte indique la cause et le lien du run s’il est connu. |
 | `feedback: invalid pagination cursor` / `feedback: invalid pagination state` | `tracker_pagination` | L’état de pagination GraphQL ou le curseur des retours est invalide. |

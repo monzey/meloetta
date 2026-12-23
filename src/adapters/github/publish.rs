@@ -640,7 +640,7 @@ impl Publisher {
         json!({
             "type": "function",
             "name": TOOL_NAME,
-            "description": "Supply source and target branches to publish this ticket's HEAD, or register an existing PR with source, target, commit and pull_number only. Follow the repository workflow for the title and Markdown body. Supply either body or both summary and checks. Set draft to true when full validation is deferred to CI.",
+            "description": "Supply only target to fetch an authorized branch into refs/remotes/meloetta/<target> without publishing. Supply source and target branches to publish this ticket's HEAD, or register an existing PR with source, target, commit and pull_number only. Follow the repository workflow for the title and Markdown body. Supply either body or both summary and checks. Set draft to true when full validation is deferred to CI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,16 +661,17 @@ impl Publisher {
                     "checks": text,
                     "draft": {"type": "boolean"}
                 },
-                "required": ["commit", "source", "target"],
+                "required": ["target"],
                 "oneOf": [
-                    {"required":["pull_number"],"not":{"anyOf":[
+                    {"maxProperties":1},
+                    {"required":["source","commit","pull_number"],"not":{"anyOf":[
                         {"required":["title"]},{"required":["draft"]},{"required":["body"]},
                         {"required":["summary"]},{"required":["checks"]}
                     ]}},
-                    {"required": ["body"], "not": {"anyOf": [
+                    {"required": ["source","commit","body"], "not": {"anyOf": [
                         {"required": ["summary"]}, {"required": ["checks"]}, {"required":["pull_number"]}
                     ]}},
-                    {"required": ["summary", "checks"], "not": {"anyOf":[
+                    {"required": ["source","commit","summary", "checks"], "not": {"anyOf":[
                         {"required": ["body"]},{"required":["pull_number"]}
                     ]}}
                 ],
@@ -769,6 +770,7 @@ impl Publisher {
                 return Err("workspace: requested commit is not the current HEAD".into());
             }
             self.validate_destination().await?;
+            self.refresh_target(cwd, &self.base, None).await?;
             let pull = self
                 .api
                 .request(
@@ -790,6 +792,7 @@ impl Publisher {
             return Err("workspace: requested commit is not the current HEAD".into());
         }
         self.validate_destination().await?;
+        self.refresh_target(cwd, &self.base, None).await?;
         let branch = self.branch(number);
         let existing = self.find_pull(&branch, number).await?;
         let require_draft = request.draft && !self.review_enabled();
@@ -1128,25 +1131,53 @@ impl Publisher {
         .await
     }
 
+    async fn prepare_target(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        args: &Value,
+    ) -> Result<String, String> {
+        let target = args["target"]
+            .as_str()
+            .ok_or("request: expected target branch")?;
+        self.resume(ticket_number(ticket)?)?
+            .refresh_target(cwd, target, None)
+            .await
+    }
+
     pub async fn sync_review_base(
         &self,
         cwd: &Path,
         conflict: &MergeConflict,
     ) -> Result<String, String> {
-        if !self.targets().contains(&conflict.base) || !valid_sha(&conflict.base_sha) {
+        if !valid_sha(&conflict.base_sha) {
             return Err("fetch_base: invalid pull request base".into());
+        }
+        self.refresh_target(cwd, &conflict.base, Some(&conflict.base_sha))
+            .await
+    }
+
+    async fn refresh_target(
+        &self,
+        cwd: &Path,
+        target: &str,
+        observed: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.allows_target(target) {
+            return Err("request: target outside publication scope or changed association".into());
         }
         let staging = isolated_git(cwd).await?;
         let dir = staging.path();
-        let base = format!("refs/heads/{}", conflict.base);
+        let base = format!("refs/heads/{target}");
         self.fetch_base(dir, &base).await?;
-        git_status(
-            git(dir).args(["merge-base", "--is-ancestor", &conflict.base_sha, &base]),
-            "fetch_base: remote base no longer contains the observed commit",
-        )
-        .await?;
-
-        let local = format!("refs/remotes/meloetta/{}", conflict.base);
+        if let Some(sha) = observed {
+            git_status(
+                git(dir).args(["merge-base", "--is-ancestor", sha, &base]),
+                "fetch_base: remote base no longer contains the observed commit",
+            )
+            .await?;
+        }
+        let local = format!("refs/remotes/meloetta/{target}");
         import_base(cwd, dir, &base, &local).await?;
         Ok(local)
     }
@@ -1243,7 +1274,7 @@ impl WorkspaceBaseSync for Publisher {
             let base = format!("refs/heads/{}", self.base);
             self.fetch_base(dir, &base).await?;
             import_base(path, dir, &base, WORKSPACE_BASE_REF).await?;
-            for target in self.targets() {
+            for target in self.targets().iter().filter(|t| !t.ends_with('*')) {
                 let reference = format!("refs/heads/{target}");
                 if reference != base {
                     self.fetch_base(dir, &reference).await?;

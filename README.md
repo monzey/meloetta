@@ -1014,16 +1014,50 @@ le push et l’ouverture ou la réutilisation de la PR dans le dépôt de public
 
 ### Branches et déclaration de PR
 
-`base` désigne le départ de la copie. Le workflow ou un skill choisit les
-branches dans le périmètre accordé par l’opérateur. Par exemple, avec
-`branches: {sources: [feature/, hotfix/], targets: [main, develop]}`, créer
-la branche locale avec `git switch -c feature/cart refs/remotes/meloetta/develop`.
-Les cibles sont importées à la création sous `refs/remotes/meloetta/`.
-Un nom de source terminé par `/` autorise un préfixe, sinon il est exact.
-`{issue}` représente le numéro du ticket. Les cibles sont des noms exacts.
-La source doit être distincte des cibles et du départ. Pour GitHub Flow,
-envoyer `source: feature/cart` et `target: main`. En Git Flow, choisir
-`develop` pour la feature et `main` pour `hotfix/cart`.
+`base` désigne uniquement le départ de chaque nouvelle copie. Il reste distinct
+des cibles de publication. Le workflow ou un skill choisit le nom exact des
+branches dans le périmètre accordé par l’opérateur.
+
+```yaml
+github_publish:
+  base: main
+  branches:
+    sources: ["task-{issue}", "feature/"]
+    targets: ["feat-*", "fix-*", "ops-*"]
+```
+
+Une règle est un nom exact (`main`, `release/stable`) ou un préfixe explicite
+terminé par une seule étoile (`feat-*`). L’étoile n’est pas un glob : elle est
+finale, le texte qui la précède n’est pas vide, et le nom concret doit être
+plus long que ce préfixe. `feat-dashboard` correspond à `feat-*`. `feat-`,
+`feat-*`, `fe*at` et `other` ne correspondent pas. La correspondance respecte
+la casse. La même syntaxe vaut pour les sources et les cibles. Une source
+historique terminée par `/` (`feature/`, `hotfix/`) reste un préfixe, et
+`{issue}` est remplacé par le numéro du ticket.
+
+À la création, Meloetta importe `base` et les cibles de nom exact sous
+`refs/remotes/meloetta/<cible>`. Il n’énumère pas les branches couvertes par un
+préfixe, même si elles existent déjà. Quand l’agent a besoin d’une cible
+précise, y compris créée après la copie, il appelle `github_publish` avec
+uniquement `{"target":"feat-dashboard"}`. Le service vérifie que le nom est une
+référence valide, que la branche existe dans le dépôt de publication et qu’elle
+correspond à une règle. Il importe alors seulement
+`refs/remotes/meloetta/feat-dashboard`. La lecture Git s’exécute côté hôte avec
+le jeton de publication. Les fichiers et commits locaux ne sont pas
+réinitialisés. Une cible absente, invalide ou hors périmètre est refusée, sans
+push ni PR.
+
+La publication envoie `source`, `target` et `commit`. Le service rafraîchit la
+cible exacte avant le push. Une source qui correspond à une cible, sans tenir
+compte de la casse, est refusée : les cibles exactes et celles couvertes par un
+préfixe sont protégées contre un push direct. La source doit aussi différer de
+`base`.
+
+Pour GitHub Flow, avec `main` parmi les cibles exactes, envoyer
+`source: feature/cart` et `target: main`. Pour une convention d’équipe, préparer
+la cible puis créer la branche locale avec
+`git switch -c task-12 refs/remotes/meloetta/feat-dashboard`. En Git Flow, les
+noms exacts `develop` et `main` restent utilisables de la même façon.
 
 Un outil externe utilise ses propres accès explicitement configurés. Ne lui
 transmets aucun jeton de l’hôte. Pour déclarer sa PR ouverte dans le dépôt
@@ -1041,11 +1075,12 @@ Commit: `0123456789abcdef0123456789abcdef01234567`
 
 Conserve `workspace.root/.meloetta-publications/` entre redémarrages et
 réserve son écriture au service. Le registre associe tracker et ticket au dépôt
-cible, au dépôt de tête lorsqu’il diffère, aux branches, au SHA et au numéro de
-PR. Une association historique sans dépôt de tête reste lisible : la tête est
-alors le dépôt cible. Une réservation avant le push protège les reprises après
-perte de réponse. En cas de changement de périmètre, rétablis les autorisations
-initiales pour reprendre une PR.
+cible, au dépôt de tête lorsqu’il diffère, aux branches réellement choisies, au
+SHA et au numéro de PR. Une association historique sans dépôt de tête reste
+lisible : la tête est alors le dépôt cible. Une réservation avant le push protège
+les reprises après perte de réponse. Une reprise conserve cette cible et cette PR :
+un autre nom de cible est refusé. En cas de changement de périmètre, rétablis les
+autorisations initiales pour reprendre une PR.
 
 Pour migrer, ajoute `branches` et passe les deux noms à chaque publication.
 Garde la cible historique et autorise `"meloetta/GH-{issue}"` ou, pour un
@@ -1084,18 +1119,18 @@ travail est conservée.
 Si GitHub calcule encore la possibilité de fusionner la PR, Meloetta poursuit
 le suivi. Lorsqu’un conflit est confirmé pour le SHA publié, le tableau de bord
 affiche « Conflit de fusion avec la branche de base ». Meloetta récupère la
-branche de base depuis GitHub avec son jeton de publication dans un dépôt
-temporaire isolé, puis importe `refs/remotes/meloetta/<base>` dans la copie du
-ticket sans modifier le clone source. Une panne de récupération réessaie la
-synchronisation après un délai croissant. Après import et délai de relance,
-l’agent peut fusionner la base hors ligne, sans rebase, exécuter les vérifications
-du workflow et republier sur la même PR avec `github_publish` puis
-`github_handoff`.
+cible associée à la PR depuis GitHub avec son jeton de publication dans un dépôt
+temporaire isolé, puis importe `refs/remotes/meloetta/<cible>` dans la copie du
+ticket sans modifier le clone source ni les commits locaux. Une panne de
+récupération réessaie la synchronisation après un délai croissant. Après import
+et délai de relance, l’agent peut fusionner cette référence hors ligne, sans
+rebase, exécuter les vérifications du workflow et republier sur la même PR avec
+`github_publish` puis `github_handoff`.
 
 Après la remise, Meloetta continue à vérifier les PR ouvertes et prêtes pour
 revue qui correspondent à une publication et à une copie du workflow. Si une
-évolution de la branche de base introduit un conflit confirmé, il synchronise
-la base, repasse la même PR en brouillon et réactive le ticket.
+évolution de la cible associée introduit un conflit confirmé, il synchronise
+cette référence, repasse la même PR en brouillon et réactive le ticket.
 La résolution reprend dans la copie existante. Le commit de correction doit
 passer la CI avant que la PR soit remise en revue.
 

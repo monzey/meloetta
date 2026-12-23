@@ -44,17 +44,21 @@ impl Publisher {
         }
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
+        // GitHub only accepts exact base names. Scan open PRs once for mixed policies.
+        let scan_all = self.targets().iter().any(|rule| rule.ends_with('*'));
         for base in self.targets() {
             for page in 1u64.. {
                 let mut url = self.url(&["pulls"]);
                 url.query_pairs_mut().extend_pairs([
                     ("state", "open"),
-                    ("base", base),
                     ("per_page", "100"),
                     ("sort", "created"),
                     ("direction", "asc"),
                     ("page", &page.to_string()),
                 ]);
+                if !scan_all {
+                    url.query_pairs_mut().append_pair("base", base);
+                }
                 let data = self.api.request(Method::GET, url, None).await?;
                 let pulls = data.as_array().ok_or("invalid GitHub pull request page")?;
                 for pull in pulls {
@@ -67,6 +71,9 @@ impl Publisher {
                 if pulls.len() < 100 {
                     break;
                 }
+            }
+            if scan_all {
+                break;
             }
         }
         Ok(candidates)
@@ -85,6 +92,10 @@ impl Publisher {
             .parse::<u64>()
             .ok()?;
         let scope = self.resume(issue).ok()?;
+        let pull_base = pull["base"]["ref"].as_str()?;
+        if !scope.allows_target(pull_base) {
+            return None;
+        }
         let number = scope.pull_number(pull, branch)?;
         let identifier = format!("GH-{issue}");
         if !scope.can_lookup(issue)

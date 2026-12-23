@@ -109,11 +109,22 @@ impl Api for FakeGitHub {
                 ("GET", "/repos/test/project/branches/release%2Fstable") => json!({
                     "name": if state.wrong_base { "main" } else { "release/stable" }
                 }),
+                ("GET", path) if path.starts_with("/repos/test/project/branches/") => {
+                    let name = path
+                        .trim_start_matches("/repos/test/project/branches/")
+                        .replace("%2F", "/");
+                    if git_ref(&self.remote, &format!("refs/heads/{name}")).is_none() {
+                        return Err("GitHub returned HTTP 404".into());
+                    }
+                    json!({ "name": name })
+                }
                 ("GET", "/repos/test/project/pulls") => {
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
                     assert!(matches!(query["state"].as_ref(), "open" | "all"));
-                    if query.contains_key("base") {
-                        assert_eq!(query["base"], "release/stable");
+                    if !query.contains_key("head") {
+                        if let Some(base) = query.get("base") {
+                            assert_eq!(base, "release/stable");
+                        }
                         if state.paginate_ready_reviews && query["page"] == "1" {
                             return Ok(json!(vec![pull("another-base"); 100]));
                         }
@@ -147,9 +158,15 @@ impl Api for FakeGitHub {
                 ("POST", "/graphql") => {
                     let payload = payload.unwrap();
                     let query = payload["query"].as_str().unwrap();
+                    let base_name = state
+                        .pull
+                        .as_ref()
+                        .and_then(|pull| pull["base"]["ref"].as_str())
+                        .unwrap_or("release/stable")
+                        .to_owned();
                     let mut scope = json!({
                         "number": 27, "state": "OPEN", "headRefName": self.branch,
-                        "baseRefName": "release/stable", "repository": {"nameWithOwner": "test/project"},
+                        "baseRefName": base_name, "repository": {"nameWithOwner": "test/project"},
                         "headRepository": {"nameWithOwner": repo},
                         "isDraft": false, "headRefOid": git_ref(&self.remote, &head_ref)
                     });
@@ -299,17 +316,18 @@ impl Api for FakeGitHub {
                     }
                     assert!(state.pull.is_none(), "duplicate pull request");
                     let payload = payload.unwrap();
-                    assert!(matches!(
-                        payload["base"].as_str(),
-                        Some("release/stable" | "main" | "develop")
-                    ));
+                    let base_name = payload["base"].as_str().unwrap();
+                    assert!(
+                        git_ref(&self.remote, &format!("refs/heads/{base_name}")).is_some(),
+                        "pull request base {base_name} is absent from the publication repository"
+                    );
                     if state.fork_root.is_some() {
                         assert_eq!(payload["head"], format!("alice:{}", self.branch));
                     } else {
                         assert_eq!(payload["head"], self.branch);
                     }
                     assert!(payload.get("head_repo").is_none());
-                    let mut pull = pull(payload["base"].as_str().unwrap());
+                    let mut pull = pull(base_name);
                     pull["head"]["ref"] = json!(self.branch);
                     pull["head"]["repo"]["full_name"] = json!(repo);
                     pull["title"] = payload["title"].clone();
@@ -523,6 +541,17 @@ impl Fixture {
         git_fixture(&cwd, &["init", "-q", "--template="]);
         git_fixture(&remote, &["init", "-q", "--bare", "--template="]);
         let commit = commit_fixture(&cwd, "test change");
+        git_fixture(
+            &cwd,
+            &[
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "HEAD:refs/heads/release/stable",
+                "HEAD:refs/heads/main",
+                "HEAD:refs/heads/develop",
+            ],
+        );
         let github = Arc::new(FakeGitHub {
             remote: remote.clone(),
             tracker_repository,
@@ -3384,7 +3413,7 @@ async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
         .with_policy(
             crate::workflow::BranchPolicy {
                 sources: vec!["feature/".into()],
-                targets: vec!["develop".into()],
+                targets: vec!["dev*".into()],
             },
             fixture.temp.path(),
         )
@@ -3404,7 +3433,9 @@ async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
         let mut state = fixture.github.state.lock().unwrap();
         state.label = true;
         state.ci = Some("success");
+        state.pull.as_mut().unwrap()["draft"] = json!(false);
     }
+    assert_eq!(publisher.ready_reviews().await.unwrap().len(), 1);
     let mut tracked = None;
     assert!(
         publisher
@@ -3572,12 +3603,33 @@ async fn workspace_start_and_available_targets_are_independent() {
         .with_policy(
             crate::workflow::BranchPolicy {
                 sources: vec!["feature/".into()],
-                targets: vec!["develop".into()],
+                targets: vec!["develop".into(), "feat-*".into()],
             },
             f.temp.path(),
         )
         .unwrap();
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/feat-other"],
+    );
     host.sync(&f.cwd).await.unwrap();
+    assert_eq!(git_ref(&f.cwd, "refs/remotes/meloetta/feat-other"), None);
+    let args = json!({"target":"feat-dashboard"});
+    let ticket = review_ticket(true);
+    assert!(host.prepare_target(&ticket, &f.cwd, &args).await.is_err());
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/feat-dashboard"],
+    );
+    std::fs::write(f.cwd.join("local"), "keep").unwrap();
+    let local = host.prepare_target(&ticket, &f.cwd, &args).await.unwrap();
+    assert_eq!(local, "refs/remotes/meloetta/feat-dashboard");
+    assert_eq!(git_ref(&f.cwd, &local), Some(f.commit.clone()));
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("local")).unwrap(),
+        "keep"
+    );
+    assert!(host.resume(12).unwrap().binding.is_none());
     assert_eq!(git_ref(&f.cwd, "HEAD"), Some(f.commit));
     assert_eq!(
         git_ref(&f.cwd, "refs/remotes/meloetta/develop"),
@@ -3619,6 +3671,17 @@ async fn fork_publication_registration_revision_and_scope() {
     let f = Fixture::new();
     let upstream = f.temp.path().join("upstream");
     git_fixture(&f.cwd, &["init", "--bare", upstream.to_str().unwrap()]);
+    // The target repository must already contain the base. Publication refreshes
+    // it there before pushing the source branch to the fork only.
+    git_fixture(
+        &f.cwd,
+        &[
+            "push",
+            "-q",
+            upstream.to_str().unwrap(),
+            "HEAD:refs/heads/release/stable",
+        ],
+    );
     let publisher = |root: &Path| {
         let mut host = fake_publisher(&f.github, true)
             .with_head_repository("alice/project", Some("fork-token".into()))
@@ -3799,4 +3862,226 @@ fn historical_same_repository_binding_remains_readable() {
     )
     .unwrap();
     assert!(host.resume(12).is_err());
+}
+
+#[test]
+fn explicit_prefixes_are_literal_and_protected() {
+    let f = Fixture::new();
+    let policy = |rule: &str| {
+        fake_publisher(&f.github, false).with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["task-{issue}-*".into(), "FEAT-*".into()],
+                targets: vec![rule.into()],
+            },
+            f.temp.path(),
+        )
+    };
+    for bad in ["*", "feat-**", "fe*at", "../*", "refs/heads/*"] {
+        assert!(policy(bad).is_err());
+    }
+    let host = policy("feat-*").unwrap();
+    assert!(
+        host.clone()
+            .select(12, "task-12-cart", "feat-dashboard")
+            .is_ok()
+    );
+    for target in ["feat-", "feat-../x", "feat-*", "other"] {
+        assert!(host.clone().select(12, "task-12-cart", target).is_err());
+    }
+    assert!(
+        host.clone()
+            .select(12, "FEAT-other", "feat-dashboard")
+            .is_err()
+    );
+}
+
+#[test]
+fn publish_tool_accepts_a_target_only_fetch() {
+    let spec = Publisher::tool_spec();
+    let description = spec["description"].as_str().unwrap();
+    assert!(description.contains("refs/remotes/meloetta"));
+    assert_eq!(spec["inputSchema"]["required"], json!(["target"]));
+    let forms = spec["inputSchema"]["oneOf"].as_array().unwrap();
+    assert!(forms.iter().any(|form| form["maxProperties"] == json!(1)));
+    assert!(forms.iter().any(|form| {
+        form["required"].as_array().is_some_and(|required| {
+            required.contains(&json!("commit")) && required.contains(&json!("body"))
+        })
+    }));
+}
+
+#[tokio::test]
+async fn late_prefix_target_is_fetched_published_and_kept_on_resume() {
+    let f = Fixture::for_tracker("test/project", "feature/cart");
+    let remote = f.github.remote.to_str().unwrap();
+    let target_ref = "refs/remotes/meloetta/feat-dashboard";
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/feat-other"],
+    );
+    let host = fake_publisher(&f.github, true)
+        .with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["feature/".into(), "task-{issue}-*".into()],
+                targets: vec!["develop".into(), "feat-*".into()],
+            },
+            f.temp.path(),
+        )
+        .unwrap();
+    host.sync(&f.cwd).await.unwrap();
+    assert_eq!(git_ref(&f.cwd, "HEAD"), Some(f.commit.clone()));
+    assert_eq!(
+        git_ref(&f.cwd, "refs/remotes/meloetta/develop"),
+        Some(f.commit.clone())
+    );
+    assert_eq!(git_ref(&f.cwd, "refs/remotes/meloetta/feat-other"), None);
+    assert_eq!(git_ref(&f.cwd, target_ref), None);
+
+    let ticket = review_ticket(true);
+    std::fs::write(f.cwd.join("local"), "keep").unwrap();
+    let absent = host
+        .prepare_target(&ticket, &f.cwd, &json!({"target": "feat-dashboard"}))
+        .await
+        .unwrap_err();
+    assert!(absent.contains("fetch_base"), "{absent}");
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("local")).unwrap(),
+        "keep"
+    );
+    let outside = host
+        .prepare_target(&ticket, &f.cwd, &json!({"target": "other"}))
+        .await
+        .unwrap_err();
+    assert!(outside.starts_with("request:"), "{outside}");
+
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, "HEAD:refs/heads/feat-dashboard"],
+    );
+    let (events, _received) = mpsc::unbounded_channel();
+    let run = Run {
+        key: 1,
+        agent_kind: crate::workflow::AgentKind::Codex,
+        ticket: ticket.clone(),
+        cwd: f.cwd.clone(),
+        review_target: None,
+        prompt: String::new(),
+        max_turns: 1,
+        secrets: Default::default(),
+    };
+    let mut session = PublicationSession::default();
+    let fetched = session
+        .call(
+            &host,
+            &run,
+            &events,
+            TOOL_NAME,
+            &json!({"target": "feat-dashboard"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched, target_ref);
+    assert!(!session.publication_requested);
+    assert_eq!(git_ref(&f.cwd, target_ref), Some(f.commit.clone()));
+    assert_eq!(git_ref(&f.cwd, "refs/remotes/meloetta/feat-other"), None);
+    assert!(host.resume(12).unwrap().binding.is_none());
+    assert_eq!(f.github.state.lock().unwrap().create_attempts, 0);
+
+    let mut args = json!({
+        "source": "feature/cart",
+        "target": "feat-missing",
+        "commit": f.commit,
+        "body": "Delivery"
+    });
+    let missing = host.publish(&ticket, &f.cwd, &args).await.unwrap_err();
+    assert!(missing.contains("destination"), "{missing}");
+    assert_eq!(f.github.state.lock().unwrap().create_attempts, 0);
+    assert!(git_ref(&f.github.remote, "refs/heads/feature/cart").is_none());
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("local")).unwrap(),
+        "keep"
+    );
+
+    args["target"] = json!("feat-dashboard");
+    let published = host.publish(&ticket, &f.cwd, &args).await.unwrap();
+    assert_eq!(published.number, 27);
+    assert_eq!(
+        f.github.state.lock().unwrap().pull.as_ref().unwrap()["base"]["ref"],
+        "feat-dashboard"
+    );
+    assert_eq!(host.resume(12).unwrap().base, "feat-dashboard");
+    assert_eq!(git_ref(&f.cwd, "HEAD"), Some(f.commit.clone()));
+
+    args["target"] = json!("feat-other");
+    assert!(host.publish(&ticket, &f.cwd, &args).await.is_err());
+    args["target"] = json!("develop");
+    assert!(host.publish(&ticket, &f.cwd, &args).await.is_err());
+    {
+        let state = f.github.state.lock().unwrap();
+        assert_eq!((state.create_attempts, state.update_attempts), (1, 0));
+    }
+    args["target"] = json!("feat-dashboard");
+
+    {
+        let mut state = f.github.state.lock().unwrap();
+        let pull = state.pull.as_mut().unwrap();
+        pull["draft"] = json!(false);
+        pull["mergeable"] = json!(false);
+        pull["mergeable_state"] = json!("dirty");
+        pull["base"]["sha"] = json!(f.commit);
+    }
+    assert_eq!(host.ready_reviews().await.unwrap().len(), 1);
+    f.github.state.lock().unwrap().pull.as_mut().unwrap()["base"]["ref"] = json!("release/stable");
+    assert!(host.ready_reviews().await.unwrap().is_empty());
+    f.github.state.lock().unwrap().pull.as_mut().unwrap()["base"]["ref"] = json!("feat-dashboard");
+    let check = host.follow_review(&ticket, &f.cwd, &published).await;
+    let ReviewOutcome::Conflicting(conflict) = check.outcome else {
+        panic!(
+            "expected a conflict on the associated target, got {:?}",
+            check.outcome
+        );
+    };
+    assert_eq!(conflict.base, "feat-dashboard");
+    assert_eq!(conflict.base_sha, f.commit);
+    let feedback: serde_json::Value =
+        serde_json::from_str(&host.feedback(&ticket, &json!({}), |_| {}).await.unwrap()).unwrap();
+    assert_eq!(feedback["source"], "feature/cart");
+    assert_eq!(feedback["target"], "feat-dashboard");
+    assert_eq!(feedback["pull_request"], published.pull_url);
+
+    let side = f.temp.path().join("side");
+    git_fixture(
+        &f.cwd,
+        &["clone", "-q", "--no-local", ".", side.to_str().unwrap()],
+    );
+    std::fs::write(side.join("advance"), "target moved\n").unwrap();
+    git_fixture(&side, &["add", "advance"]);
+    let tip = commit_fixture(&side, "target moved");
+    git_fixture(
+        &side,
+        &["push", "-q", remote, "HEAD:refs/heads/feat-dashboard"],
+    );
+    let synced = host.sync_review_base(&f.cwd, &conflict).await.unwrap();
+    assert_eq!(synced, target_ref);
+    assert_eq!(git_ref(&f.cwd, target_ref), Some(tip.clone()));
+    assert_eq!(git_ref(&f.cwd, "HEAD"), Some(f.commit.clone()));
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("local")).unwrap(),
+        "keep"
+    );
+
+    let local = commit_fixture(&f.cwd, "local only");
+    std::fs::write(f.cwd.join("local"), "edited").unwrap();
+    git_fixture(
+        &f.cwd,
+        &["push", "-q", remote, ":refs/heads/feat-dashboard"],
+    );
+    let removed = host.sync_review_base(&f.cwd, &conflict).await.unwrap_err();
+    assert!(removed.contains("fetch_base"), "{removed}");
+    assert_eq!(git_ref(&f.cwd, "HEAD"), Some(local));
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("local")).unwrap(),
+        "edited"
+    );
+    assert_eq!(git_ref(&f.cwd, target_ref), Some(tip));
 }
