@@ -1241,8 +1241,8 @@ tag existant si le déclenchement automatique n’a pas eu lieu.
 ### Proposer la mise à jour dans Bonsly
 
 À chaque push de tag `v*`, [Bump Bonsly](.github/workflows/bump-bonsly.yml)
-propose une PR vers `monzey/bonsly:master` pour `nixos/flake.nix` et
-`nixos/flake.lock`. Il épingle `meloetta` sur `refs/tags/<tag>`, y compris
+propose une PR vers `monzey/bonsly:master` pour `flake.nix` et
+`flake.lock` à la racine du dépôt. Il épingle `meloetta` sur `refs/tags/<tag>`, y compris
 lorsque l'entrée est écrite `github:monzey/meloetta/<tag>`. Les autres
 entrées racine, dont `bonsly-private`, restent inchangées. La fermeture de
 dépendances propre à Meloetta peut suivre cette révision. La fusion reste

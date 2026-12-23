@@ -39,7 +39,7 @@ jobs:
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
 
       - name: Mettre à jour uniquement Meloetta
-        working-directory: bonsly/nixos
+        working-directory: bonsly
         env:
           NIX_CONFIG: access-tokens = github.com=${{ secrets.BONSLY_BUMP_TOKEN }}
           BONSLY_BUMP_TOKEN: ${{ secrets.BONSLY_BUMP_TOKEN }}
@@ -61,8 +61,8 @@ jobs:
           base: master
           branch: automation/meloetta-${{ env.TAG }}
           add-paths: |
-            nixos/flake.nix
-            nixos/flake.lock
+            flake.nix
+            flake.lock
           title: 'chore(meloetta): passer à ${{ env.TAG }}'
           commit-message: 'chore(meloetta): passer à ${{ env.TAG }}'
           body: 'Mise à jour de monzey/meloetta vers `${{ env.TAG }}`. Vérifier la CI de Bonsly avant fusion.'

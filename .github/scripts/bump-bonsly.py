@@ -1,4 +1,4 @@
-"""Run from the nixos directory of a clean Bonsly checkout."""
+"""Run from the root of a clean Bonsly checkout."""
 
 import json
 from pathlib import Path
