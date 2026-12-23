@@ -8,6 +8,12 @@
   Orchestrateur en <strong>Rust</strong> qui pilote des sessions d’agents IA depuis <strong>GitHub Issues</strong> et <strong>GitHub Projects v2</strong>, avec un workspace Git isolé par ticket et un packaging <strong>Nix</strong>.
 </p>
 
+<p align="center">
+  <a href="https://github.com/monzey/meloetta/actions/workflows/nix.yml"><img src="https://github.com/monzey/meloetta/actions/workflows/nix.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/monzey/meloetta/releases"><img src="https://img.shields.io/github/v/release/monzey/meloetta" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Licence Apache-2.0" /></a>
+</p>
+
 ---
 
 ## En bref
