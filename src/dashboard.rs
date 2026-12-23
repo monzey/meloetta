@@ -1089,6 +1089,9 @@ fn catalog_body(sources: &[CatalogSource], instance_slots: u64) -> Value {
                 "seconds_running": 0.0
             })),
             "activity": activity_line(&snapshot),
+            "next_retry_at": earliest_retry(&snapshot),
+            "ci_ok": ci_ok_count(&snapshot),
+            "failed_identifier": failed_identifier(&snapshot),
             "draining": row_draining,
         }));
     }
@@ -1114,6 +1117,44 @@ fn result_counts(snapshot: &Value) -> (u64, u64) {
         }
     }
     (ready, failed)
+}
+
+fn earliest_retry(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("retrying")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| row.get("due_at").and_then(Value::as_str))
+        .min()
+        .map(str::to_owned)
+}
+
+fn ci_ok_count(snapshot: &Value) -> u64 {
+    snapshot
+        .get("issues")
+        .and_then(Value::as_array)
+        .map(|issues| {
+            issues
+                .iter()
+                .filter(|issue| {
+                    issue.pointer("/last_result/event").and_then(Value::as_str)
+                        == Some("review_ready")
+                        && issue.pointer("/review/ci/status").and_then(Value::as_str)
+                            == Some("success")
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+fn failed_identifier(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("issues")?
+        .as_array()?
+        .iter()
+        .find(|issue| issue.pointer("/last_result/event").and_then(Value::as_str) == Some("failed"))
+        .and_then(|issue| issue.get("issue_identifier").and_then(Value::as_str))
+        .map(str::to_owned)
 }
 
 fn activity_line(snapshot: &Value) -> Option<String> {
@@ -1143,7 +1184,14 @@ fn activity_line(snapshot: &Value) -> Option<String> {
                 "tool" => "> ",
                 _ => "",
             };
-            let line = format!("{identifier} · {prefix}{summary}");
+            let body = format!("{prefix}{summary}");
+            let line = if identifier.is_empty() {
+                body
+            } else if body.is_empty() {
+                identifier.to_owned()
+            } else {
+                format!("{identifier} {body}")
+            };
             activities.push((at, line));
         }
     }
@@ -1656,7 +1704,7 @@ mod tests {
         });
         assert_eq!(
             activity_line(&snapshot).as_deref(),
-            Some("GH-3 · $ cargo test · GH-1 · > publish")
+            Some("GH-3 $ cargo test · GH-1 > publish")
         );
     }
 
@@ -1744,11 +1792,16 @@ mod tests {
             json["workflows"][0]["activity"]
                 .as_str()
                 .unwrap()
-                .contains("GH-1 · $ cargo test")
+                .contains("GH-1 $ cargo test")
         );
         assert_eq!(json["workflows"][1]["prefix"], "/workflows/2/");
         assert_eq!(json["workflows"][1]["counts"]["failed"], 1);
         assert_eq!(json["workflows"][1]["counts"]["ready"], 0);
+        assert!(json["workflows"][0]["next_retry_at"].is_null());
+        assert_eq!(json["workflows"][0]["ci_ok"], 0);
+        assert!(json["workflows"][0]["failed_identifier"].is_null());
+        assert_eq!(json["workflows"][1]["failed_identifier"], "GH-1");
+        assert_eq!(json["workflows"][1]["ci_ok"], 0);
 
         let root = get(&router, "/").await;
         let nested = get(&router, "/workflows/1/").await;

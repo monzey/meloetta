@@ -3,7 +3,7 @@ import { createStore, reconcile } from 'solid-js/store';
 import { catalogTotals, trackerContext } from './catalog.js';
 import Hub from './Hub.jsx';
 import { visibleResults } from './filters.js';
-import { duration, exactDuration, exactTokens, tokens as formatTokens } from './format.js';
+import { countdown, duration, exactDuration, exactTokens, plural, shortDuration, tokens as formatTokens } from './format.js';
 import { agents, connectionLabels, labels, reason } from './labels.js';
 import { connectCatalog, connectDashboard, fetchIssueDetail, loadWorkflowCatalog, postOperator, retryIssue } from './live.js';
 import Metrics from './Metrics.jsx';
@@ -64,13 +64,25 @@ function TicketIdentity(props) {
   );
 }
 
+function pullNumber(url) {
+  const match = String(url ?? '').match(/\/pull\/(\d+)/);
+  return match ? `#${match[1]}` : '';
+}
+
+function copyStatus(row) {
+  if (row.review?.pull_url) return 'PR publiée';
+  if (row.phase === 'handing_off') return 'remise en revue';
+  if (row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')) return 'en attente';
+  return 'copie active';
+}
+
 function ResultAgent(props) {
   const seconds = () => props.attempt.seconds_running;
   return (
     <>
       {agents[props.attempt.agent_kind] ?? props.attempt.agent_kind ?? '—'}
       <Show when={seconds() != null}>
-        {' · '}<span title={exactDuration(seconds())}>{duration(seconds()).replaceAll(' ', '')}</span>
+        {' · '}<span title={exactDuration(seconds())}>{shortDuration(seconds())}</span>
       </Show>
     </>
   );
@@ -140,6 +152,10 @@ export function SnapshotView(props) {
     ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000
     : 0;
   const quotas = createMemo(() => (props.snapshot.running ?? []).filter((row) => row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')));
+  const nextRetryAt = createMemo(() => {
+    const times = (props.snapshot.retrying ?? []).map((row) => Date.parse(row.due_at)).filter(Number.isFinite);
+    return times.length ? Math.min(...times) : null;
+  });
 
   return (
     <div class="ops">
@@ -161,15 +177,23 @@ export function SnapshotView(props) {
         </section>
 
         <section class="panel" aria-labelledby="retrying">
-          <h2 id="retrying">Relances <span class="section-count">{props.snapshot.counts.retrying}</span></h2>
+          <header class="panel-heading">
+            <h2 id="retrying">Relances <span class="section-count">{props.snapshot.counts.retrying}</span></h2>
+            <Show when={nextRetryAt() != null}>
+              <strong class="countdown panel-countdown" title={exactDuration((nextRetryAt() - props.now) / 1000)}>
+                {countdown((nextRetryAt() - props.now) / 1000)}
+              </strong>
+            </Show>
+          </header>
           <For each={props.snapshot.retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
             {(row) => (
               <article class="subcard">
                 <p class="mono retry-id">
+                  <span class="retry-kicker">Relance · </span>
                   <Show when={row.issue_url} fallback={<span class="ticket-id">{row.issue_identifier}</span>}>
                     <a class="ticket-id" href={row.issue_url}>{row.issue_identifier}</a>
                   </Show>
-                  {' · '}Tentative {row.attempt}
+                  <span class="retry-attempt">{' · '}Tentative {row.attempt}</span>
                   <Show when={row.agent_kind}> · <AgentBadge kind={row.agent_kind} /></Show>
                 </p>
                 <p class="ticket-title">{row.issue_title}</p>
@@ -197,7 +221,12 @@ export function SnapshotView(props) {
             <Show when={props.snapshot.running.length > 0} fallback={<p class="empty">Aucune copie active.</p>}>
               <ul class="copy-list">
                 <For each={props.snapshot.running}>
-                  {(row) => <li><span class="ticket-id">{row.issue_identifier}</span> · {agents[row.agent_kind] ?? row.agent_kind}</li>}
+                  {(row) => (
+                    <li>
+                      <span class="ticket-id">{row.issue_identifier}</span>
+                      <span class="copy-status">{copyStatus(row)}</span>
+                    </li>
+                  )}
                 </For>
               </ul>
             </Show>
@@ -220,7 +249,7 @@ export function SnapshotView(props) {
                   <TicketIdentity row={row} />
                   <div class="ticket-actions">
                     <Show when={row.review?.pull_url}>
-                      <a href={row.review.pull_url} aria-label={`PR de ${row.issue_identifier}`}>PR {row.review.pull_url?.match(/\/pull\/(\d+)/)?.[1]?.replace(/^/, '#') ?? '↗'}</a>
+                      <a href={row.review.pull_url} aria-label={`PR de ${row.issue_identifier}`}>PR {pullNumber(row.review.pull_url) || '↗'}</a>
                     </Show>
                     <CiStatus review={row.review} now={props.now} compact />
                     <DetailButton row={row} selected={props.selected} onSelect={props.onSelect} />
@@ -229,11 +258,22 @@ export function SnapshotView(props) {
                 <div class="attempt-line">
                   <AttemptStatus row={row} />
                   <p class="attempt-metrics-line mono">
+                    <Show when={row.turn_count != null}>
+                      <span class="mobile-tour">
+                        <Show when={row.max_turns} fallback={plural(row.turn_count ?? 0, 'tour')}>
+                          Tour {row.turn_count}/{row.max_turns}
+                        </Show>
+                        {' · '}
+                      </span>
+                    </Show>
                     <span title={exactDuration(row.seconds_running + elapsed())}>{duration(row.seconds_running + elapsed())}</span>
                     {' · '}
                     <span title={exactTokens(row.tokens?.input_tokens)}>{formatTokens(row.tokens?.input_tokens)} in</span>
                     {' / '}
                     <span title={exactTokens(row.tokens?.output_tokens)}>{formatTokens(row.tokens?.output_tokens)} out</span>
+                    <Show when={row.review?.pull_url}>
+                      <a class="mobile-pr" href={row.review.pull_url}>{' · '}PR {pullNumber(row.review.pull_url) || '↗'}</a>
+                    </Show>
                   </p>
                 </div>
                 <CurrentActivity step={row.current_activity} now={props.now} />
@@ -577,30 +617,34 @@ export default function App() {
           </main>
         </Show>
       }>
-        <header class="topbar">
-          <div class="brand">
-            <span class="mark" aria-hidden="true">M</span>
-            <div>
-              <h1>{'MELOETTA // INSTANCE'}</h1>
-              <p class="context">{catalogTotals(catalog()).loaded} workflows chargés · {globalThis.location?.host}</p>
+        <div class="hub-shell">
+          <header class="topbar">
+            <div class="brand">
+              <span class="mark" aria-hidden="true">M</span>
+              <div>
+                <h1>{'MELOETTA // INSTANCE'}</h1>
+                <p class="context">{catalogTotals(catalog()).loaded} workflows chargés · {globalThis.location?.host}</p>
+              </div>
             </div>
-          </div>
-          <div class="topbar-actions">
-            <Show when={hubSlots()}>
-              {(slots) => <span class="pill">SLOTS INSTANCE {slots().used} / {slots().configured}</span>}
-            </Show>
-            <ConnectionPill connection={connection()} />
-            <OperatorControls drainLabel="Drainer l'instance" drainPath="/workflows/1/api/v1/drain" draining={catalog()?.draining} />
-          </div>
-        </header>
-        <main class="shell-body">
-          <Hub catalog={catalog()} now={now()} receivedAt={receivedAt()} live={connection() === 'live'} />
-        </main>
-        <footer class="instance-footer">
-          <span class="mono">meloetta {catalog().version}</span>
-          <span>{catalog().draining ? 'Drain en cours' : 'Instance active · Drain inactif'}</span>
-          <span>{catalogTotals(catalog()).loaded} workflows · {hubSlots()?.used ?? 0}/{hubSlots()?.configured ?? 0} slots</span>
-        </footer>
+            <div class="topbar-actions">
+              <Show when={hubSlots()}>
+                {(slots) => <span class="pill">SLOTS INSTANCE {slots().used} / {slots().configured}</span>}
+              </Show>
+              <ConnectionPill connection={connection()} />
+              <OperatorControls drainLabel="Drainer l'instance" drainPath="/workflows/1/api/v1/drain" draining={catalog()?.draining} />
+            </div>
+          </header>
+          <main class="shell-body">
+            <Hub catalog={catalog()} now={now()} receivedAt={receivedAt()} live={connection() === 'live'} />
+          </main>
+          <footer class="instance-footer">
+            <span class="mono">meloetta {catalog().version} · API locale {globalThis.location?.host}</span>
+            <span>
+              Workspaces isolés : {hubSlots()?.used ?? 0} {(hubSlots()?.used ?? 0) > 1 ? 'copies actives' : 'copie active'}
+              {' · '}Drain : {catalog().draining ? 'en cours' : 'inactif'}
+            </span>
+          </footer>
+        </div>
       </Show>
 
       <dialog

@@ -12,6 +12,6 @@
 ## US4 — lire un titre long
 - [X] T006 [US4] Réordonner la vue à 390 px dans dashboard/src/style.css.
 ## Validation
-- [ ] T007 Contrôler dashboard/src/style.css, README.md, tests npm, build, Cargo et Playwright selon quickstart.md.
+- [X] T007 Contrôler dashboard/src/style.css, README.md, tests npm, build, Cargo et Playwright selon quickstart.md. Le Playwright local n’a pas pu télécharger Chromium (403). La suite e2e reste dans `nix.yml`.
 ## Ordre
 Après T002, le hub peut avancer en parallèle des opérations. Valider chaque écran en commençant par le hub puis intégrer les styles communs avant T007.

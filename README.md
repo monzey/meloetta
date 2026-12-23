@@ -792,7 +792,11 @@ confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même
 bundle et `GET /api/v1/workflows` décrit l’instance (rangs, préfixes
 `/workflows/<rang>/`, compteurs, créneaux, tokens et activité assainie, sans
 secret). Le hub affiche les deux activités en cours les plus récentes par
-workflow ou, à défaut, la première relance disponible.
+workflow (`GH-104 $ commande · GH-107 > outil`) ou, à défaut, la première
+relance disponible. Les tuiles indiquent la prochaine relance, le nombre de CI
+vertes parmi les PR prêtes et un identifiant d’échec définitif lorsque ces
+données sont présentes. Le catalogue ajoute pour cela `next_retry_at`, `ci_ok`
+et `failed_identifier` (nuls s’ils manquent).
 Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
 mode mono-workflow, `/api/v1/workflows` reste une route de ticket et répond
 `404`.

@@ -6,6 +6,18 @@ import {
   ActivityHeading, AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus, Timestamp,
 } from './TicketStatus.jsx';
 
+function linkedNumber(url, kind) {
+  const match = String(url ?? '').match(new RegExp(`/${kind}/(\\d+)`));
+  return match ? ` #${match[1]}` : '';
+}
+
+function ciLinkLabel(status) {
+  if (status === 'success') return 'CI réussie';
+  if (status === 'pending') return 'CI en cours';
+  if (status === 'failed') return 'CI échec';
+  return 'CI';
+}
+
 function GitStat(props) {
   const additions = () => props.file.additions ?? 0;
   const deletions = () => props.file.deletions ?? 0;
@@ -164,13 +176,13 @@ export default function TicketDetail(props) {
               <div class="detail-links">
                 <div class="detail-links-main">
                   <Show when={detail().issue_url}>
-                    <a href={detail().issue_url}>Issue ↗</a>
+                    <a href={detail().issue_url}>Issue{linkedNumber(detail().issue_url, 'issues')} ↗</a>
                   </Show>
                   <Show when={detail().review}>
-                    <a href={detail().review.pull_url}>PR ↗</a>
+                    <a class="pr-link" href={detail().review.pull_url}>PR{linkedNumber(detail().review.pull_url, 'pull')} ↗</a>
                   </Show>
                   <Show when={ci()?.run_url}>
-                    <a href={ci().run_url}>Run CI ↗</a>
+                    <a href={ci().run_url} data-ci={ci().status}>{ciLinkLabel(ci().status)} ↗</a>
                   </Show>
                 </div>
                 <Show when={canRetry()}>
@@ -243,7 +255,25 @@ export default function TicketDetail(props) {
             </section>
 
             <section aria-labelledby="detail-git">
-              <h3 id="detail-git">Aperçu Git (copie isolée)</h3>
+              <header class="panel-heading git-heading">
+                <h3 id="detail-git">Aperçu Git (copie isolée)</h3>
+                <Show when={detail().git}>
+                  {(git) => (
+                    <p class="git-meta">
+                      <span>{git().branch ?? 'HEAD détaché'}</span>
+                      <Show when={git().head_short_sha}>
+                        {' · '}HEAD <code title={git().head_sha}>{git().head_short_sha}</code>
+                      </Show>
+                      <Show when={git().base_ref}>
+                        {' · '}base <code>{git().base_ref}</code>
+                      </Show>
+                      <Show when={git().commits_ahead_total != null}>
+                        {' '}(+{number.format(git().commits_ahead_total)} {git().commits_ahead_total > 1 ? 'commits' : 'commit'})
+                      </Show>
+                    </p>
+                  )}
+                </Show>
+              </header>
               <Show
                 when={detail().git}
                 fallback={
@@ -254,23 +284,6 @@ export default function TicketDetail(props) {
               >
                 {(git) => (
                   <div class="git-overview">
-                    <dl class="git-meta">
-                      <div>
-                        <dt>Branche</dt>
-                        <dd>{git().branch ?? 'HEAD détaché'}</dd>
-                      </div>
-                      <div>
-                        <dt>HEAD</dt>
-                        <dd><code title={git().head_sha}>{git().head_short_sha}</code></dd>
-                      </div>
-                      <Show when={git().base_ref}>
-                        <div>
-                          <dt>Base</dt>
-                          <dd><code>{git().base_ref}</code></dd>
-                        </div>
-                      </Show>
-                    </dl>
-
                     <details>
                       <summary>Commits locaux en avance <span class="section-count">{number.format(git().commits_ahead_total)}</span>
                       </summary>

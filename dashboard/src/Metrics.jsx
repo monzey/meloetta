@@ -1,5 +1,5 @@
 import { For, Show, createMemo } from 'solid-js';
-import { duration, exactDuration, exactTokens, tokens } from './format.js';
+import { duration, exactDuration, exactTokens, shortDuration, tokens } from './format.js';
 import { agents } from './labels.js';
 import { AgentBadge } from './TicketStatus.jsx';
 
@@ -9,7 +9,7 @@ function DurationMetric(props) {
   return (
     <div>
       <dt>{props.label}</dt>
-      <dd title={exactDuration(props.value)}>{duration(props.value)}</dd>
+      <dd title={exactDuration(props.value)}>{props.compact ? shortDuration(props.value) : duration(props.value)}</dd>
     </div>
   );
 }
@@ -58,7 +58,7 @@ function Totals(props) {
       <TokenSplit usage={props.usage} />
       <dl class="metrics" aria-label={props.label}>
         <Counters usage={props.usage} legend />
-        <DurationMetric label="Durée cumulée" value={props.duration} />
+        <DurationMetric label="Durée cumulée" value={props.duration} compact={props.compact} />
       </dl>
     </>
   );
@@ -127,6 +127,7 @@ export default function Metrics(props) {
                           usage={usage()}
                           duration={usage().seconds_running + elapsed() * activeCount()}
                           label={`Compteurs ${agents[kind] ?? kind}`}
+                          compact
                         />
                       </div>
                     );

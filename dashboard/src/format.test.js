@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, relativeTime, tokens } from './format.js';
+import { absoluteTime, countdown, duration, exactDuration, exactTokens, plural, relativeTime, shortDuration, tokens } from './format.js';
 
 test('formats durations at each unit boundary and retains exact seconds', () => {
   for (const [seconds, expected] of [
@@ -12,6 +12,11 @@ test('formats durations at each unit boundary and retains exact seconds', () => 
   }
   assert.equal(exactDuration(3842.5), '3\u202f842,5 s');
   assert.equal(exactDuration(-2), '0 s');
+  for (const [seconds, expected] of [
+    [0, '0s'], [65, '1m 5s'], [60, '1m'], [185, '3m 5s'], [3600, '1h'], [3842, '1h 4m'], [86400, '1j'],
+  ]) {
+    assert.equal(shortDuration(seconds), expected);
+  }
 });
 
 test('formats French token counts with fixed scale thresholds and full titles', () => {

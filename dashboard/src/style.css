@@ -235,10 +235,12 @@ th { color: var(--subtle); font-size: 11px; font-weight: 600; letter-spacing: 0.
 .count-pills li { border-radius: 2px; padding: 2px 6px; font-family: var(--mono); font-size: 12px; }
 .agent-chain { display: flex; gap: 6px; flex-wrap: wrap; }
 
+.hub-shell { flex: 1; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .instance-footer {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+  margin-top: auto;
   padding: 8px 12px;
   border-radius: 4px;
   border: 1px solid var(--border);
@@ -448,7 +450,20 @@ td { background: var(--surface-alt); border: none; }
 .detail-title { font-size: 17px; font-weight: bold; }
 .detail-links { margin: 12px 0 0; }
 .detail-links-main a:first-child { color: var(--text); }
-.detail-links-main a:nth-child(2) { border-color: var(--info); }
+.detail-links-main a.pr-link { color: var(--info); border-color: var(--info); }
+.detail-links-main a[data-ci="success"] { color: var(--good); border-color: var(--good); }
+.detail-links-main a[data-ci="pending"] { color: var(--warning); border-color: var(--warning); }
+.detail-links-main a[data-ci="failed"] { color: var(--danger); border-color: var(--danger); }
+.git-heading { align-items: baseline; gap: 12px; }
+.git-heading h3 { margin: 0; flex: none; }
+.git-meta { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline .badge, .timeline time { text-transform: lowercase; }
+.timeline time::before { content: "· "; }
+.retry-kicker, .mobile-tour, .mobile-pr { display: none; }
+.ops-side .panel-countdown { position: static; max-width: none; }
+.ops-side .subcard .countdown { display: none; }
+.copy-list li { display: flex; justify-content: space-between; gap: 8px; }
+.copy-status { color: var(--muted); margin-left: auto; white-space: nowrap; }
 .detail-sections > section:not(:first-child) { background: var(--surface); padding: 11px; border: 1px solid var(--border); border-radius: 4px; }
 .detail-sections h3 { font-size: 11px; text-transform: uppercase; margin: 0 0 6px; }
 #detail-links, #detail-status { position: absolute; clip-path: inset(50%); }
@@ -459,7 +474,7 @@ td { background: var(--surface-alt); border: none; }
 .metric-grid > :nth-child(2) dd, .timeline [data-kind="command"] .activity-kind { color: var(--info); }
 .metric-grid > :nth-child(3) dd, .timeline [data-kind="file"] .activity-kind { color: var(--good); }
 .turn-summary { font: 12px/1.5 var(--mono); padding: 10px; }
-.git-meta { display: flex; flex-wrap: wrap; color: var(--info); margin: 0; }
+.git-meta { display: block; color: var(--info); margin: 0; }
 .git-meta div { display: flex; gap: 6px; }
 .git-overview summary { cursor: pointer; color: var(--muted); margin: 5px 0; }
 .git-files li, .timeline li { padding: 6px 8px; background: var(--surface-alt); border: 1px solid transparent; margin-top: 5px; border-radius: 2px; }
@@ -521,20 +536,36 @@ td { background: var(--surface-alt); border: none; }
   .workflow-card, .workflow-list { padding: 10px; }
   .agent-chain { margin: 0; }
   .ops-main h2 { font-size: 11px; }
-  .attempt-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 9px; }
+  .attempt-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 6px;
+    padding: 9px;
+  }
   .attempt-head, .ticket-identity, .attempt-line, .attempt-line .status-row { display: contents; }
-  .attempt-card > :is(.metadata, .status-block, .current-activity), .ticket-identity .ticket-title, .attempt-metrics-line { grid-column: 1 / -1; }
-  .ticket-identity h3, .ticket-identity .ticket-title { font-size: 12px; }
-  .attempt-line [data-agent] { grid-column: 2; grid-row: 1; justify-self: start; }
-  .ticket-actions { grid-column: 3; grid-row: 1; gap: 4px; max-width: 135px; }
+  .ticket-identity h3 { order: 1; font-size: 12px; }
+  .attempt-line [data-agent] { order: 2; grid-column: auto; grid-row: auto; justify-self: start; }
+  .ticket-actions { order: 3; grid-column: auto; grid-row: auto; gap: 4px; justify-self: end; max-width: none; }
+  .ticket-identity .ticket-title { order: 4; grid-column: 1 / -1; font-size: 12px; white-space: normal; }
+  .attempt-card .current-activity { order: 5; grid-column: 1 / -1; grid-row: auto; margin: 0; }
+  .attempt-metrics-line { order: 6; grid-column: 1 / -1; }
+  .attempt-card > .status-block, .attempt-card > .metadata { order: 7; grid-column: 1 / -1; }
   .ticket-actions .button { padding: 2px 6px; }
-  .attempt-card .current-activity { grid-row: 3; }
-  .attempt-line [data-tone], .attempt-line .metadata { grid-row: 4; font-size: 10px; }
-  .attempt-line [data-tone] { grid-column: 1 / 3; justify-self: start; }
-  .attempt-line .metadata { grid-column: 3; }
+  .attempt-line [data-tone], .attempt-line .metadata { display: none; }
   .attempt-metrics-line, .current-activity .activity-line { font-size: 11px; }
   .attempt-metrics-line::before { content: none; }
-  .current-activity { margin: 0; }
+  .mobile-tour, .mobile-pr { display: inline; }
+  .mobile-pr { color: var(--info); text-decoration: none; }
+  .ticket-actions a[aria-label^="PR"] { display: none; }
+  .current-activity time { display: none; }
+  .retry-kicker { display: inline; color: var(--warning); font-weight: 700; text-transform: uppercase; }
+  [aria-labelledby="retrying"] .retry-attempt,
+  [aria-labelledby="retrying"] .ticket-title,
+  [aria-labelledby="retrying"] .retry-id .badge { display: none; }
+  .ops-side .subcard .countdown { display: inline; }
+  .panel-countdown { display: none; }
   .results-table table { min-width: 0; }
   .results-table tr { margin-top: 7px; background: var(--surface-alt); border-radius: 2px; }
   .results-table .col-agent { font-size: 10px; white-space: nowrap; }
@@ -562,9 +593,10 @@ td { background: var(--surface-alt); border: none; }
   }
   .results-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; }
   .results-table tr {
+    position: relative;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
-    grid-template-areas: "id agent status status" "ticket ticket ticket action";
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "id agent status" "ticket ticket ticket";
     gap: 4px 8px;
     padding: 7px;
   }
@@ -573,7 +605,8 @@ td { background: var(--surface-alt); border: none; }
   .col-status { grid-area: status; justify-self: end; }
   .col-ticket { grid-area: ticket; }
   .col-agent { grid-area: agent; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
-  .col-action { grid-area: action; justify-self: end; }
+  .col-action { position: absolute; inset: 0; width: auto; padding: 0; }
+  .col-action .button { width: 100%; height: 100%; opacity: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {

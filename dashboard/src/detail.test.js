@@ -117,7 +117,7 @@ test('renders ticket titles across all sections and live current_activity on act
     assert.match(html, /GH-43.*data-tone="accent">COPIE REMISE/s);
     assert.match(html, /GH-44.*data-tone="success">PR PRÊTE · CI OK/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42".*data-tone="failure">CI ÉCHEC<.*Grok · .*1m05s/s);
+    assert.match(html, /href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42".*data-tone="failure">CI ÉCHEC<.*Grok · .*1m 5s/s);
     assert.match(html, /aria-expanded="true".*Détails/s);
   });
 });
@@ -204,7 +204,7 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
 
     assert.match(fullHtml, /Tentative 2 · Tour 1\/5.*session · agy-7f2c9a1b/s);
     assert.match(fullHtml, /GH-40.*Fil d’activité et détail Git/s);
-    assert.match(fullHtml, /Issue ↗.*PR ↗.*Run CI ↗/s);
+    assert.match(fullHtml, /Issue #40 ↗.*PR #50 ↗.*CI réussie ↗/s);
     assert.match(fullHtml, /data-tone="success">CI OK/);
     assert.match(fullHtml, /data-tone="success">PR PRÊTE/);
     assert.match(fullHtml, /aria-label="Activité courante" role="group".*github_publish/s);

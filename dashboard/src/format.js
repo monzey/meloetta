@@ -21,6 +21,18 @@ export function duration(value) {
   return `${total}s`;
 }
 
+export function shortDuration(value) {
+  const total = Math.max(0, Math.floor(value));
+  const seconds = total % 60;
+  const minutes = Math.floor(total / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days) return hours % 24 ? `${number.format(days)}j ${hours % 24}h` : `${number.format(days)}j`;
+  if (hours) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  if (minutes) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  return `${total}s`;
+}
+
 export function exactTokens(value) {
   return value == null ? undefined : number.format(value);
 }

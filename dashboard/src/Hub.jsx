@@ -1,6 +1,6 @@
 import { For, Show } from 'solid-js';
 import { catalogTotals, trackerContext } from './catalog.js';
-import { duration, exactDuration, exactTokens, tokens } from './format.js';
+import { countdown, duration, exactDuration, exactTokens, tokens } from './format.js';
 import { agents } from './labels.js';
 
 export { catalogTotals };
@@ -29,18 +29,42 @@ export default function Hub(props) {
     .join(' · ');
   const elapsed = () => props.live ? Math.max(0, (props.now - props.receivedAt) / 1000) : 0;
   const seconds = () => totals().seconds + elapsed() * totals().running;
+  const soonestRetry = () => {
+    const times = props.catalog.workflows
+      .map((workflow) => Date.parse(workflow.next_retry_at))
+      .filter(Number.isFinite);
+    return times.length ? Math.min(...times) : null;
+  };
+  const retryLead = () => {
+    const at = soonestRetry();
+    if (at == null) return breakdown('retrying');
+    const remaining = (at - props.now) / 1000;
+    return remaining > 0 ? `Prochaine dans ${duration(remaining)}` : 'Échéance atteinte';
+  };
+  const ciLead = () => {
+    const ready = totals().ready;
+    if (!ready) return '';
+    const ok = props.catalog.workflows.reduce((sum, workflow) => sum + (workflow.ci_ok ?? 0), 0);
+    return `CI verte sur ${ok}/${ready}`;
+  };
+  const failureLead = () => {
+    const workflow = props.catalog.workflows.find((item) => item.failed_identifier);
+    if (!workflow) return breakdown('failed');
+    const repo = trackerContext(workflow.tracker).repository.split('/').pop();
+    return `${workflow.failed_identifier} sur ${repo}`;
+  };
   return (
     <div class="hub">
       <dl class="kpi-grid kpi-grid-6" aria-label="Synthèse de l’instance">
         <div class="kpi"><dt>Workflows actifs</dt><dd>{totals().active}</dd><dd class="kpi-sub">{trackers()}</dd></div>
         <div class="kpi" data-tone="info"><dt>Tentatives actives</dt><dd>{totals().running}</dd><dd class="kpi-sub">{breakdown('running')}</dd></div>
-        <div class="kpi"><dt>Relances</dt><dd>{totals().retrying}</dd><dd class="kpi-sub">{breakdown('retrying')}</dd></div>
-        <div class="kpi"><dt>PR prêtes</dt><dd>{totals().ready}</dd><dd class="kpi-sub">{breakdown('ready')}</dd></div>
-        <div class="kpi" data-tone="danger"><dt>Échecs définitifs</dt><dd>{totals().failed}</dd><dd class="kpi-sub">{breakdown('failed')}</dd></div>
+        <div class="kpi"><dt>Relances</dt><dd>{totals().retrying}</dd><dd class="kpi-sub">{retryLead()}</dd></div>
+        <div class="kpi"><dt>PR prêtes</dt><dd>{totals().ready}</dd><dd class="kpi-sub">{ciLead()}</dd></div>
+        <div class="kpi" data-tone="danger"><dt>Échecs définitifs</dt><dd>{totals().failed}</dd><dd class="kpi-sub">{failureLead()}</dd></div>
         <div class="kpi">
           <dt>Tokens instance</dt>
           <dd title={exactTokens(totals().tokens)}>{tokens(totals().tokens)}</dd>
-          <dd class="kpi-sub" title={exactDuration(seconds())}>Durée cumulée · {duration(seconds())}</dd>
+          <dd class="kpi-sub" title={exactDuration(seconds())}>Durée cumulée : {duration(seconds())}</dd>
         </div>
       </dl>
       <section class="workflow-list panel" aria-labelledby="workflows">
@@ -72,13 +96,21 @@ export default function Hub(props) {
                     <Show when={workflow.slots}> ({workflow.slots.used}/{workflow.slots.configured} slots)</Show>
                   </li>
                   <Show when={workflow.counts.retrying > 0}>
-                    <li data-tone="warning">{workflow.counts.retrying} relance{workflow.counts.retrying > 1 ? 's' : ''}</li>
+                    <li data-tone="warning">
+                      {workflow.counts.retrying} relance{workflow.counts.retrying > 1 ? 's' : ''}
+                      <Show when={Number.isFinite(Date.parse(workflow.next_retry_at))}>
+                        {' '}({countdown((Date.parse(workflow.next_retry_at) - props.now) / 1000)})
+                      </Show>
+                    </li>
                   </Show>
                   <Show when={workflow.counts.ready > 0}>
                     <li data-tone="success">{workflow.counts.ready} PR prête{workflow.counts.ready > 1 ? 's' : ''}</li>
                   </Show>
                   <Show when={workflow.counts.failed > 0}>
                     <li data-tone="failure">{workflow.counts.failed} échec{workflow.counts.failed > 1 ? 's' : ''}</li>
+                  </Show>
+                  <Show when={!workflow.counts.retrying && !workflow.counts.ready && !workflow.counts.failed}>
+                    <li>Aucun ticket en attente</li>
                   </Show>
                 </ul>
                 <ActivityLine text={workflow.activity} />
