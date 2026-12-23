@@ -1,0 +1,1 @@
+Le registre hôte survit aux changements d’agent et évite de déduire la branche des tickets. La section historique permet la migration. Les listes de cibles et préfixes bornent les accès sans coder de stratégie.

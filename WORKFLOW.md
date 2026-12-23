@@ -12,6 +12,9 @@ tracker:
   required_labels: []
 github_publish:
   base: main
+  branches:
+    sources: ["meloetta/GH-{issue}"]
+    targets: [main]
   review:
     status: In Review
     workflow: nix.yml
@@ -135,8 +138,11 @@ Quand le cycle est complet, relis le diff et exécute les vérifications disponi
 Corrige tout échec des tests locaux avant publication. Si un contrôle local requis
 est bloqué, indique la commande et la cause, sans publier.
 
+En cas de conflit, fusionne la référence cible fournie avec `git merge`, sans rebase,
+pour permettre un push en fast-forward.
 Prépare le commit dans cette copie et vérifie son contenu. Appelle `github_publish`
-avec `commit` au SHA complet de HEAD et un `title` descriptif au format
+avec `source` égal à `meloetta/{{ issue.identifier }}`, `target` égal à `main`,
+`commit` au SHA complet de HEAD et un `title` descriptif au format
 `{{ issue.identifier }} — <résumé concis>`. Renseigne `body` en suivant
 `.github/PULL_REQUEST_TEMPLATE.md`. Lie le ticket avec
 `Closes {{ publication_issue_prefix }}#<numéro>` (numéro GitHub du ticket) pour que

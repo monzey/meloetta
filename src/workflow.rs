@@ -323,11 +323,20 @@ pub struct ServerSettings {
 #[serde(deny_unknown_fields)]
 pub struct GitHubPublishSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<BranchPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
     pub base: String,
     pub review: Option<GitHubReviewSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<GitHubBlockedSettings>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchPolicy {
+    pub sources: Vec<String>,
+    pub targets: Vec<String>,
 }
 
 impl GitHubPublishSettings {
@@ -338,6 +347,7 @@ impl GitHubPublishSettings {
     pub fn same_review_target(&self, other: &Self, tracker: &str) -> bool {
         self.repository(tracker)
             .eq_ignore_ascii_case(other.repository(tracker))
+            && self.branches == other.branches
             && self.base == other.base
             && self.review == other.review
     }
