@@ -459,6 +459,7 @@ impl TrackerSettings {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitHubProvider {
+    pub assignee: Option<String>,
     pub repository: String,
     token: String,
     pub extra: BTreeMap<String, Value>,
@@ -466,6 +467,7 @@ pub struct GitHubProvider {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitHubProjectProvider {
+    pub assignee: Option<String>,
     pub owner: String,
     pub owner_type: Option<OwnerType>,
     pub project_number: u64,
@@ -904,7 +906,24 @@ fn validate_token_ref(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_tracker_settings(raw: RawTrackerSettings) -> Result<TrackerSettings, String> {
+fn parse_tracker_settings(mut raw: RawTrackerSettings) -> Result<TrackerSettings, String> {
+    let assignee = raw
+        .provider
+        .remove("assignee")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|login| {
+                    !login.is_empty()
+                        && login
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                .map(str::to_ascii_lowercase)
+                .ok_or("tracker.provider.assignee must be a GitHub login")
+        })
+        .transpose()?;
     let provider_value = Value::Object(raw.provider.into_iter().collect());
     match raw.kind.as_str() {
         "github" => {
@@ -928,6 +947,7 @@ fn parse_tracker_settings(raw: RawTrackerSettings) -> Result<TrackerSettings, St
             Ok(TrackerSettings {
                 kind: TrackerKind::GitHub,
                 provider: Provider::GitHub(GitHubProvider {
+                    assignee,
                     repository: provider.repository,
                     token: provider.token,
                     extra: provider.extra,
@@ -1014,6 +1034,7 @@ fn parse_tracker_settings(raw: RawTrackerSettings) -> Result<TrackerSettings, St
             Ok(TrackerSettings {
                 kind: TrackerKind::GitHubProject,
                 provider: Provider::GitHubProject(GitHubProjectProvider {
+                    assignee,
                     owner: provider.owner,
                     owner_type: provider.owner_type,
                     project_number: provider.project_number,

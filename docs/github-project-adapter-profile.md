@@ -15,6 +15,7 @@ publication, de remise en revue et de signalement de blocage par colonne
 | `tracker.provider.owner_type` | Optionnel : `user` ou `organization`. Résolu automatiquement si omis. |
 | `tracker.provider.project_number` | Obligatoire, entier strictement positif (`>= 1`). |
 | `tracker.provider.repository` | Obligatoire, format `owner/repository`. Filtre les issues du dépôt cible pour ce workflow. |
+| `tracker.provider.assignee` | Facultatif, aucun filtre par défaut. Login littéral non secret, par exemple `monzey`. Après suppression des espaces périphériques, seules les chaînes non vides de lettres et chiffres ASCII ou de tirets sont acceptées. Ni `@`, ni `$VAR`, ni `null`. Normalisé en minuscules ASCII. |
 | `tracker.provider.token` | Obligatoire, référence `$VAR`. Résolu côté hôte et retiré de l’environnement des agents et hooks. |
 | `tracker.provider.status_field` | Optionnel, défaut `Status`. Champ `SingleSelect` utilisé comme état Symphony. |
 | `tracker.provider.priority_field` | Optionnel. Champ de priorité (`SingleSelect`, `Text` ou `Number`). |
@@ -57,13 +58,20 @@ sans collision ni fausse ambiguïté.
 
 ## Normalisation d’un élément
 
+À chaque lecture, y compris par identifiant, le filtre compare `Issue.assignees.nodes[].login`
+sans tenir compte de la casse. Une correspondance suffit, même en cas
+d’affectation multiple. Sans correspondance (liste absente ou vide comprise),
+le ticket reste visible avec `dispatchable=false`, sans lecture des dépendances.
+La réconciliation et les reprises utilisent ce résultat actualisé.
+Le champ singulier `assignee_id` reste nul.
+
 | Champ | Règle |
 | --- | --- |
 | `id`, `identifier` | `ProjectV2Item.id` (`PVTI_...`) comme identité opaque de dispatch ; `GH-<number>` comme identifiant canonique dans le dépôt cible. |
 | `native_ref` | Objet JSON non secret : `{"number", "issue_id", "repository", "project_id", "project_item_id", "status_field_id"}`. |
 | `state` | Nom de la valeur courante du champ `status_field` (orthographe GitHub préservée, comparaisons trim + lowercase). |
 | `priority` | Si `priority_field` est configuré : `priority_values` puis table par défaut insensible à la casse (`p0`/`urgent`/`1` → 1, `p1`/`high`/`2` → 2, `p2`/`medium`/`3` → 3, `p3`/`low`/`4` → 4) ; sinon `null`. |
-| `dispatchable` | `true` si l’issue sous-jacente est `OPEN` et qu’aucun bloqueur REST n’est ouvert ; `false` sinon. |
+| `dispatchable` | `true` si le filtre d’affectation est satisfait, que l’issue sous-jacente est `OPEN` et qu’aucun bloqueur REST n’est ouvert ; `false` sinon. |
 | Éléments ignorés | Brouillons (`DraftIssue`), pull requests, items archivés, issues d’autres dépôts et items sans valeur de statut. |
 
 ## Transitions de statut (`review.status` et `blocked.status`)

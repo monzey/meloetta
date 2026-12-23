@@ -141,6 +141,18 @@ github_publish:
     comment: true
 ```
 
+Pour limiter un workflow `github` ou `github_project` à une personne, ajoute
+`assignee: monzey` dans `tracker.provider`. Omettre la clé désactive ce filtre.
+La valeur doit être une chaîne littérale non vide de lettres et chiffres ASCII
+ou de tirets, sans `@` ni `$VAR`. Les espaces aux extrémités sont retirés et la
+casse est ignorée. Mets les logins numériques entre guillemets.
+
+Une seule correspondance parmi les personnes assignées suffit. Les tickets sans
+affectation ou confiés uniquement à d’autres personnes restent visibles mais ne
+sont pas lancés. Le dépôt, l’état, les labels et les dépendances restent contrôlés.
+Au prochain rafraîchissement, le retrait de cette personne arrête le travail ou
+empêche sa reprise. Son retour permet une nouvelle sélection.
+
 Plusieurs workflows peuvent partager un même tableau GitHub Projects central en
 filtrant chacun leur dépôt cible (`tracker.provider.repository`), et coexister
 dans la même instance avec des workflows `tracker.kind: github`. Les détails de

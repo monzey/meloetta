@@ -7647,3 +7647,43 @@ async fn notifications_saturation_failures_and_timeouts_do_not_block_orchestrati
         fixture.stop().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn reassignment_stops_active_work_and_prevents_retry_until_routable_again() {
+    let mut fixture = Fixture::new(vec![ticket("assigned", 1)]);
+    let first = fixture.launch().await;
+    // The tracker exposes assignment changes through dispatchable.
+    fixture.tracker.0.lock().unwrap().tickets[0].dispatchable = false;
+    step(100).await;
+    assert!(*first.stop.borrow());
+    first.finish.send(Outcome::Cancelled).unwrap();
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+
+    fixture.tracker.0.lock().unwrap().tickets[0].dispatchable = true;
+    step(100).await;
+    let second = fixture.launch().await;
+    second.finish.send(Outcome::Transient("fixture")).unwrap();
+    step(0).await;
+    fixture.tracker.0.lock().unwrap().tickets[0].dispatchable = false;
+    step(10_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    {
+        let mut state = fixture.tracker.0.lock().unwrap();
+        state.tickets[0].dispatchable = true;
+        state.tickets[0].labels.clear();
+    }
+    step(100).await;
+    assert!(fixture.launches.try_recv().is_err());
+    fixture.tracker.0.lock().unwrap().tickets[0]
+        .labels
+        .push("meloetta".into());
+    step(100).await;
+    fixture
+        .launch()
+        .await
+        .finish
+        .send(Outcome::Permanent("fixture"))
+        .unwrap();
+    fixture.stop().await;
+}
