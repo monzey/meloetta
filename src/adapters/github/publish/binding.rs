@@ -25,6 +25,20 @@ fn valid_branch(name: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+fn valid_rule(rule: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => !prefix.is_empty() && valid_branch(&format!("{prefix}x")),
+        None => valid_branch(rule),
+    }
+}
+
+fn matches_rule(rule: &str, name: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => name.len() > prefix.len() && name.starts_with(prefix),
+        None => name == rule,
+    }
+}
+
 impl Publisher {
     pub fn with_policy(
         mut self,
@@ -35,10 +49,14 @@ impl Publisher {
         if let Some(p) = &self.policy
             && (p.sources.is_empty()
                 || p.targets.is_empty()
-                || p.targets.iter().any(|t| !valid_branch(t))
+                || p.targets.iter().any(|t| !valid_rule(t))
                 || p.sources.iter().any(|s| {
-                    !valid_branch(s.replace("{issue}", "1").trim_end_matches('/'))
-                        || s.ends_with("//")
+                    let name = s.replace("{issue}", "1");
+                    if name.ends_with('/') {
+                        !valid_branch(name.trim_end_matches('/')) || name.ends_with("//")
+                    } else {
+                        !valid_rule(&name)
+                    }
                 }))
         {
             return Err("github_publish.branches requires valid sources and targets".into());
@@ -57,6 +75,12 @@ impl Publisher {
         )
     }
 
+    pub(super) fn allows_target(&self, target: &str) -> bool {
+        valid_branch(target)
+            && self.targets().iter().any(|rule| matches_rule(rule, target))
+            && self.binding.as_ref().is_none_or(|b| b.target == target)
+    }
+
     pub(super) fn legacy_branch(&self, issue: u64) -> String {
         format!("{}/GH-{issue}", self.branch_prefix)
     }
@@ -70,18 +94,18 @@ impl Publisher {
                     if name.ends_with('/') {
                         source.starts_with(&name)
                     } else {
-                        source == name
+                        matches_rule(&name, source)
                     }
                 })
             },
         );
         if !allowed
             || !valid_branch(source)
-            || !self.targets().iter().any(|t| t == target)
+            || !self.allows_target(target)
             || self
                 .targets()
                 .iter()
-                .any(|t| t.eq_ignore_ascii_case(source))
+                .any(|t| matches_rule(&t.to_ascii_lowercase(), &source.to_ascii_lowercase()))
             || source.eq_ignore_ascii_case(&self.base)
             || self
                 .binding

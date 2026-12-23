@@ -1,0 +1,1 @@
+Le mode target seul préserve les transports existants et évite un nouvel outil. Un refspec exact évite le clonage global. Pour les préfixes, filtrer les PR ouvertes côté hôte car le filtre base exige un nom exact.

@@ -5,6 +5,9 @@ Ce profil décrit le contrat de Meloetta pour GitHub Projects v2 selon
 publication, de remise en revue et de signalement de blocage par colonne
 `Status` sont des extensions optionnelles du
 [§10.5](../SPEC.md#105-approval-tool-calls-and-user-input-policy).
+Les règles de branches de `github_publish`, la préparation à la demande et les
+erreurs associées sont celles du
+[profil GitHub](github-adapter-profile.md).
 
 ## Configuration et périmètre
 
