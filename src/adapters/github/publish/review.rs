@@ -373,6 +373,11 @@ impl Publisher {
         scope.save(issue, Some(number), commit)?;
         observe(target.observation(true, None));
         track(target.clone());
+        if scope.review.as_ref().is_some_and(|r| r.automatic.is_some()) {
+            return Err(
+                "automatic_review_pending: Meloetta will follow CI and request review".into(),
+            );
+        }
         scope
             .check_mergeability(&pull)
             .map_err(|(_, reason)| reason)?;
@@ -391,6 +396,25 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         target: &ReviewTarget,
+    ) -> ReviewCheck {
+        self.check_publication(ticket, cwd, target, true).await
+    }
+
+    pub async fn inspect_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> ReviewCheck {
+        self.check_publication(ticket, cwd, target, false).await
+    }
+
+    async fn check_publication(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        handoff: bool,
     ) -> ReviewCheck {
         let Ok(scope) = ticket_number(ticket).and_then(|i| self.resume(i)) else {
             return ReviewCheck {
@@ -420,6 +444,23 @@ impl Publisher {
             let branch = scope.branch(issue);
             let pull = scope.published_pull(target, &branch, issue).await?;
             scope.check_mergeability(&pull)?;
+            if !handoff {
+                let review = scope
+                    .review
+                    .as_ref()
+                    .ok_or((ReviewOutcome::Blocked, "review disabled".into()))?;
+                scope
+                    .verify_ci(
+                        &review.workflow,
+                        &branch,
+                        target.number,
+                        &target.commit,
+                        |observation| ci = Some(observation),
+                    )
+                    .await?;
+                scope.published_pull(target, &branch, issue).await?;
+                return Ok(());
+            }
             scope
                 .advance_review(ticket, issue, &branch, target, |observation| {
                     ci = Some(observation);

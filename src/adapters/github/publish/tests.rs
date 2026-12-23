@@ -461,6 +461,7 @@ fn fake_publisher(github: &Arc<FakeGitHub>, review_enabled: bool) -> Publisher {
     .unwrap();
     if review_enabled {
         publisher = publisher.with_review(crate::workflow::GitHubReviewSettings {
+            automatic: None,
             label: Some("route".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -562,6 +563,7 @@ impl Fixture {
         let (events, mut received) = mpsc::unbounded_channel();
         let run = self.agent.run(
             Run {
+                review_target: None,
                 agent_kind: crate::workflow::AgentKind::Codex,
                 key: 1,
                 cwd: self.cwd.clone(),
@@ -2364,6 +2366,7 @@ async fn local_channel_reply(
     use tokio::io::AsyncReadExt;
 
     let run = Run {
+        review_target: None,
         agent_kind,
         key: 2,
         cwd: fixture.cwd.clone(),
@@ -3266,6 +3269,7 @@ async fn project_handoff_marks_pr_ready_moves_status_and_replays_idempotently() 
     )
     .unwrap()
     .with_review(GitHubReviewSettings {
+        automatic: None,
         label: None,
         status: Some("In Review".into()),
         workflow: "ci.yml".into(),
@@ -3351,6 +3355,93 @@ async fn project_report_blocked_moves_status_and_posts_optional_comment() {
     // Replaying report_blocked is idempotent on status mutation
     publisher.report_blocked(&ticket, &report).await.unwrap();
     assert_eq!(api.state.lock().unwrap().status_mutations.len(), 1);
+}
+
+#[tokio::test]
+async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
+    let fixture = Fixture::for_tracker("test/project", "feature/cart");
+    let mut publisher = fake_publisher(&fixture.github, true)
+        .with_policy(
+            crate::workflow::BranchPolicy {
+                sources: vec!["feature/".into()],
+                targets: vec!["develop".into()],
+            },
+            fixture.temp.path(),
+        )
+        .unwrap();
+    publisher.review.as_mut().unwrap().automatic = Some(crate::workflow::AutomaticReviewSettings {
+        agent: crate::workflow::AgentKind::Codex,
+        instructions: "audit".into(),
+        max_rounds: 2.try_into().unwrap(),
+    });
+    let ticket = review_ticket(true);
+    let args = json!({"commit":fixture.commit,"source":"feature/cart","target":"develop","summary":"Review","checks":"OK"});
+    let target = publisher
+        .publish(&ticket, &fixture.cwd, &args)
+        .await
+        .unwrap();
+    {
+        let mut state = fixture.github.state.lock().unwrap();
+        state.label = true;
+        state.ci = Some("success");
+    }
+    let mut tracked = None;
+    assert!(
+        publisher
+            .handoff(
+                &ticket,
+                &fixture.cwd,
+                &json!({"commit":fixture.commit}),
+                |target| tracked = Some(target),
+                |_| {}
+            )
+            .await
+            .unwrap_err()
+            .starts_with("automatic_review_pending")
+    );
+    assert_eq!(tracked.unwrap().number, target.number);
+    assert_eq!(
+        publisher
+            .inspect_review(&ticket, &fixture.cwd, &target)
+            .await
+            .outcome,
+        ReviewOutcome::Ready
+    );
+    let run = Run {
+        key: 1,
+        agent_kind: crate::workflow::AgentKind::Codex,
+        ticket,
+        cwd: fixture.cwd.clone(),
+        review_target: Some(target),
+        prompt: String::new(),
+        max_turns: 1,
+        secrets: Default::default(),
+    };
+    let (events, _) = mpsc::unbounded_channel();
+    let mut session = PublicationSession::default();
+    assert!(
+        session
+            .call(&publisher, &run, &events, TOOL_NAME, &args)
+            .await
+            .is_err()
+    );
+    let mut decision = json!({"commit":"a".repeat(40),"verdict":"approve","observations":"OK"});
+    assert!(
+        session
+            .call(&publisher, &run, &events, HANDOFF_TOOL, &decision)
+            .await
+            .is_err()
+    );
+    decision["commit"] = json!(fixture.commit);
+    session
+        .call(&publisher, &run, &events, HANDOFF_TOOL, &decision)
+        .await
+        .unwrap();
+    assert!(matches!(session.handed_off, Some(Outcome::Reviewed { .. })));
+    assert!(session.take_outcome(false).is_none());
+    let state = fixture.github.state.lock().unwrap();
+    assert_eq!(state.ready_mutations, 0);
+    assert!(state.label);
 }
 
 #[tokio::test]

@@ -1,0 +1,1 @@
+Avec le profil devenv et les doubles locaux, lancer cargo test --locked --test orchestration automatic_review. Vérifier la reprise après demande de correction puis la remise du second SHA et le blocage à la limite.

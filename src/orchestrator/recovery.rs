@@ -159,6 +159,7 @@ pub(super) struct SavedRetry {
     resume: Option<Resume>,
     next_agent: Option<AgentKind>,
     review: Option<ReviewWait>,
+    cycle: Option<super::ReviewCycle>,
     review_recovery: Option<ReviewRecovery>,
     publication: Option<GitHubPublishSettings>,
 }
@@ -180,6 +181,7 @@ impl SavedRetry {
             resume: retry.context.resume.clone(),
             next_agent: retry.next_agent,
             review: retry.review.clone(),
+            cycle: retry.context.cycle.clone(),
             review_recovery: retry.context.review_recovery.clone(),
             publication: publication.cloned(),
         }
@@ -218,7 +220,8 @@ impl SavedRetry {
         if self.workspace != workspaces.path(&ticket) {
             return Err("workspace_changed");
         }
-        let review_context = self.review.is_some() || self.review_recovery.is_some();
+        let review_context =
+            self.cycle.is_some() || self.review.is_some() || self.review_recovery.is_some();
         let publication_context = review_context
             || self
                 .resume
@@ -249,6 +252,7 @@ impl SavedRetry {
                     return Err(reason);
                 }
                 self.review = None;
+                self.cycle = None;
                 self.review_recovery = None;
                 self.reason = reason.into();
                 if let Some(resume) = &mut self.resume {
@@ -263,6 +267,7 @@ impl SavedRetry {
             context: RetryContext {
                 workspaces: workspaces.clone(),
                 resume: self.resume,
+                cycle: self.cycle,
                 review_recovery: self.review_recovery,
             },
             attempt: self.attempt,

@@ -11,6 +11,14 @@ pub(crate) struct PublicationSession {
 }
 
 impl PublicationSession {
+    // A remote handoff is already effective. A local verdict is provisional until
+    // the agent finishes successfully.
+    pub(crate) fn take_outcome(&mut self, succeeded: bool) -> Option<Outcome> {
+        self.handed_off
+            .take()
+            .filter(|o| succeeded || !matches!(o, Outcome::Reviewed { .. }))
+    }
+
     pub(crate) async fn call(
         &mut self,
         publisher: &Publisher,
@@ -34,6 +42,34 @@ impl PublicationSession {
         let track = |target| {
             let _ = events.send(SessionEvent::TrackReview { key, target });
         };
+        if let Some(target) = &run.review_target {
+            match tool {
+                FEEDBACK_TOOL => {}
+                HANDOFF_TOOL => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Decision {
+                        commit: String,
+                        verdict: crate::agent::Verdict,
+                        observations: String,
+                    }
+                    let decision: Decision = serde_json::from_value(args.clone())
+                        .map_err(|_| "expected commit, verdict and observations")?;
+                    if decision.commit != target.commit
+                        || decision.observations.trim().is_empty()
+                        || decision.observations.len() > 8192
+                    {
+                        return Err("expected reviewed SHA and 1–8192 bytes of observations".into());
+                    }
+                    self.handed_off = Some(Outcome::Reviewed {
+                        verdict: decision.verdict,
+                        observations: decision.observations,
+                    });
+                    return Ok("Review recorded for verification".into());
+                }
+                _ => return Err("reviewers cannot publish".into()),
+            }
+        }
         match tool {
             TOOL_NAME => {
                 emit_tool(ActivityStatus::Running);

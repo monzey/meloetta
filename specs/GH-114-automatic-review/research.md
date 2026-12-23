@@ -1,0 +1,1 @@
+Le suivi CI effectue déjà la remise. Un contrôle préalable sans écriture évite une seconde boucle de polling. Une nouvelle session dans le workspace conserve le diff local sans partager le fil du développeur. Un verdict par outil évite de déduire une approbation du texte libre.

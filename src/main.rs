@@ -204,6 +204,20 @@ impl Agent for WorkflowAgents {
         }
     }
 
+    async fn inspect_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        Some(
+            self.publisher
+                .as_ref()?
+                .inspect_review(ticket, cwd, target)
+                .await,
+        )
+    }
+
     async fn follow_review(
         &self,
         ticket: &Ticket,

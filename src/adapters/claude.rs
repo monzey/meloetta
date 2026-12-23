@@ -198,7 +198,7 @@ impl Agent for Claude {
             if result.is_err() {
                 let _ = terminate(&mut child).await;
             }
-            if let Some(outcome) = publication.handed_off {
+            if let Some(outcome) = publication.take_outcome(result.is_ok()) {
                 return outcome;
             }
             if let Err(outcome) = result {

@@ -34,6 +34,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
     let cwd = dir.path().canonicalize().unwrap();
     let attempt = agent.run(
         Run {
+            review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 4,
             ticket: Default::default(),
@@ -132,6 +133,7 @@ async fn returns_transient_timeout_and_terminates_process() {
     let result = agent
         .run(
             Run {
+                review_target: None,
                 agent_kind: meloetta::workflow::AgentKind::Codex,
                 key: 1,
                 ticket: Default::default(),
@@ -165,6 +167,7 @@ async fn finishes_the_session_after_the_current_turn_when_continuation_is_denied
     let (events, mut received) = mpsc::unbounded_channel();
     let attempt = agent.run(
         Run {
+            review_target: None,
             key: 4,
             cwd: dir.path().to_path_buf(),
             prompt: "fixture prompt".into(),
@@ -229,6 +232,7 @@ async fn reports_explicit_account_quota_only() {
         let result = agent
             .run(
                 Run {
+                    review_target: None,
                     agent_kind: meloetta::workflow::AgentKind::Codex,
                     key: 1,
                     ticket: Default::default(),
@@ -276,6 +280,7 @@ async fn returns_a_safe_detail_for_failed_turns_and_rejected_requests() {
         let result = agent
             .run(
                 Run {
+                    review_target: None,
                     agent_kind: meloetta::workflow::AgentKind::Codex,
                     key: 1,
                     ticket: Default::default(),
@@ -315,6 +320,7 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
     let cwd = dir.path().canonicalize().unwrap();
     let attempt = agent.run(
         Run {
+            review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 11,
             ticket: Default::default(),
@@ -419,6 +425,7 @@ async fn run_recorded_codex(
     let (events, mut received) = mpsc::unbounded_channel();
     let attempt = agent.run(
         Run {
+            review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 1,
             ticket: Default::default(),
@@ -855,6 +862,7 @@ async fn codex_excludes_declared_notification_env_vars() {
     let _ = agent
         .run(
             Run {
+                review_target: None,
                 key: 1,
                 agent_kind: meloetta::workflow::AgentKind::Codex,
                 ticket: Ticket::default(),

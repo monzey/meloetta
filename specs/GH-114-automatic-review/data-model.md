@@ -1,0 +1,1 @@
+Cycle par ticket avec cible PR/SHA, compteur et étape (revue, correction, accord). Les observations suivent la décision. Nouvelle publication après correction sur la même PR avec SHA distinct. Limite positive. Les quotas suspendent le rôle.

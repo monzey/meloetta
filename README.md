@@ -1067,6 +1067,70 @@ indisponible, le job et les autres retours de revue restent accessibles.
 Une PR fermée ou fusionnée bloque la révision. Si le retrait
 du label échoue, rejoue `github_handoff` avec le même SHA.
 
+### Ajouter une revue automatique avant la remise humaine
+
+Dans le front matter de `WORKFLOW.md`, ajouter le bloc facultatif
+`automatic` sous `github_publish.review`. Sans ce bloc, la remise décrite
+ci-dessus reste inchangée.
+
+```yaml
+github_publish:
+  base: main
+  review:
+    workflow: nix.yml
+    label: meloetta
+    automatic:
+      agent: codex
+      max_rounds: 3
+      instructions: |
+        Compare le diff aux critères du ticket et vérifie les tests concernés.
+        Pour chaque correction, indique le fichier, le risque et un exemple.
+```
+
+Pour GitHub Projects, remplacer `label` par le `status` de destination,
+par exemple `In Review`. Choisir un agent déjà configuré dans `agent.kind`
+ou `agent.fallback` avec accès aux outils de publication. Les permissions
+GitHub et la CI requise sont celles de la revue humaine. Les instructions
+peuvent préciser un skill installé ou un service de revue autorisé par le
+projet. Son installation, ses accès et les données qu’il peut recevoir
+relèvent du projet.
+
+Après `github_publish`, l’appel habituel du développeur à `github_handoff`
+avec le commit signale `automatic_review_pending`. Terminer la tentative.
+Meloetta vérifie la PR ouverte, son SHA, le HEAD local et la CI, puis
+lance une nouvelle session avec le ticket et les instructions de revue.
+La session partage la copie de travail et les permissions système de
+l’agent. Elle doit la laisser intacte. Meloetta refuse la publication
+depuis le rôle de relecteur.
+
+Le relecteur consulte `github_review_feedback` avec `{}`, examine le diff
+avec les outils du projet puis appelle `github_handoff` une seule fois.
+Voici un exemple de verdict pour ce rôle.
+
+```json
+{
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "verdict": "changes_requested",
+  "observations": "Dans src/parser.rs, traiter le cas d’une entrée vide et ajouter un test."
+}
+```
+
+Le verdict vaut `approve` ou `changes_requested`. Fournir un texte non vide
+de 8192 octets maximum, éventuellement avec des liens, sans secret. La
+décision prend effet à la fin réussie de la tentative. Après accord,
+Meloetta revérifie la même PR, le SHA et la CI avant la remise. Une demande
+de corrections transmet les observations au développeur dans sa copie.
+Il publie un nouveau commit sur la même PR pour une nouvelle revue.
+
+`max_rounds` est un entier positif qui inclut la première revue et les
+relances sur erreur transitoire. Les quotas suspendent le relecteur choisi.
+Une limite épuisée sans accord, un verdict absent ou une PR fermée bloquent
+la remise. Examiner le blocage puis utiliser la relance opérateur pour
+ouvrir un nouveau cycle. Les étapes, compteurs, cibles et observations du
+cycle en cours utilisent le fichier de reprise décrit plus haut. Une
+tentative interrompue sans décision enregistrée peut être rejouée. Pour un
+service externe, dédupliquer ses appels par PR et SHA.
+
 ### Signaler les blocages définitifs sur l’issue GitHub
 
 Pour rendre visibles dans GitHub et `gh-dash` les tickets passés en échec

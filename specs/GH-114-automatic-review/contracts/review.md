@@ -1,0 +1,1 @@
+github_publish.review.automatic contient agent, instructions et max_rounds. Le relecteur appelle github_handoff avec commit, verdict (approve ou changes_requested) et observations non vides. Seul le suivi peut remettre.
