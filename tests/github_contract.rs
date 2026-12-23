@@ -544,6 +544,7 @@ async fn antigravity_publication_command_recovers_diagnostics_without_credential
     let (events, mut receiver) = mpsc::unbounded_channel();
     let session = tokio::spawn(agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Antigravity,
             key: 1,
@@ -634,6 +635,7 @@ async fn grok_runs_the_publication_helper_over_its_isolated_channel() {
     let (events, mut receiver) = mpsc::unbounded_channel();
     let session = tokio::spawn(agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: AgentKind::Grok,
             key: 1,
@@ -1094,6 +1096,7 @@ async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
     let (events, mut receiver) = mpsc::unbounded_channel();
     let session = tokio::spawn(agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: AgentKind::Claude,
             key: 1,

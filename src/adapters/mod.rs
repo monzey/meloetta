@@ -6,7 +6,7 @@ pub mod grok;
 pub mod ntfy;
 pub mod publication;
 
-use crate::tracker::{Routing, Ticket, Tracker};
+use crate::tracker::{Attachment, Routing, Ticket, Tracker};
 use std::{
     env,
     ffi::CString,
@@ -66,6 +66,26 @@ impl Tracker for WorkflowTracker {
         match self {
             Self::GitHub(tracker) => tracker.refresh(ticket, routing).await,
             Self::GitHubProject(tracker) => tracker.refresh(ticket, routing).await,
+        }
+    }
+
+    async fn materialize_attachments(
+        &self,
+        ticket: &Ticket,
+        workspace: &Path,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Attachment> {
+        match self {
+            Self::GitHub(tracker) => {
+                tracker
+                    .materialize_attachments(ticket, workspace, cancelled)
+                    .await
+            }
+            Self::GitHubProject(tracker) => {
+                tracker
+                    .materialize_attachments(ticket, workspace, cancelled)
+                    .await
+            }
         }
     }
 }

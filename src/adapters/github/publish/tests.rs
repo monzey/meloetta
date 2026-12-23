@@ -611,6 +611,7 @@ impl Fixture {
         let (events, mut received) = mpsc::unbounded_channel();
         let run = self.agent.run(
             Run {
+                prepared: Default::default(),
                 review_target: None,
                 agent_kind: crate::workflow::AgentKind::Codex,
                 key: 1,
@@ -2416,6 +2417,7 @@ async fn local_channel_reply(
     use tokio::io::AsyncReadExt;
 
     let run = Run {
+        prepared: Default::default(),
         review_target: None,
         agent_kind,
         key: 2,
@@ -3461,6 +3463,7 @@ async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
         ReviewOutcome::Ready
     );
     let run = Run {
+        prepared: Default::default(),
         key: 1,
         agent_kind: crate::workflow::AgentKind::Codex,
         ticket,
@@ -3962,6 +3965,7 @@ async fn late_prefix_target_is_fetched_published_and_kept_on_resume() {
     );
     let (events, _received) = mpsc::unbounded_channel();
     let run = Run {
+        prepared: Default::default(),
         key: 1,
         agent_kind: crate::workflow::AgentKind::Codex,
         ticket: ticket.clone(),

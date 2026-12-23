@@ -110,7 +110,9 @@ impl PublicationSession {
             }
             FEEDBACK_TOOL if publisher.review_enabled() => {
                 emit_tool(ActivityStatus::Running);
-                let result = publisher.feedback(&run.ticket, args, observe).await;
+                let result = publisher
+                    .feedback_in(&run.ticket, args, observe, Some(&run.cwd))
+                    .await;
                 if result.is_err() {
                     emit_tool(ActivityStatus::Failed);
                     self.review_retry.get_or_insert("review_feedback_failed");

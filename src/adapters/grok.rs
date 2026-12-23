@@ -163,13 +163,14 @@ impl Agent for Grok {
     ) -> impl Future<Output = Outcome> + Send + 'static {
         let agent = self.clone();
         async move {
+            let mut run = run;
+            run.apply_prepared_prompt();
             if *stop.borrow() {
                 return Outcome::Cancelled;
             }
             if !run.cwd.is_absolute() || run.cwd.canonicalize().ok().as_ref() != Some(&run.cwd) {
                 return Outcome::Permanent("invalid_session_directory");
             }
-            let mut run = run;
             let channel = if let Some(publisher) = &agent.publisher {
                 match publication::Channel::open("Grok", publisher.review_enabled()) {
                     Ok((channel, instructions)) => {

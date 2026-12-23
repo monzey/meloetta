@@ -42,6 +42,7 @@ struct State {
     tickets: Vec<Ticket>,
     reads: usize,
     refreshes: usize,
+    materializations: usize,
     fail_reads: bool,
     fail_refresh_for: Option<String>,
     terminal_read_error: Option<&'static str>,
@@ -108,6 +109,31 @@ impl Tracker for FakeTracker {
             .cloned()
             .collect())
     }
+    async fn materialize_attachments(
+        &self,
+        ticket: &Ticket,
+        _workspace: &std::path::Path,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<meloetta::tracker::Attachment> {
+        let mut state = self.0.lock().unwrap();
+        state.materializations += 1;
+        if ticket
+            .description
+            .as_deref()
+            .is_some_and(|description| description.contains("maquette.png"))
+        {
+            return vec![meloetta::tracker::Attachment {
+                path: ".meloetta/attachments/01-maquette.png".into(),
+                alt: "maquette".into(),
+                filename: "01-maquette.png".into(),
+                status: "available".into(),
+                media: "png".into(),
+                reason: String::new(),
+            }];
+        }
+        Vec::new()
+    }
+
     async fn refresh(&self, ticket: &Ticket, _: Routing<'_>) -> Result<Option<Ticket>, String> {
         let mut state = self.0.lock().unwrap();
         state.refreshes += 1;
@@ -285,6 +311,8 @@ impl Agent for FakeAgent {
         let sender = self.launches.clone();
         let announce_session = self.announce_session;
         async move {
+            let mut run = run;
+            run.apply_prepared_prompt();
             let (finish, outcome) = oneshot::channel();
             if announce_session {
                 let _ = events.send(SessionEvent::Started {
@@ -7919,5 +7947,37 @@ async fn automatic_review_quota_preserves_the_reviewer_and_round() {
             .labels
             .is_empty()
     );
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_images_reach_the_prompt_after_prepare_and_not_during_polling() {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let config = std::fs::read_to_string(&path).unwrap().replace(
+        "{{ issue.description }}",
+        "{{ issue.description }}{% for image in issue.attachments %}{{ image.path }}{% endfor %}",
+    );
+    let workflow = Workflow::parse(&config).unwrap();
+    let tracker = FakeTracker::default();
+    let mut issue = ticket("GH-126", 1);
+    issue.description = Some("voir maquette.png".into());
+    tracker.0.lock().unwrap().tickets = vec![issue];
+    let mut fixture = Fixture::with_tracker(temp, workspaces, workflow, tracker, false);
+    let launch = fixture.launch().await;
+    assert!(
+        launch
+            .run
+            .prompt
+            .contains(".meloetta/attachments/01-maquette.png")
+    );
+    assert_eq!(launch.run.ticket.attachments[0].status, "available");
+    assert_eq!(fixture.tracker.0.lock().unwrap().materializations, 1);
+    let reads = fixture.tracker.0.lock().unwrap().reads;
+    assert!(reads >= 1);
+    step(100).await;
+    assert!(fixture.tracker.0.lock().unwrap().reads >= reads);
+    assert_eq!(fixture.tracker.0.lock().unwrap().materializations, 1);
+    launch.finish.send(Outcome::Permanent("done")).unwrap();
     fixture.stop().await;
 }

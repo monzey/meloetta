@@ -74,6 +74,24 @@ décodables. Meloetta ne distribue pas de liste partielle sur erreur de lecture.
 Un échec de réconciliation conserve les tentatives en cours et un échec du
 nettoyage initial est journalisé.
 
+## Images du ticket
+
+Le listage et le rafraîchissement ne téléchargent aucune image. À la préparation
+d’une tentative, le corps est parcouru hors blocs de code. Les images Markdown
+et HTML sont limitées à 8 téléchargements, 5 Mio et 10 s chacun, avec au plus
+3 redirections. Les hôtes acceptés sont `github.com/user-attachments/assets/…`,
+`user-images.githubusercontent.com`, `private-user-images.githubusercontent.com`
+et `raw.githubusercontent.com` pour ce seul dépôt. Pour un asset privé, une
+lecture `Accept: application/vnd.github.html+json` fournit l’URL signée
+`private-user-images.githubusercontent.com`. Cette lecture n’est pas suivie si
+elle redirige. Le jeton n’accompagne ni cette URL signée, ni un saut après
+redirection. PNG, JPEG et WebP sont reconnus par leur signature. Un SVG doit
+être un document bien formé de racine `svg`, sans `<!DOCTYPE>` ni `<!ENTITY>`.
+Les fichiers vont dans `.meloetta/attachments/`. Les échecs restent visibles
+dans `issue.attachments` et la tentative continue. Le même traitement, dans
+`.meloetta/review-attachments/`, s’applique au retour de
+`github_review_feedback` ; le champ `bodyHTML` n’est pas renvoyé à l’agent.
+
 ## Diagnostics de configuration et de lecture
 
 Les diagnostics Rust sont des `String`. Les catégories ci-dessous reprennent

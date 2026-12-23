@@ -34,6 +34,7 @@ async fn launches_protocol_in_workspace_rejects_approval_and_reports_metrics() {
     let cwd = dir.path().canonicalize().unwrap();
     let attempt = agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 4,
@@ -133,6 +134,7 @@ async fn returns_transient_timeout_and_terminates_process() {
     let result = agent
         .run(
             Run {
+                prepared: Default::default(),
                 review_target: None,
                 agent_kind: meloetta::workflow::AgentKind::Codex,
                 key: 1,
@@ -167,6 +169,7 @@ async fn finishes_the_session_after_the_current_turn_when_continuation_is_denied
     let (events, mut received) = mpsc::unbounded_channel();
     let attempt = agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             key: 4,
             cwd: dir.path().to_path_buf(),
@@ -232,6 +235,7 @@ async fn reports_explicit_account_quota_only() {
         let result = agent
             .run(
                 Run {
+                    prepared: Default::default(),
                     review_target: None,
                     agent_kind: meloetta::workflow::AgentKind::Codex,
                     key: 1,
@@ -280,6 +284,7 @@ async fn returns_a_safe_detail_for_failed_turns_and_rejected_requests() {
         let result = agent
             .run(
                 Run {
+                    prepared: Default::default(),
                     review_target: None,
                     agent_kind: meloetta::workflow::AgentKind::Codex,
                     key: 1,
@@ -320,6 +325,7 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
     let cwd = dir.path().canonicalize().unwrap();
     let attempt = agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 11,
@@ -429,6 +435,7 @@ async fn run_recorded_codex(
     let (events, mut received) = mpsc::unbounded_channel();
     let attempt = agent.run(
         Run {
+            prepared: Default::default(),
             review_target: None,
             agent_kind: meloetta::workflow::AgentKind::Codex,
             key: 1,
@@ -863,6 +870,7 @@ async fn codex_excludes_declared_notification_env_vars() {
     let _ = agent
         .run(
             Run {
+                prepared: Default::default(),
                 review_target: None,
                 key: 1,
                 agent_kind: meloetta::workflow::AgentKind::Codex,
@@ -880,4 +888,104 @@ async fn codex_excludes_declared_notification_env_vars() {
         std::fs::read_to_string(canonical.join("notification_env.txt")).unwrap(),
         "||"
     );
+}
+
+#[tokio::test]
+async fn first_turn_receives_raster_issue_images_and_keeps_svg_as_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let folder = cwd.join(".meloetta/attachments");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("01-plan.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+    std::fs::write(folder.join("02-icon.svg"), b"<svg/>").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_app_server.sh"
+    );
+    let agent = Codex::new(
+        CodexSettings {
+            command: format!("bash '{script}' record '{}'", logs.path().display()),
+            ..CodexSettings::default()
+        },
+        "MELOETTA_TEST_SECRET".into(),
+    );
+    let (_stop, receiver) = watch::channel(false);
+    let (events, mut received) = mpsc::unbounded_channel();
+    let attempt = agent.run(
+        Run {
+            prepared: Default::default(),
+            review_target: None,
+            agent_kind: meloetta::workflow::AgentKind::Codex,
+            key: 1,
+            ticket: Ticket {
+                attachments: vec![
+                    meloetta::tracker::Attachment {
+                        path: ".meloetta/attachments/01-plan.png".into(),
+                        alt: "plan".into(),
+                        filename: "01-plan.png".into(),
+                        status: "available".into(),
+                        media: "png".into(),
+                        reason: String::new(),
+                    },
+                    meloetta::tracker::Attachment {
+                        path: ".meloetta/attachments/02-icon.svg".into(),
+                        alt: "icon".into(),
+                        filename: "02-icon.svg".into(),
+                        status: "available".into(),
+                        media: "svg".into(),
+                        reason: String::new(),
+                    },
+                    meloetta::tracker::Attachment {
+                        path: ".meloetta/attachments/03-missing.png".into(),
+                        alt: "missing".into(),
+                        filename: "03-missing.png".into(),
+                        status: "available".into(),
+                        media: "png".into(),
+                        reason: String::new(),
+                    },
+                    meloetta::tracker::Attachment {
+                        path: "../secret.png".into(),
+                        alt: "escape".into(),
+                        filename: "secret.png".into(),
+                        status: "available".into(),
+                        media: "png".into(),
+                        reason: String::new(),
+                    },
+                ],
+                ..Ticket::default()
+            },
+            cwd: cwd.clone(),
+            prompt: "fixture prompt".into(),
+            max_turns: 2,
+            secrets: Default::default(),
+        },
+        receiver,
+        events,
+    );
+    let (result, ()) = tokio::join!(attempt, async {
+        while let Some(event) = received.recv().await {
+            if let SessionEvent::TurnCompleted { reply, .. } = event {
+                let _ = reply.send(Ok(TurnDecision::Continue));
+            }
+        }
+    });
+    assert_eq!(result, Outcome::Completed);
+    let turns = read_json_lines(&logs.path().join("fixture-turn-requests"));
+    assert!(turns.len() >= 2, "{turns:?}");
+    let first = turns[0]["params"]["input"].as_array().unwrap();
+    assert_eq!(first[0]["type"], "text");
+    assert_eq!(first[0]["text"], "fixture prompt");
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1]["type"], "localImage");
+    assert_eq!(
+        first[1]["path"],
+        cwd.join(".meloetta/attachments/01-plan.png")
+            .to_str()
+            .unwrap()
+    );
+    let second = turns[1]["params"]["input"].as_array().unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["type"], "text");
+    assert!(!second[0]["text"].as_str().unwrap().contains("localImage"));
 }

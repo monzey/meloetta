@@ -1,11 +1,11 @@
-use crate::tracker::Ticket;
+use crate::tracker::{Attachment, Ticket};
 use crate::workflow::AgentKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -178,6 +178,28 @@ impl SecretRedactor {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct PreparedPrompt {
+    inner: Arc<Mutex<Option<PreparedBody>>>,
+}
+
+#[derive(Clone)]
+struct PreparedBody {
+    prompt: String,
+    attachments: Vec<Attachment>,
+}
+
+impl PreparedPrompt {
+    pub fn set(&self, prompt: String, attachments: Vec<Attachment>) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(PreparedBody {
+                prompt,
+                attachments,
+            });
+        }
+    }
+}
+
 pub struct Run {
     pub review_target: Option<ReviewTarget>,
     pub key: u64,
@@ -187,6 +209,20 @@ pub struct Run {
     pub prompt: String,
     pub max_turns: u64,
     pub secrets: SecretRedactor,
+    pub prepared: PreparedPrompt,
+}
+
+impl Run {
+    /// Replace the prompt once the workspace images are ready. An empty slot keeps the current prompt.
+    pub fn apply_prepared_prompt(&mut self) {
+        let Ok(mut slot) = self.prepared.inner.lock() else {
+            return;
+        };
+        if let Some(body) = slot.take() {
+            self.prompt = body.prompt;
+            self.ticket.attachments = body.attachments;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

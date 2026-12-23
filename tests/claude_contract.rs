@@ -31,6 +31,7 @@ fn fixture(scenario: &str, turn_timeout_ms: u64) -> (tempfile::TempDir, Claude, 
     )
     .unwrap();
     let run = Run {
+        prepared: Default::default(),
         review_target: None,
         key: 7,
         agent_kind: AgentKind::Claude,
@@ -289,6 +290,7 @@ async fn claude_excludes_declared_notification_env_vars() {
         "SSL_CERT_FILE".into(),
     ]);
     let run = Run {
+        prepared: Default::default(),
         review_target: None,
         key: 7,
         agent_kind: AgentKind::Claude,

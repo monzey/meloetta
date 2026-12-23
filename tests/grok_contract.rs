@@ -41,6 +41,7 @@ fn run(cwd: &Path) -> Run {
     )
     .unwrap();
     Run {
+        prepared: Default::default(),
         review_target: None,
         agent_kind: AgentKind::Grok,
         key: 9,

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fmt, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -158,7 +158,7 @@ fn failure(reason: &'static str) -> io::Error {
     io::Error::other(reason)
 }
 
-fn no_symlinks(path: &Path) -> io::Result<()> {
+pub(crate) fn no_symlinks(path: &Path) -> io::Result<()> {
     for component in path.ancestors() {
         match fs::symlink_metadata(component) {
             Ok(attributes) if attributes.is_symlink() => {
@@ -170,6 +170,69 @@ fn no_symlinks(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) enum ExcludeMeloetta {
+    Ignored,
+    GitMissing,
+}
+
+/// Keep `.meloetta/` out of `git status` and `git add` without a committed gitignore.
+pub(crate) fn exclude_meloetta(workspace: &Path) -> io::Result<ExcludeMeloetta> {
+    let git = workspace.join(".git");
+    match fs::symlink_metadata(&git) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ExcludeMeloetta::GitMissing);
+        }
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(failure("symlink in workspace path"));
+        }
+        Ok(meta) if !meta.is_dir() => return Err(failure("invalid git directory")),
+        Ok(_) => {}
+    }
+    let info = git.join("info");
+    let exclude = info.join("exclude");
+    no_symlinks(&git)?;
+    no_symlinks(&info)?;
+    no_symlinks(&exclude)?;
+    if fs::symlink_metadata(&info).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(failure("symlink in workspace path"));
+    }
+    if !info.exists() {
+        fs::create_dir(&info)?;
+    } else if !info.is_dir() {
+        return Err(failure("invalid git exclude directory"));
+    }
+    no_symlinks(&info)?;
+    no_symlinks(&exclude)?;
+    let mut contents = if exclude.exists() {
+        if fs::symlink_metadata(&exclude).is_ok_and(|meta| !meta.is_file()) {
+            return Err(failure("invalid git exclude file"));
+        }
+        fs::read_to_string(&exclude)?
+    } else {
+        String::new()
+    };
+    if !contents.lines().any(|line| line.trim() == ".meloetta/") {
+        if !contents.is_empty() && !contents.ends_with('\n') {
+            contents.push('\n');
+        }
+        contents.push_str(".meloetta/\n");
+        let temporary = info.join(".exclude-meloetta.tmp");
+        if fs::symlink_metadata(&temporary).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(failure("symlink in workspace path"));
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&temporary)?
+            .write_all(contents.as_bytes())?;
+        fs::rename(&temporary, &exclude)?;
+    }
+    Ok(ExcludeMeloetta::Ignored)
 }
 
 pub fn key(identifier: &str) -> String {
