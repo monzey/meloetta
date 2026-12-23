@@ -58,14 +58,20 @@ async fn spawn_ntfy_server(
     path: &str,
     status: StatusCode,
     delay: Duration,
-) -> (String, Arc<Mutex<Vec<CapturedRequest>>>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<Mutex<Vec<CapturedRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let state = ServerState {
         captured: captured.clone(),
         status,
         delay,
     };
-    let app = Router::new().route(path, post(handle_post)).with_state(state);
+    let app = Router::new()
+        .route(path, post(handle_post))
+        .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

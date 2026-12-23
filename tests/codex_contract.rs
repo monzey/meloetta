@@ -376,12 +376,16 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
             && s.status == Some(ActivityStatus::Completed)
             && s.summary == "src/orchestrator.rs"
     }));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Tool && s.summary == "github/search"
-    }));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Thinking && s.summary == "Analyse des tests"
-    }));
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Tool && s.summary == "github/search" })
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Thinking && s.summary == "Analyse des tests" })
+    );
     assert_eq!(
         summaries,
         vec!["Implémentation terminée avec succès.\nTests verts."]
@@ -649,10 +653,7 @@ fn init_git_source(path: &Path) {
         assert!(status.success(), "{args:?}");
     }
     std::fs::write(path.join("README.md"), "fixture\n").unwrap();
-    for args in [
-        &["add", "README.md"][..],
-        &["commit", "-qm", "initial"][..],
-    ] {
+    for args in [&["add", "README.md"][..], &["commit", "-qm", "initial"][..]] {
         let status = Command::new("git")
             .current_dir(path)
             .env("GIT_CONFIG_NOSYSTEM", "1")

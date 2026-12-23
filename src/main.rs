@@ -414,10 +414,10 @@ fn configure_with_credentials(
         None
     };
     let tracker = match &config.tracker.provider {
-        Provider::GitHub(provider) => WorkflowTracker::GitHub(
+        Provider::GitHub(provider) => WorkflowTracker::GitHub(Box::new(
             GitHub::new(&provider.repository, tracker_token)?
                 .with_assignee(provider.assignee.clone()),
-        ),
+        )),
         Provider::GitHubProject(provider) => WorkflowTracker::GitHubProject(Box::new(
             GitHubProject::new(provider.clone(), tracker_token)?,
         )),

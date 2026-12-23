@@ -70,7 +70,10 @@ fn ntfy_request_sets_title_click_body_and_optional_bearer_auth_for_all_events() 
         "Bearer tk_super_secret_ntfy_token"
     );
     let body = std::str::from_utf8(req.body().unwrap().as_bytes().unwrap()).unwrap();
-    assert!(body.contains("Corriger la synchronisation GitHub"), "{body}");
+    assert!(
+        body.contains("Corriger la synchronisation GitHub"),
+        "{body}"
+    );
     assert!(body.contains("abcdef1"), "{body}");
     assert!(!body.contains("tk_super_secret_ntfy_token"), "{body}");
 
@@ -197,7 +200,11 @@ fn ntfy_diagnostics_redact_token_embedded_credentials_and_full_topic_url() {
     let secret_values = NtfyNotifier::secret_values(&settings);
     assert!(secret_values.iter().any(|value| value == "alice"));
     assert!(secret_values.iter().any(|value| value == "topsecretpw"));
-    assert!(secret_values.iter().any(|value| value == "tk_ntfy_secret_42"));
+    assert!(
+        secret_values
+            .iter()
+            .any(|value| value == "tk_ntfy_secret_42")
+    );
     assert!(
         secret_values
             .iter()

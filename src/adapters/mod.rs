@@ -23,7 +23,7 @@ use tokio::{
 pub(crate) const HOST_ONLY_ENV: [&str; 1] = [github::publish::TOKEN_ENV];
 
 pub enum WorkflowTracker {
-    GitHub(github::GitHub),
+    GitHub(Box<github::GitHub>),
     GitHubProject(Box<github::project::GitHubProject>),
 }
 

@@ -282,6 +282,9 @@ export default function App() {
           closeDetail();
         }}
         onClick={(event) => { if (event.target === event.currentTarget) closeDetail(); }}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') closeDetail();
+        }}
       >
         <Show when={selected()}>
           {(identifier) => (

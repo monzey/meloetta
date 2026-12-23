@@ -61,17 +61,18 @@ jobs:
           rustup update stable --no-self-update
           rustup target add --toolchain stable "$RUST_TARGET"
 
-      - name: Test
-        run: cargo +stable test --locked
-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
-      - name: Build dashboard
+      - name: Test dashboard
         run: |
           npm --prefix dashboard ci
+          npm --prefix dashboard test
           npm --prefix dashboard run build
+
+      - name: Test
+        run: cargo +stable test --locked
 
       - name: Build static executable
         env:

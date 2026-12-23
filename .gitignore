@@ -1,6 +1,10 @@
 /target/
 /dashboard/dist/
 /dashboard/node_modules/
+/dashboard/e2e/node_modules/
+/dashboard/e2e/test-results/
+/dashboard/e2e/playwright-report/
+/dashboard/e2e/blob-report/
 /.devenv/
 /.direnv/
 .env*

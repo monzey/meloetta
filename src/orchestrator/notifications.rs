@@ -3,13 +3,7 @@ use crate::{
     tracker::Ticket,
     workflow::NotificationKind,
 };
-use std::{
-    collections::HashSet,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 32;
@@ -216,7 +210,8 @@ impl NotificationQueue {
 
 async fn run_worker(mut receiver: mpsc::UnboundedReceiver<NotificationJob>) {
     while let Some(job) = receiver.recv().await {
-        let result = tokio::time::timeout(job.timeout, job.notifier.notify(job.event.clone())).await;
+        let result =
+            tokio::time::timeout(job.timeout, job.notifier.notify(job.event.clone())).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {

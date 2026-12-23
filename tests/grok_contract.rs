@@ -380,9 +380,11 @@ async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
     let serialized = serde_json::to_string(&steps).unwrap();
     assert!(!serialized.contains("xai-secret123456"));
     assert!(!serialized.contains("/tmp/mlt-secret/rpc"));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Thinking && s.summary == "Checking repo"
-    }));
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Thinking && s.summary == "Checking repo" })
+    );
     assert!(steps.iter().any(|s| {
         s.kind == ActivityKind::Command
             && s.status == Some(ActivityStatus::Running)
@@ -393,12 +395,16 @@ async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
             && s.status == Some(ActivityStatus::Completed)
             && s.summary == "src/dashboard.rs"
     }));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Tool && s.summary == "github_handoff"
-    }));
-    assert!(steps.iter().any(|s| {
-        s.kind == ActivityKind::Message && s.summary == "Modifications terminées"
-    }));
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s.kind == ActivityKind::Tool && s.summary == "github_handoff" })
+    );
+    assert!(
+        steps.iter().any(|s| {
+            s.kind == ActivityKind::Message && s.summary == "Modifications terminées"
+        })
+    );
     assert_eq!(summaries, vec!["Tour Grok réussi."]);
 }
 
