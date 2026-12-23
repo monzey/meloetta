@@ -1,5 +1,6 @@
 export function visibleResults(issues, filter) {
-  const rows = issues ?? [];
+  const rows = (issues ?? []).filter((row) => row.last_result)
+    .sort((a, b) => Date.parse(b.last_result.at) - Date.parse(a.last_result.at));
   if (filter === 'ready') {
     return rows.filter((row) => row.last_result?.event === 'review_ready');
   }

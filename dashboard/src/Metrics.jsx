@@ -68,7 +68,7 @@ function TokenShare(props) {
   const ratio = () => props.tokens != null && props.total > 0 ? props.tokens / props.total : undefined;
   return (
     <div class="token-share">
-      <span>Part du total de tokens</span>
+      <span class="sr-only">Part du total de tokens</span>
       <strong>{ratio() === undefined ? '—' : percent.format(ratio())}</strong>
       <div class="share-track" aria-hidden="true">
         <Show when={ratio() !== undefined}>
@@ -110,7 +110,7 @@ export default function Metrics(props) {
           </Show>
           <Show when={part() !== 'totals' && agentKinds().length > 0}>
             <section aria-labelledby={props.agentsId ?? 'metrics-by-agent'}>
-              <h2 id={props.agentsId ?? 'metrics-by-agent'}>Agents</h2>
+              <h2 id={props.agentsId ?? 'metrics-by-agent'}>Agents ({agentKinds().length}) <span class="share-label">Part tokens</span></h2>
               <div class="agent-breakdown">
                 <For each={agentKinds()}>
                   {(kind) => {

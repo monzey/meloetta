@@ -779,6 +779,13 @@ sinon `Fichier`, `Message`, `Réflexion` ou `Cycle`), mise à jour en direct via
 SSE. Pour chaque publication suivie, elle indique le dernier état CI observé,
 son horodatage et le lien du run GitHub Actions dès qu’il est disponible.
 
+Les résultats sont triés du plus récent au plus ancien, par pages de sept
+sur ordinateur et de trois sur mobile. Sur mobile, le menu **⋯** regroupe les
+actions. Le champ facultatif `last_attempt` conserve l’agent (`agent_kind`) et
+la durée (`seconds_running`) de la dernière tentative terminée. Les historiques
+antérieurs restent lisibles. Les tentatives actives indiquent aussi la limite
+de tours configurée (`max_turns`).
+
 Les boutons **Rafraîchir** et **Drainer** appellent, sur la même origine,
 `POST /api/v1/refresh` et `POST /api/v1/drain`. Le drain demande une seconde
 confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même

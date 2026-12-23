@@ -74,8 +74,11 @@ test('renders ticket titles across all sections and live current_activity on act
         },
       ],
       issues: [
+        { issue_identifier: 'GH-43', last_result: { event: 'local_handoff', at: generated_at } },
+        { issue_identifier: 'GH-44', last_result: { event: 'review_ready', at: generated_at }, review: { ci: { status: 'success' } } },
         {
           issue_id: '42',
+          last_attempt: { agent_kind: 'grok', seconds_running: 65 },
           issue_identifier: 'GH-42',
           issue_title: 'Nettoyer la copie terminée',
           issue_url: null,
@@ -111,8 +114,10 @@ test('renders ticket titles across all sections and live current_activity on act
     assert.match(html, /<time\b[^>]*datetime="2026-12-10T12:00:00Z" title="[^"]+">à l’instant<\/time>/);
     assert.match(html, /data-tone="accent">REMISE EN REVUE</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
+    assert.match(html, /GH-43.*data-tone="accent">COPIE REMISE/s);
+    assert.match(html, /GH-44.*data-tone="success">PR PRÊTE · CI OK/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /data-tone="failure">CI ÉCHEC<.*href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42"/s);
+    assert.match(html, /href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42".*data-tone="failure">CI ÉCHEC<.*Grok · .*1m05s/s);
     assert.match(html, /aria-expanded="true".*Détails/s);
   });
 });
@@ -154,6 +159,8 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
         quota_retry_at: '2026-12-10T13:00:00Z',
         attempt: 2,
         turn_count: 1,
+        max_turns: 5,
+        session_id: 'agy-7f2c9a1b',
         started_at: at,
         seconds_running: 8,
         tokens: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
@@ -195,6 +202,7 @@ test('renders TicketDetail with timeline, turn summary, PR/CI and Git overview, 
       live: true,
     })));
 
+    assert.match(fullHtml, /Tentative 2 · Tour 1\/5.*session · agy-7f2c9a1b/s);
     assert.match(fullHtml, /GH-40.*Fil d’activité et détail Git/s);
     assert.match(fullHtml, /Issue ↗.*PR ↗.*Run CI ↗/s);
     assert.match(fullHtml, /data-tone="success">CI OK/);

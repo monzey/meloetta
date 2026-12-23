@@ -12,7 +12,8 @@ const catalog = {
     {
       rank: 1,
       prefix: '/workflows/1/',
-      tracker: 'monzey/meloetta',
+      tracker: 'github_project:monzey/3/monzey/meloetta',
+      slots: { used: 1, configured: 2 },
       workflow_path: '/srv/WORKFLOW.md',
       agents: ['antigravity', 'codex', 'claude', 'grok'],
       counts: { running: 1, retrying: 2, ready: 3, failed: 0 },
@@ -60,6 +61,7 @@ test('renders the workflow selector', async () => {
       receivedAt: Date.parse('2026-12-10T12:00:00Z'),
       live: true,
     })).replaceAll(/<!--.*?-->/g, '');
+    assert.match(html, /data-active="true".*monzey\/meloetta.*github_project #3.*1 active.*1\/2 slots/s);
     assert.match(html, /Workflows actifs<\/dt><dd>1/);
     assert.match(html, /Tentatives actives<\/dt><dd>1/);
     assert.match(html, /Échecs définitifs<\/dt><dd>4/);

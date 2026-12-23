@@ -146,7 +146,7 @@ async function assertAgentMetrics(kind, label) {
       snapshot,
       now: Date.parse(generated_at) + 1000,
       live: true,
-    }));
+    })).replaceAll(/<!--.*?-->/g, '');
     assert.match(html, new RegExp(`Agents.*${label}.*aria-label="Compteurs ${label}".*>107<.*>100<.*>7<.*>5 s<`, 's'));
     assert.match(html, /Synthèse des tickets.*Actives<\/dt><dd>1.*Relances<\/dt><dd>1.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
     assert.match(html, new RegExp(`Tentatives actives.*GH-43.*EN COURS.*${label}.*1 tour`, 's'));

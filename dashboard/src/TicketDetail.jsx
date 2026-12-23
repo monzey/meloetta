@@ -123,13 +123,13 @@ export default function TicketDetail(props) {
     <aside class="detail-panel" aria-labelledby="ticket-detail-heading">
       <div class="detail-header">
         <div>
-          <p class="detail-kicker">{`DÉTAIL TICKET // ${props.detail?.issue_identifier ?? props.identifier}`}</p>
+          <span class="detail-kicker">{'DÉTAIL TICKET // '}</span>
           <h2 id="ticket-detail-heading">{props.detail?.issue_identifier ?? props.identifier}</h2>
-          <Show when={props.detail?.issue_title}>
-            <p class="detail-title">{props.detail.issue_title}</p>
-          </Show>
           <Show when={props.detail?.running?.state}>
             <span class="badge" data-tone="info">{props.detail.running.state}</span>
+          </Show>
+          <Show when={props.detail?.issue_title}>
+            <p class="detail-title">{props.detail.issue_title}</p>
           </Show>
         </div>
         <button
@@ -139,7 +139,7 @@ export default function TicketDetail(props) {
           onClick={() => props.onClose?.()}
           aria-label="Fermer le détail du ticket"
         >
-          Fermer <kbd>Esc</kbd>
+          Fermer <kbd>[Esc]</kbd>
         </button>
       </div>
 
@@ -193,7 +193,7 @@ export default function TicketDetail(props) {
               <Show when={detail().running}>
                 {(running) => (
                   <>
-                    <AttemptStatus row={running()} />
+                    <AttemptStatus row={running()} detail />
                     <p class="metadata">Début <Timestamp value={running().started_at} now={props.now} /></p>
                     <Show when={props.snapshot}>
                       <Metrics snapshot={props.snapshot} now={props.now} live={props.live} attempt={running()} />
@@ -214,9 +214,6 @@ export default function TicketDetail(props) {
               </Show>
               <Show when={!detail().running && !detail().retry && !detail().last_result}>
                 <p class="empty-inline">Aucune tentative active ou relance planifiée.</p>
-              </Show>
-              <Show when={detail().running?.session_id}>
-                <p class="metadata mono">session {detail().running.session_id}</p>
               </Show>
               <Show when={activeRetryState()?.message}>
                 {(message) => (
@@ -271,33 +268,34 @@ export default function TicketDetail(props) {
                       </Show>
                     </dl>
 
-                    <h4>
-                      Commits locaux en avance <span class="section-count">{number.format(git().commits_ahead_total)}</span>
-                    </h4>
-                    <Show
-                      when={git().commits_ahead.length > 0}
-                      fallback={<p class="empty-inline">Aucun commit local en avance.</p>}
-                    >
-                      <ul class="git-commits">
-                        <For each={git().commits_ahead}>
-                          {(commit) => (
-                            <li>
-                              <code>{commit.sha}</code> <span>{commit.subject}</span>
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                      <Show when={git().commits_ahead_total > git().commits_ahead.length}>
-                        <p class="metadata">
-                          {git().commits_ahead.length === 1
-                            ? 'Affichage du commit le plus récent'
-                            : `Affichage des ${plural(git().commits_ahead.length, 'commit')} les plus récents`}
-                          {' sur '}{number.format(git().commits_ahead_total)}.
-                        </p>
+                    <details>
+                      <summary>Commits locaux en avance <span class="section-count">{number.format(git().commits_ahead_total)}</span>
+                      </summary>
+                      <Show
+                        when={git().commits_ahead.length > 0}
+                        fallback={<p class="empty-inline">Aucun commit local en avance.</p>}
+                      >
+                        <ul class="git-commits">
+                          <For each={git().commits_ahead}>
+                            {(commit) => (
+                              <li>
+                                <code>{commit.sha}</code> <span>{commit.subject}</span>
+                              </li>
+                            )}
+                          </For>
+                        </ul>
+                        <Show when={git().commits_ahead_total > git().commits_ahead.length}>
+                          <p class="metadata">
+                            {git().commits_ahead.length === 1
+                              ? 'Affichage du commit le plus récent'
+                              : `Affichage des ${plural(git().commits_ahead.length, 'commit')} les plus récents`}
+                            {' sur '}{number.format(git().commits_ahead_total)}.
+                          </p>
+                        </Show>
                       </Show>
-                    </Show>
 
-                    <h4>
+                    </details>
+                    <h4 class="sr-only">
                       Fichiers touchés <span class="section-count">{number.format(git().files_total)}</span>
                     </h4>
                     <Show
@@ -341,7 +339,7 @@ export default function TicketDetail(props) {
                     {(step) => (
                       <li data-kind={step.kind} data-status={step.status ?? ''}>
                         <ActivityHeading step={step} now={props.now} />
-                        <p class="activity-summary">{step.summary}</p>
+                        <p class="activity-summary">{step.kind === 'command' ? '$ ' : step.kind === 'tool' ? '> ' : ''}{step.summary}</p>
                       </li>
                     )}
                   </For>

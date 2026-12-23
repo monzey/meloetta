@@ -574,6 +574,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                         .map(|quota| quota.due_at.clone()),
                     attempt: run.attempt.unwrap_or(0),
                     turn_count: run.turn_count,
+                    max_turns: self.workflow.settings.agent.max_turns,
                     started_at: dashboard::date(run.started_at_utc),
                     started: run.started_at,
                     tokens: (!run.reported_tokens.is_empty()).then(|| run.reported_tokens.clone()),
@@ -2025,8 +2026,14 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                         "failed" | "retryable_failure" | "agent_quota_exhausted" => error_detail,
                         _ => None,
                     };
-                    self.dashboard
-                        .record_result(&run.ticket, event, reason, detail);
+                    self.dashboard.record_result(
+                        &run.ticket,
+                        event,
+                        reason,
+                        detail,
+                        run.agent_kind,
+                        duration,
+                    );
                 }
                 if let Some(StopReason::Withdrawn { terminal }) = run.stop_reason {
                     if terminal {

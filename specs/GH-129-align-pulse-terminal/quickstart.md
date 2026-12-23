@@ -1,0 +1,1 @@
+Avec devenv et dépendances installées, lancer npm --prefix dashboard test puis npm --prefix dashboard run build et npm --prefix dashboard/e2e test avec Chromium. Comparer le hub et les opérations à 1440 × 900, ouvrir et fermer le détail, vérifier le titre et les actions à 390 × 844. Exécuter la sélection Cargo locale de GH-129.

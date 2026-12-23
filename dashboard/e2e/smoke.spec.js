@@ -96,11 +96,19 @@ codex:
   });
 
   try {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(url);
     await expect(page.getByRole('heading', { name: 'MELOETTA // OPS' })).toBeVisible();
     await expect(page.locator('[data-connection]')).toContainText('SSE LIVE');
+    await expect(page.locator('.ops-side')).toHaveCSS('width', '350px');
+    await expect(page.locator('.retry-id .ticket-id')).toHaveCSS('color', 'rgb(251, 146, 60)');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('[aria-labelledby="retrying"]')).toHaveCSS('border-top-color', 'rgb(250, 204, 21)');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole('button', { name: 'Détails' }).first().click();
     await expect(page.getByRole('heading', { level: 2, name: 'GH-122' })).toBeVisible();
+    await expect(page.locator('dialog')).toHaveCSS('width', '720px');
     await page.getByRole('button', { name: 'Relancer' }).click();
     await expect(page.getByText('Relance demandée. Vérification au prochain cycle.')).toBeVisible();
   } finally {

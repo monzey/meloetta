@@ -154,6 +154,12 @@ struct Review {
     ci: Option<Ci>,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+struct AttemptSummary {
+    agent_kind: AgentKind,
+    seconds_running: f64,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 struct Issue {
     issue_id: String,
@@ -162,6 +168,7 @@ struct Issue {
     issue_url: Option<String>,
     last_event: Stamp,
     last_result: Option<Stamp>,
+    last_attempt: Option<AttemptSummary>,
     #[serde(skip)]
     last_error: Option<String>,
     review: Option<Review>,
@@ -208,6 +215,7 @@ pub(crate) struct SavedIssue {
     issue_url: Option<String>,
     last_event: SavedStamp,
     last_result: SavedStamp,
+    last_attempt: Option<AttemptSummary>,
     review: Option<Review>,
 }
 
@@ -219,6 +227,7 @@ impl SavedIssue {
             issue_title: persisted_title(&issue.issue_title),
             issue_url: issue.issue_url.as_deref().and_then(persisted_url),
             last_event: (&issue.last_event).into(),
+            last_attempt: issue.last_attempt,
             last_result: issue.last_result.as_ref()?.into(),
             review: issue.review.clone().and_then(persisted_review),
         })
@@ -232,6 +241,7 @@ impl SavedIssue {
             issue_url: self.issue_url.as_deref().and_then(persisted_url),
             last_event: self.last_event.into(),
             last_result: Some(self.last_result.into()),
+            last_attempt: self.last_attempt,
             last_error: None,
             review: self.review.and_then(persisted_review),
             current_activity: None,
@@ -272,6 +282,7 @@ pub(crate) struct Active {
     pub quota_retry_at: Option<String>,
     pub attempt: u32,
     pub turn_count: u64,
+    pub max_turns: u64,
     pub started_at: String,
     pub tokens: Option<TokenUsage>,
     pub phase: &'static str,
@@ -445,6 +456,7 @@ impl Dashboard {
                 issue_url: None,
                 last_event: stamp.clone(),
                 last_result: None,
+                last_attempt: None,
                 last_error: None,
                 review: None,
                 current_activity: None,
@@ -478,9 +490,15 @@ impl Dashboard {
         event: &'static str,
         reason: Option<&str>,
         error_detail: Option<&str>,
+        agent_kind: AgentKind,
+        duration: Duration,
     ) {
         self.record(ticket, event, reason, true);
         if let Some(issue) = self.issues.get_mut(&ticket.id) {
+            issue.last_attempt = Some(AttemptSummary {
+                agent_kind,
+                seconds_running: duration.as_secs_f64(),
+            });
             issue.last_error = error_detail.map(str::to_owned);
         }
     }
@@ -1665,6 +1683,7 @@ mod tests {
                     quota_retry_at: None,
                     attempt: 1,
                     turn_count: 1,
+                    max_turns: 5,
                     started_at: date(OffsetDateTime::now_utc()),
                     tokens: None,
                     phase: "running",
@@ -1873,12 +1892,16 @@ mod tests {
             "retryable_failure",
             Some("agent_turn_failed"),
             Some("Commande refusée [REDACTED]"),
+            AgentKind::Codex,
+            Duration::from_secs(42),
         );
         dashboard.record(&ticket, "retry_scheduled", None, false);
         dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
         let response = get(&router, "/api/v1/GH-1").await;
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["last_attempt"]["agent_kind"], "codex");
+        assert_eq!(detail["last_attempt"]["seconds_running"], 42.0);
         assert_eq!(detail["last_error"], "Commande refusée [REDACTED]");
 
         dashboard.record(&ticket, "completed", None, true);
@@ -2551,6 +2574,7 @@ mod tests {
                 quota_retry_at: None,
                 attempt: 1,
                 turn_count: 0,
+                max_turns: 5,
                 started_at: date(OffsetDateTime::now_utc()),
                 tokens: None,
                 phase: "running",
@@ -2596,6 +2620,7 @@ mod tests {
             assert_eq!(view["running"][0]["state"], "In Progress");
             assert!(view["running"][0]["session_id"].is_null());
             assert_eq!(view["running"][0]["issue_identifier"], "GH-81");
+            assert_eq!(view["running"][0]["max_turns"], 5);
             assert_eq!(view["running"][0]["agent_kind"], "codex");
         }
 
@@ -2628,6 +2653,7 @@ mod tests {
                 quota_retry_at: None,
                 attempt: 1,
                 turn_count: 1,
+                max_turns: 5,
                 started_at: date(OffsetDateTime::now_utc()),
                 tokens: None,
                 phase: "running",

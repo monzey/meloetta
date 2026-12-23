@@ -29,7 +29,7 @@ test('formats French token counts with fixed scale thresholds and full titles', 
 test('formats recent events relative to the local calendar and current clock', () => {
   const now = new Date(2026, 11, 11, 11, 30).getTime();
   for (const [beforeMs, expected] of [
-    [-1000, undefined], [0, 'à l’instant'], [59999, 'à l’instant'], [60000, 'il y a 1 min'],
+    [-1000, undefined], [0, 'à l’instant'], [8000, 'il y a 8 s'], [59999, 'il y a 59 s'], [60000, 'il y a 1 min'],
     [180000, 'il y a 3 min'], [3599999, 'il y a 59 min'], [3600000, 'il y a 1 h'],
     [7200000, 'il y a 2 h'],
   ]) {
