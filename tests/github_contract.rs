@@ -1,3 +1,6 @@
+#[path = "github_contract/project.rs"]
+mod project;
+
 use meloetta::{
     adapters::github::GitHub,
     agent::TurnDecision,
@@ -1144,4 +1147,40 @@ async fn claude_runs_the_agent_tool_over_its_isolated_channel() {
     }
     let socket = fs::read_to_string(dir.path().join("socket")).unwrap();
     assert!(!std::path::Path::new(socket.trim()).exists());
+}
+
+#[tokio::test]
+async fn assignee_refresh_keeps_visible_issues_and_rechecks_blockers() {
+    let mut issue: serde_json::Value = serde_json::from_str(ISSUE).unwrap();
+    issue["assignees"] = serde_json::json!([{"login":"alice"},{"login":"MonZey"}]);
+    let (url, requests) = fixture(vec![
+        response("200 OK", "", ISSUE),
+        response("200 OK", "", &issue.to_string()),
+        response("200 OK", "", &format!("[{OPEN_BLOCKER}]")),
+        response("200 OK", "", &issue.to_string()),
+        response("200 OK", "", "[]"),
+        response("200 OK", "", ISSUE),
+    ])
+    .await;
+    let tracker = GitHub::with_api(&url, "test/repo", "fixture-token".into())
+        .unwrap()
+        .with_assignee(Some("monzey".into()));
+    let ticket = tracker
+        .issue_by_identifier("GH-2", routing())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ticket.dispatchable);
+    let blocked = tracker.refresh(&ticket, routing()).await.unwrap().unwrap();
+    assert!(!blocked.dispatchable);
+    assert_eq!(blocked.blocked_by.len(), 1);
+    let assigned = tracker.refresh(&ticket, routing()).await.unwrap().unwrap();
+    assert!(assigned.dispatchable);
+    let removed = tracker
+        .refresh(&assigned, routing())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!removed.dispatchable);
+    assert_eq!(requests.await.unwrap().len(), 6);
 }

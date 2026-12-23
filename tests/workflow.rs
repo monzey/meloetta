@@ -1192,3 +1192,34 @@ workspace:
         );
     }
 }
+
+#[test]
+fn github_assignee_is_an_optional_literal_login() {
+    use meloetta::workflow::Provider;
+    let project = CONFIG
+        .replace(
+            "kind: github",
+            "kind: github_project\n  active_states: [Todo]\n  terminal_states: [Done]",
+        )
+        .replace(
+            "provider:",
+            "provider:\n    owner: test\n    project_number: 1",
+        );
+    for config in [CONFIG, &project] {
+        let parse = |value: &str| {
+            Workflow::parse(
+                &config.replace("    token:", &format!("    assignee: {value}\n    token:")),
+            )
+        };
+        for invalid in [
+            "null", "false", "12", "[]", "' '", "'@alice'", "'a b'", "'$USER'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        let login = match parse("'  MonZey  '").unwrap().settings.tracker.provider {
+            Provider::GitHub(p) => p.assignee,
+            Provider::GitHubProject(p) => p.assignee,
+        };
+        assert_eq!(login.as_deref(), Some("monzey"));
+    }
+}

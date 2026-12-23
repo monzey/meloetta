@@ -54,6 +54,7 @@ pub(crate) fn rate_limit_delay(
 }
 
 pub struct GitHub {
+    assignee: Option<String>,
     client: Client,
     issues: Url,
     repository: String,
@@ -63,6 +64,8 @@ pub struct GitHub {
 
 #[derive(Deserialize)]
 struct Issue {
+    #[serde(default)]
+    assignees: Value,
     id: u64,
     number: u64,
     title: String,
@@ -120,7 +123,23 @@ impl Dependency {
     }
 }
 
+fn matches_assignee(filter: Option<&str>, users: &Value) -> bool {
+    filter.is_none_or(|login| {
+        users.as_array().is_some_and(|users| {
+            users
+                .iter()
+                .filter_map(|user| user["login"].as_str())
+                .any(|candidate| candidate.eq_ignore_ascii_case(login))
+        })
+    })
+}
+
 impl GitHub {
+    pub fn with_assignee(mut self, assignee: Option<String>) -> Self {
+        self.assignee = assignee;
+        self
+    }
+
     pub fn new(repository: &str, token: String) -> Result<Self, String> {
         Self::with_api("https://api.github.com/", repository, token)
     }
@@ -139,6 +158,7 @@ impl GitHub {
             issues,
             repository: repository.into(),
             token,
+            assignee: None,
             next_request: Mutex::new(None),
         })
     }
@@ -238,7 +258,7 @@ impl GitHub {
         number: u64,
         routing: Routing<'_>,
     ) -> Result<Ticket, String> {
-        if routing.matches(&ticket) {
+        if ticket.dispatchable && routing.matches(&ticket) {
             ticket.blocked_by = self
                 .blocked_by(number)
                 .await
@@ -253,7 +273,7 @@ impl GitHub {
         Ok(ticket)
     }
 
-    fn normalize(issue: Issue) -> Result<Option<Ticket>, String> {
+    fn normalize(&self, issue: Issue) -> Result<Option<Ticket>, String> {
         if issue.pull_request.is_some() {
             return Ok(None);
         }
@@ -274,7 +294,7 @@ impl GitHub {
             state: issue.state,
             url: issue.html_url,
             labels,
-            dispatchable: true,
+            dispatchable: matches_assignee(self.assignee.as_deref(), &issue.assignees),
             created_at: valid_date(issue.created_at),
             updated_at: valid_date(issue.updated_at),
             native_ref: Some(json!({"number": issue.number})),
@@ -302,7 +322,7 @@ impl Tracker for GitHub {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|number| *number > 0 && identifier == format!("GH-{number}"))
             .ok_or("invalid GitHub ticket identifier")?;
-        let Some(ticket) = Self::normalize(self.read_issue(number).await?)? else {
+        let Some(ticket) = self.normalize(self.read_issue(number).await?)? else {
             return Ok(None);
         };
         self.enrich(ticket, number, routing).await.map(Some)
@@ -337,7 +357,7 @@ impl Tracker for GitHub {
                 .map_err(|_| "invalid GitHub issue page")?;
             for issue in page {
                 let number = issue.number;
-                if let Some(ticket) = Self::normalize(issue)?
+                if let Some(ticket) = self.normalize(issue)?
                     && states.contains(&normalized(&ticket.state))
                 {
                     result.push(self.enrich(ticket, number, routing).await?);
@@ -361,7 +381,7 @@ impl Tracker for GitHub {
         if issue.id.to_string() != ticket.id {
             return Err("GitHub returned a different ticket".into());
         }
-        let Some(current) = Self::normalize(issue)? else {
+        let Some(current) = self.normalize(issue)? else {
             return Ok(None);
         };
         self.enrich(current, number, routing).await.map(Some)

@@ -10,14 +10,15 @@ et de revue sont des extensions optionnelles du [§10.5](../SPEC.md#105-approval
 | --- | --- |
 | `tracker.kind` | Obligatoire : `github` pour ce profil (voir aussi [github-project-adapter-profile.md](github-project-adapter-profile.md) pour `github_project`). |
 | `tracker.provider.repository` | Obligatoire, sans défaut. Un seul dépôt `owner/repository`. Chaque segment accepte les lettres et chiffres ASCII ainsi que `-_.`, à l’exclusion de `.` et `..`. |
+| `tracker.provider.assignee` | Facultatif, aucun filtre par défaut. Login littéral non secret, par exemple `monzey`. Après suppression des espaces périphériques, seules les chaînes non vides de lettres et chiffres ASCII ou de tirets sont acceptées. Ni `@`, ni `$VAR`, ni `null`. Normalisé en minuscules ASCII. |
 | `tracker.provider.token` | Obligatoire, sans défaut. Référence `$VAR`, avec un nom composé de lettres et chiffres ASCII ou de `_` et commençant par une lettre ou `_`. La variable doit contenir une valeur non blanche. `MELOETTA_GITHUB_TOKEN` est le nom utilisé par le workflow du dépôt. |
 | `tracker.required_labels` | Liste obligatoire et non vide après normalisation. Tous les labels sont requis pour le routage. |
 | `tracker.active_states`, `tracker.terminal_states` | Défauts `[open]` et `[closed]`. Ce sont les seules listes acceptées après suppression des blancs, conversion en minuscules et déduplication. |
 
 Les clés supplémentaires de `tracker.provider` sont conservées lors du chargement
-et le client GitHub utilise uniquement `repository` et `token`. Il utilise
+et le client GitHub utilise `repository`, `token` et le filtre facultatif `assignee`. Il utilise
 l’API `https://api.github.com` et adresse les issues sous `/repos/{owner}/{repository}/issues`.
-La sélection dépend du dépôt, de l’état et de tous les labels de routage.
+La sélection dépend du dépôt, de l’affectation éventuelle, de l’état et de tous les labels de routage.
 Utilise un jeton limité au dépôt avec la permission `Issues: Read`, y compris
 pour la lecture des dépendances natives. Le service résout le secret côté hôte.
 [Permissions de l’API des dépendances](https://docs.github.com/en/rest/issues/issue-dependencies#list-dependencies-an-issue-is-blocked-by)
@@ -47,6 +48,13 @@ pour la lecture des dépendances natives. Le service résout le secret côté h�
 
 ## Normalisation d’une issue
 
+À chaque lecture, y compris par identifiant, le filtre compare `assignees[].login`
+sans tenir compte de la casse. Une correspondance suffit, même en cas
+d’affectation multiple. Sans correspondance (liste absente ou vide comprise),
+le ticket reste visible avec `dispatchable=false`, sans lecture des dépendances.
+La réconciliation et les reprises utilisent ce résultat actualisé.
+Le champ singulier `assignee_id` reste nul.
+
 | Champ | Règle |
 | --- | --- |
 | `id`, `identifier`, `native_ref` | ID numérique global de l’issue sous forme de chaîne décimale, identifiant `GH-<number>` et objet `{"number": <number>}`. Le numéro est propre au dépôt. |
@@ -54,8 +62,8 @@ pour la lecture des dépendances natives. Le service résout le secret côté h�
 | `state`, `labels` | L’état conserve l’orthographe GitHub. Les comparaisons d’état retirent les espaces aux extrémités et ignorent la casse. Les noms de labels sont ainsi normalisés, puis filtrés pour éliminer les valeurs vides, triés et dédupliqués. |
 | `priority`, `assignee_id`, `branch_name` | `null`. Les issues GitHub du profil sont à priorité inconnue. Le tri les départage par date de création, dates absentes en dernier, puis par identifiant. |
 | `created_at`, `updated_at` | La chaîne source est conservée si elle se parse en instant RFC 3339, sinon `null`. |
-| `blocked_by` | Pour une issue dans un état actif portant tous les labels requis, chaque dépendance fournit `id` (ID GitHub décimal), `identifier` (`GH-N` dans le même dépôt, `owner/repo#N` pour un autre dépôt identifié) et `state` (orthographe GitHub). Sans `repository_url`, l’identifiant reste `GH-N`. La collection est vide hors routage, sans dépendance, ou si la première page renvoie `501` sans signal de quota. Un `404` ou un `501` sur une page suivante fait échouer la lecture. |
-| `dispatchable` | Pour une issue dont les dépendances sont lues, vaut `true` si tous les bloqueurs sont terminaux, ou si la liste est vide. Hors routage, le champ garde `true` et l’ordonnanceur applique séparément l’état actif, les labels requis et l’exclusion via `github_publish.blocked.label`. |
+| `blocked_by` | Pour une issue dans un état actif satisfaisant le filtre d’affectation et portant tous les labels requis, chaque dépendance fournit `id` (ID GitHub décimal), `identifier` (`GH-N` dans le même dépôt, `owner/repo#N` pour un autre dépôt identifié) et `state` (orthographe GitHub). Sans `repository_url`, l’identifiant reste `GH-N`. La collection est vide hors routage, sans dépendance, ou si la première page renvoie `501` sans signal de quota. Un `404` ou un `501` sur une page suivante fait échouer la lecture. |
+| `dispatchable` | Pour une issue dont les dépendances sont lues, vaut `true` si tous les bloqueurs sont terminaux, ou si la liste est vide. Sans lecture des dépendances, le champ reflète le filtre d’affectation et l’ordonnanceur applique séparément l’état actif, les labels requis et l’exclusion via `github_publish.blocked.label`. |
 
 Une entrée correctement décodée et signalée par `pull_request` est ignorée
 (et donne `None` en lecture directe). Un ID ou un numéro nul, un titre ou un
