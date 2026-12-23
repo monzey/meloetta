@@ -1,0 +1,1 @@
+Binding conserve cible, tête, branches, numéro facultatif et SHA par ticket. Tête absente = cible. Avant push réserver la branche, puis enregistrer le numéro après validation. Refuser toute divergence de périmètre.

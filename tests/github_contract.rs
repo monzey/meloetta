@@ -756,6 +756,7 @@ async fn review_ci_http_contract(unavailable_storage_response: String) {
     };
     let run = json!({"workflow_runs": [{
         "id": 50, "event": "pull_request", "status": "completed", "conclusion": "failure",
+        "head_repository": {"full_name": "test/repo"},
         "head_sha": commit, "head_branch": "meloetta/GH-2", "pull_requests": [{"number": 27}]
     }]});
     let jobs = json!({"jobs": [

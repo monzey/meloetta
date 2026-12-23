@@ -16,6 +16,7 @@ use tokio::{
 };
 
 pub const TOKEN_ENV: &str = "MELOETTA_GITHUB_PUBLISH_TOKEN";
+pub const HEAD_TOKEN_ENV: &str = "MELOETTA_GITHUB_HEAD_TOKEN";
 pub const TOOL_NAME: &str = "github_publish";
 pub use review::{FEEDBACK_TOOL, HANDOFF_TOOL};
 const BRANCH_NAMESPACE: &str = "meloetta";
@@ -26,6 +27,7 @@ const REVIEW_START: &str = "<!-- meloetta:review -->";
 const REVIEW_END: &str = "<!-- /meloetta:review -->";
 const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
 const GIT_CREDENTIAL_HELPER: &str = "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' \"$MELOETTA_GIT_PUSH_CREDENTIAL\"; fi; }; f";
+const FORK_CI_LIMIT: &str = "A fork pull request may be waiting for a maintainer to approve Actions, or Actions may be disabled on the fork. Upstream secrets are not available to that workflow. Meloetta does not widen permissions or switch the workflow to pull_request_target.";
 
 mod binding;
 mod blocked;
@@ -54,6 +56,16 @@ pub struct Publisher {
     blocked: Option<GitHubBlockedSettings>,
     project_active_states: Vec<String>,
     project_terminal_states: Vec<String>,
+    fork: Option<HeadRepository>,
+}
+
+#[derive(Clone)]
+struct HeadRepository {
+    repository: String,
+    api_repo: Url,
+    remote: String,
+    token: Arc<str>,
+    api: Arc<dyn Api>,
 }
 
 pub(super) struct ProjectItemStatus {
@@ -294,7 +306,65 @@ impl Publisher {
             blocked: None,
             project_active_states: Vec::new(),
             project_terminal_states: Vec::new(),
+            fork: None,
         })
+    }
+
+    pub fn with_head_repository(
+        mut self,
+        repository: &str,
+        token: Option<String>,
+    ) -> Result<Self, String> {
+        if repository.eq_ignore_ascii_case(&self.repository) {
+            if token.is_some() {
+                return Err(
+                    "GitHub head credential is only used for a distinct head repository".into(),
+                );
+            }
+            self.fork = None;
+            return Ok(self);
+        }
+        let (owner, name) = repository_parts(repository).ok_or("invalid GitHub head repository")?;
+        let token = match token {
+            None => self.token.clone(),
+            Some(token) => {
+                if token.is_empty()
+                    || token == self.tracker_token
+                    || !token.bytes().all(|byte| byte.is_ascii_graphic())
+                {
+                    return Err("GitHub head repository requires a dedicated credential".into());
+                }
+                Arc::<str>::from(token)
+            }
+        };
+        if !self
+            .additional_log_secrets
+            .iter()
+            .any(|secret| secret == token.as_ref())
+            && token.as_ref() != self.token.as_ref()
+        {
+            self.additional_log_secrets.push(token.to_string());
+        }
+        let mut api_repo = self.api_repo.clone();
+        api_repo
+            .path_segments_mut()
+            .expect("HTTP base URL")
+            .pop()
+            .pop()
+            .extend([owner, name]);
+        let api = Arc::new(GitHubHttp {
+            client: http_client()?,
+            token: token.clone(),
+            limit: Mutex::default(),
+        });
+        self.fork = Some(HeadRepository {
+            repository: repository.into(),
+            api_repo,
+            remote: format!("https://github.com/{repository}.git"),
+            token,
+            api,
+        });
+        Ok(self)
     }
 
     pub fn with_tracker_repository(mut self, repository: &str) -> Result<Self, String> {
@@ -327,6 +397,17 @@ impl Publisher {
         self.source
             .clone()
             .unwrap_or_else(|| self.legacy_branch(issue))
+    }
+
+    fn head_name(&self) -> &str {
+        self.fork
+            .as_ref()
+            .map(|fork| fork.repository.as_str())
+            .unwrap_or(&self.repository)
+    }
+
+    pub(super) fn fork_ci_limit(&self) -> Option<&'static str> {
+        self.fork.is_some().then_some(FORK_CI_LIMIT)
     }
 
     fn issue_link(&self, issue: u64) -> String {
@@ -772,13 +853,19 @@ impl Publisher {
                 )
                 .await;
         }
-        let payload = json!({
+        let (head, head_repo) = pull_head(&self.repository, self.head_name(), &branch);
+        let mut payload = json!({
             "title": request.title.map_or_else(|| default_title(number, &ticket.title), str::to_owned),
             "body": review,
-            "head": branch,
+            "head": head,
             "base": self.base,
             "draft": request.draft || self.review_enabled()
         });
+        if let Some(head_repo) = head_repo {
+            // Required when both repositories belong to the same owner. GitHub expects the
+            // repository name, while `head` already carries `owner:branch`.
+            payload["head_repo"] = json!(head_repo);
+        }
         let pull = match self
             .api
             .request(Method::POST, self.url(&["pulls"]), Some(payload))
@@ -842,6 +929,22 @@ impl Publisher {
         if !self.matches_repository(&repository) {
             return Err("destination: GitHub returned a different repository".into());
         }
+        if let Some(fork) = &self.fork {
+            let head = fork
+                .api
+                .request(Method::GET, fork.api_repo.clone(), None)
+                .await
+                .map_err(|error| format!("destination: {error}"))?;
+            if !matches_full_name(&head, &fork.repository) {
+                return Err("destination: GitHub returned a different head repository".into());
+            }
+            // `source.id` is the root of the fork network. A repository that is not a fork is its own root.
+            if network_root(&repository)? != network_root(&head)? {
+                return Err(
+                    "destination: head repository is outside the configured fork network".into(),
+                );
+            }
+        }
         let base = self
             .api
             .request(Method::GET, self.url(&["branches", &self.base]), None)
@@ -854,9 +957,11 @@ impl Publisher {
     }
 
     fn matches_repository(&self, value: &Value) -> bool {
-        value["full_name"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&self.repository))
+        matches_full_name(value, &self.repository)
+    }
+
+    fn matches_head_repository(&self, value: &Value) -> bool {
+        matches_full_name(value, self.head_name())
     }
 
     async fn find_pull(&self, branch: &str, issue: u64) -> Result<Option<u64>, String> {
@@ -865,7 +970,7 @@ impl Publisher {
             return Ok(Some(number));
         }
         let owner = self
-            .repository
+            .head_name()
             .split_once('/')
             .expect("validated repository")
             .0;
@@ -983,7 +1088,7 @@ impl Publisher {
                     .is_none_or(|n| n == *number)
                 && pull["head"]["ref"] == branch
                 && pull["base"]["ref"] == self.base
-                && self.matches_repository(&pull["head"]["repo"])
+                && self.matches_head_repository(&pull["head"]["repo"])
                 && self.matches_repository(&pull["base"]["repo"])
         })
     }
@@ -1009,10 +1114,14 @@ impl Publisher {
             "workspace: cannot copy the validated commit into the isolated repository",
         )
         .await?;
+        let (remote, token) = match &self.fork {
+            Some(fork) => (fork.remote.as_str(), fork.token.as_ref()),
+            None => (self.remote.as_str(), self.token.as_ref()),
+        };
         git_status(
-            self.authenticated_git(dir)
+            authenticated_git(dir, token)
                 .args(["push", "--no-verify", "--no-follow-tags", "--"])
-                .arg(&self.remote)
+                .arg(remote)
                 .arg(format!("{commit}:refs/heads/{branch}")),
             "push: Git rejected the update or the transport failed",
         )
@@ -1060,21 +1169,58 @@ impl Publisher {
     }
 
     fn authenticated_git(&self, dir: &Path) -> Command {
-        let mut command = git(dir);
-        command
-            .args([
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "http.lowSpeedLimit=1",
-                "-c",
-                "http.lowSpeedTime=10",
-                "-c",
-                GIT_CREDENTIAL_HELPER,
-            ])
-            .env(GIT_CREDENTIAL_ENV, &*self.token);
-        command
+        authenticated_git(dir, &self.token)
     }
+}
+
+fn authenticated_git(dir: &Path, token: &str) -> Command {
+    let mut command = git(dir);
+    command
+        .args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=10",
+            "-c",
+            GIT_CREDENTIAL_HELPER,
+        ])
+        .env(GIT_CREDENTIAL_ENV, token);
+    command
+}
+
+fn matches_full_name(value: &Value, repository: &str) -> bool {
+    value["full_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(repository))
+}
+
+fn network_root(repository: &Value) -> Result<u64, String> {
+    let fork = repository["fork"]
+        .as_bool()
+        .ok_or_else(|| "destination: GitHub repository network is incomplete".to_owned())?;
+    let id = if fork {
+        repository["source"]["id"].as_u64()
+    } else {
+        repository["id"].as_u64()
+    };
+    id.filter(|id| *id > 0)
+        .ok_or_else(|| "destination: GitHub repository network is incomplete".to_owned())
+}
+
+pub(super) fn pull_head<'a>(
+    target: &str,
+    head: &'a str,
+    branch: &str,
+) -> (String, Option<&'a str>) {
+    if head.eq_ignore_ascii_case(target) {
+        return (branch.to_owned(), None);
+    }
+    let (owner, name) = head.split_once('/').expect("validated head repository");
+    let target_owner = target.split_once('/').expect("validated repository").0;
+    let head_repo = owner.eq_ignore_ascii_case(target_owner).then_some(name);
+    (format!("{owner}:{branch}"), head_repo)
 }
 
 fn append_path(base: &Url, parts: &[&str]) -> Url {

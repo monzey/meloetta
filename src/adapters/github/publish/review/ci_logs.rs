@@ -27,7 +27,13 @@ impl Publisher {
             .workflow;
         let run = match self.latest_ci_run(workflow, branch, number, commit).await {
             Ok(Some(run)) => run,
-            Ok(None) => return json!({"status": "pending", "run_url": null}),
+            Ok(None) => {
+                let mut feedback = json!({"status": "pending", "run_url": null});
+                if let Some(limit) = self.fork_ci_limit() {
+                    feedback["detail"] = json!(limit);
+                }
+                return feedback;
+            }
             Err(_) => return json!({"status": "unavailable", "run_url": null}),
         };
         let CiRun { id, status, .. } = run;
@@ -37,6 +43,9 @@ impl Publisher {
             let (jobs_status, jobs) = self.failed_jobs(id, &run_url).await;
             feedback["jobs_status"] = json!(jobs_status);
             feedback["failed_jobs"] = json!(jobs);
+            if let Some(limit) = self.fork_ci_limit() {
+                feedback["detail"] = json!(limit);
+            }
         }
         feedback
     }
@@ -46,6 +55,7 @@ impl Publisher {
         let mut status = "partial";
         let mut secrets: Vec<_> = [&*self.token, self.tracker_token.as_str()]
             .into_iter()
+            .chain(self.fork.as_ref().map(|fork| fork.token.as_ref()))
             .chain(self.additional_log_secrets.iter().map(String::as_str))
             .filter(|secret| !secret.is_empty())
             .collect();

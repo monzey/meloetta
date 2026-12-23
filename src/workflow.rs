@@ -323,6 +323,8 @@ pub struct ServerSettings {
 #[serde(deny_unknown_fields)]
 pub struct GitHubPublishSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<BranchPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
@@ -344,9 +346,18 @@ impl GitHubPublishSettings {
         self.repository.as_deref().unwrap_or(tracker)
     }
 
+    pub fn head_repository<'a>(&'a self, tracker: &'a str) -> &'a str {
+        self.head_repository
+            .as_deref()
+            .unwrap_or_else(|| self.repository(tracker))
+    }
+
     pub fn same_review_target(&self, other: &Self, tracker: &str) -> bool {
         self.repository(tracker)
             .eq_ignore_ascii_case(other.repository(tracker))
+            && self
+                .head_repository(tracker)
+                .eq_ignore_ascii_case(other.head_repository(tracker))
             && self.branches == other.branches
             && self.base == other.base
             && self.review == other.review
@@ -1282,6 +1293,14 @@ impl Workflow {
             }
         }
         validate_codex_options(&settings.codex)?;
+        if settings
+            .github_publish
+            .as_ref()
+            .and_then(|publication| publication.head_repository.as_deref())
+            .is_some_and(|repository| repository_parts(repository).is_none())
+        {
+            return Err("github_publish.head_repository must have the form owner/repo".into());
+        }
         if settings
             .github_publish
             .as_ref()
