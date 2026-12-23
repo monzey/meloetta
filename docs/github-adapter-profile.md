@@ -139,7 +139,7 @@ tenir compte de la casse, est refusée, de même qu’une source égale à `base
 Les cibles exactes sont importées à la création sous
 `refs/remotes/meloetta/<cible>`. Un préfixe n’est pas énuméré : l’agent demande
 la branche exacte, et le service la relit avant chaque publication. Voir
-[configuration et migration](../README.md#branches-et-déclaration-de-pr).
+[configuration et migration](github-publish.md#branches-et-déclaration-de-pr).
 
 `github_publish` est exposé si le bloc homonyme définit `base`. Les deux autres
 outils requièrent aussi `github_publish.review` avec un `label` de routage et
@@ -151,7 +151,7 @@ Sans `head_repository`, limite-le au dépôt avec `Contents: Read and write` et
 CI) et `MELOETTA_GITHUB_HEAD_TOKEN` couvre le push sur le fork
 (`Contents: Read and write`). Pour la revue, ajoute `Issues: Read and write`
 afin de retirer le label. Le
-[signalement optionnel des blocages](../README.md#signaler-les-blocages-définitifs-sur-lissue-github)
+[signalement optionnel des blocages](github-publish.md#signaler-les-blocages-définitifs-sur-lissue-github)
 est effectué par le service et requiert aussi `Issues: Read and write`.
 
 | Outil | Objet JSON d’entrée | Effets et texte renvoyé en cas de succès |

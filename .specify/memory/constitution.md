@@ -39,6 +39,12 @@ Le plan DOIT justifier toute nouvelle dépendance structurante et préciser la c
 l’utilise. Chaque intégration DOIT documenter ses prérequis, sa configuration et sa politique
 d’accès, conformément aux exigences opérationnelles de [SPEC.md](../../SPEC.md).
 
+Toute nouvelle fonctionnalité, option de configuration, intégration ou règle opérationnelle
+DOIT être documentée dans le guide thématique correspondant sous `docs/` (voir
+[AGENTS.md](../../AGENTS.md)). `README.md` DOIT rester une page d’accueil concise
+(présentation, installation, démarrage rapide, table des guides vers `docs/` et licence) et
+NE DOIT PAS accumuler de documentation de référence détaillée.
+
 ## Flux de développement
 
 Chaque fonctionnalité DOIT disposer d’une spécification, d’un plan et de tâches préparés avec
@@ -57,4 +63,4 @@ La version suit SemVer. Une suppression ou redéfinition incompatible d’une r�
 la version majeure. Un ajout ou élargissement substantiel incrémente la version mineure.
 Une clarification sans changement de règle incrémente le correctif.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 1.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-23

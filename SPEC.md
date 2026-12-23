@@ -2341,7 +2341,7 @@ The following entries describe the Meloetta implementation of this specification
   `agent.kind` and the ordered `agent.fallback` list select from `codex`, `antigravity`,
   `grok`, and `claude`. A replacement attempt can reuse the same workspace after an
   explicit quota signal as described in Section 8.4. The three CLI integrations inherit
-  provider-specific headless policies. See the [trust and security posture](README.md#posture-de-confiance-et-de-sécurité).
+  provider-specific headless policies. See the [trust and security posture](docs/security.md).
 - **Recovery persistence** ([#33](https://github.com/monzey/meloetta/issues/33)).
   Retry deadlines, quota suspensions, and attempt recovery context survive service
   restarts as described in Section 8.4.
@@ -2361,7 +2361,7 @@ The following entries describe the Meloetta implementation of this specification
   The optional positive `agent.max_consecutive_failures` caps consecutive
   execution and tracked CI failures per ticket. Reaching it blocks automatic
   retries. Omitting it leaves retries uncapped by this setting.
-  [Failure limit configuration](README.md#plafond-déchecs-consécutifs)
+  [Failure limit configuration](docs/operations.md#plafond-déchecs-consécutifs)
 - **GitHub adapter profile**. The [profile](docs/github-adapter-profile.md) documents
   the configuration, normalization, error mapping, and provider-native tools
   for Sections 10.5 and 11.2–11.4.
@@ -2371,7 +2371,7 @@ and a non-empty `tracker.required_labels` list. These are restrictions of this
 profile under Sections 5.2, 5.3.1, 5.3.3, and 15.5. The Codex defaults,
 pass-through overrides, and headless refusals from
 [#82](https://github.com/monzey/meloetta/issues/82) are described in Sections
-5.3.6 and 15.5 and in the [Codex configuration guide](README.md#configuration-codex).
+5.3.6 and 15.5 and in the [Codex configuration guide](docs/security.md#configuration-codex).
 
 ### 18.3 Operational Validation Before Production (RECOMMENDED)
 

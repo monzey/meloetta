@@ -103,9 +103,11 @@ tests du paquet activés.
 
 ## Cycle Spec Kit
 
-1. Lis les conventions du dépôt et les fichiers utiles au ticket. Pour une évolution de
-   l’orchestration, consulte la constitution, la spécification de la fonctionnalité et les
-   sections applicables de `SPEC.md`.
+1. Lis `AGENTS.md`, les conventions du dépôt et les fichiers utiles au ticket. Pour une
+   évolution de l’orchestration, consulte la constitution, la spécification de la
+   fonctionnalité et les sections applicables de `SPEC.md`. Documente les nouvelles
+   fonctionnalités dans le guide thématique correspondant sous `docs/` plutôt que dans
+   `README.md`.
 2. Examine l’état de la copie avant toute modification. Préserve les changements des tentatives
    précédentes et limite le diff au périmètre du ticket.
 3. Suis les skills locaux dans `.agents/skills/` dans cet ordre pour chaque ticket.
