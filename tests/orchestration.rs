@@ -222,6 +222,15 @@ impl Agent for FakeAgent {
         Ok(true)
     }
 
+    async fn inspect_review(
+        &self,
+        _ticket: &Ticket,
+        _cwd: &Path,
+        _target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        self.review.as_ref()?.checks.lock().unwrap().pop_front()
+    }
+
     async fn follow_review(
         &self,
         ticket: &Ticket,
@@ -970,12 +979,24 @@ fn review_fixture(
     tickets: Vec<Ticket>,
     checks: impl IntoIterator<Item = ReviewCheck>,
 ) -> (Fixture, Router, Arc<Mutex<VecDeque<ReviewCheck>>>) {
+    configured_review_fixture(tickets, checks, "")
+}
+
+fn configured_review_fixture(
+    tickets: Vec<Ticket>,
+    checks: impl IntoIterator<Item = ReviewCheck>,
+    automatic: &str,
+) -> (Fixture, Router, Arc<Mutex<VecDeque<ReviewCheck>>>) {
     let (temp, workspaces, _) = workspace_fixture(100, 1);
     let path = temp.path().join("WORKFLOW.md");
     let content = std::fs::read_to_string(&path).unwrap().replacen(
         "\nagent:",
         "\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\nagent:",
         1,
+    );
+    let content = content.replace(
+        "workflow: nix.yml",
+        &format!("workflow: nix.yml{automatic}"),
     );
     std::fs::write(&path, content).unwrap();
     let tracker = FakeTracker::default();
@@ -2430,6 +2451,7 @@ async fn local_changes_wait_for_an_agent_that_can_publish() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
+            automatic: None,
             label: Some("meloetta".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -2522,6 +2544,7 @@ async fn quota_after_draft_publication_resumes_the_review_step() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
+            automatic: None,
             label: Some("meloetta".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -4535,12 +4558,14 @@ async fn restart_recovers_interrupted_attempt_from_its_copy() {
 
 async fn queue_review_before_restart(
     repository: Option<&str>,
+    automatic: Option<meloetta::workflow::AutomaticReviewSettings>,
 ) -> (Fixture, meloetta::workflow::GitHubPublishSettings) {
     let (temp, workspaces, mut workflow) = workspace_fixture(100, 1);
     let publication = meloetta::workflow::GitHubPublishSettings {
         repository: repository.map(str::to_owned),
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
+            automatic,
             label: Some("meloetta".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -4566,7 +4591,7 @@ async fn queue_review_before_restart(
 
 #[tokio::test(start_paused = true)]
 async fn restart_resumes_review_of_the_same_publication() {
-    let (fixture, publication) = queue_review_before_restart(Some("test/rotom")).await;
+    let (fixture, publication) = queue_review_before_restart(Some("test/rotom"), None).await;
     let tracker = fixture.tracker.clone();
     let checks = Arc::new(Mutex::new(VecDeque::from([ReviewCheck {
         outcome: ReviewOutcome::Ready,
@@ -4598,7 +4623,7 @@ async fn restart_resumes_review_of_the_same_publication() {
 
 #[tokio::test(start_paused = true)]
 async fn restart_discards_publication_context_when_the_destination_changes() {
-    let (fixture, mut publication) = queue_review_before_restart(Some("test/rotom")).await;
+    let (fixture, mut publication) = queue_review_before_restart(Some("test/rotom"), None).await;
     edit_recovery(&fixture, |state| {
         state["retries"][0]["due_at"] = json!("2020-01-01T00:00:00Z");
     });
@@ -5603,6 +5628,7 @@ async fn ci_failures_and_mixed_failures_respect_max_consecutive_failures() {
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
+            automatic: None,
             label: Some("meloetta".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -5823,6 +5849,7 @@ async fn consecutive_failures_reset_after_review_ready_and_local_handoff_relaunc
         repository: None,
         base: "main".into(),
         review: Some(meloetta::workflow::GitHubReviewSettings {
+            automatic: None,
             label: Some("meloetta".into()),
             status: None,
             workflow: "nix.yml".into(),
@@ -7685,5 +7712,194 @@ async fn reassignment_stops_active_work_and_prevents_retry_until_routable_again(
         .finish
         .send(Outcome::Permanent("fixture"))
         .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_corrects_then_hands_off_only_the_new_sha() {
+    use meloetta::agent::Verdict;
+    let (mut fixture, _, checks) = configured_review_fixture(
+        vec![ticket("first", 1)],
+        (0..4).map(|_| review_check(ReviewOutcome::Ready, None)),
+        "\n    automatic: {agent: codex, instructions: 'audit indépendant', max_rounds: 2}",
+    );
+    let dev = fixture.launch().await;
+    let path = dev.run.cwd.clone();
+    assert!(dev.run.review_target.is_none());
+    track_published(dev).await;
+    step(30_000).await;
+    let first = fixture.launch().await;
+    assert!(first.run.prompt.contains("audit indépendant"));
+    assert_eq!(first.run.review_target.unwrap().commit, "a".repeat(40));
+    first
+        .finish
+        .send(Outcome::Reviewed {
+            verdict: Verdict::ChangesRequested,
+            observations: "corriger le tri".into(),
+        })
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+    let fix = fixture.launch().await;
+    assert_eq!(fix.run.cwd, path);
+    assert!(fix.run.review_target.is_none());
+    assert!(fix.run.prompt.contains("corriger le tri"));
+    let target = ReviewTarget {
+        commit: "c".repeat(40),
+        ..review_target()
+    };
+    fix.events
+        .send(SessionEvent::TrackReview {
+            key: fix.run.key,
+            target,
+        })
+        .unwrap();
+    fix.finish.send(Outcome::Completed).unwrap();
+    step(0).await;
+    step(30_000).await;
+    let second = fixture.launch().await;
+    assert_eq!(second.run.review_target.unwrap().commit, "c".repeat(40));
+    second
+        .finish
+        .send(Outcome::Reviewed {
+            verdict: Verdict::Approve,
+            observations: "tri vérifié".into(),
+        })
+        .unwrap();
+    step(0).await;
+    assert_eq!(checks.lock().unwrap().len(), 1);
+    step(30_000).await;
+    assert!(checks.lock().unwrap().is_empty());
+    assert!(
+        fixture.tracker.0.lock().unwrap().tickets[0]
+            .labels
+            .is_empty()
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_stops_at_limit_or_missing_verdict() {
+    for outcome in [
+        Outcome::Completed,
+        Outcome::Reviewed {
+            verdict: meloetta::agent::Verdict::ChangesRequested,
+            observations: "fix".into(),
+        },
+    ] {
+        let (mut fixture, _, _) = configured_review_fixture(
+            vec![ticket("first", 1)],
+            [review_check(ReviewOutcome::Ready, None)],
+            "\n    automatic: {agent: codex, instructions: audit, max_rounds: 1}",
+        );
+        track_published(fixture.launch().await).await;
+        step(30_000).await;
+        fixture.launch().await.finish.send(outcome).unwrap();
+        step(0).await;
+        step(30_000).await;
+        step(500).await;
+        assert!(fixture.launches.is_empty());
+        assert_eq!(
+            fixture.tracker.0.lock().unwrap().tickets[0].labels,
+            ["meloetta"]
+        );
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_restart_rechecks_approval_without_another_agent() {
+    for outcome in [
+        ReviewOutcome::Ready,
+        ReviewOutcome::Changed,
+        ReviewOutcome::Blocked,
+    ] {
+        let policy = meloetta::workflow::AutomaticReviewSettings {
+            agent: AgentKind::Codex,
+            instructions: "audit".into(),
+            max_rounds: 1.try_into().unwrap(),
+        };
+        let (fixture, publication) =
+            queue_review_before_restart(Some("test/rotom"), Some(policy)).await;
+        let review = FakeReview {
+            tracker: fixture.tracker.clone(),
+            checks: Arc::new(Mutex::new(VecDeque::from([
+                review_check(ReviewOutcome::Ready, None),
+                review_check(outcome.clone(), None),
+            ]))),
+            base_syncs: Arc::default(),
+            ready: Arc::default(),
+        };
+        let configure = |w: &mut Workflow| w.settings.github_publish = Some(publication.clone());
+        let (mut fixture, _) = fixture.reboot(configure, Some(review.clone())).await;
+        step(0).await;
+        step(31_000).await;
+        let reviewer = fixture.launch().await;
+        assert!(reviewer.run.review_target.is_some());
+        reviewer
+            .finish
+            .send(Outcome::Reviewed {
+                verdict: meloetta::agent::Verdict::Approve,
+                observations: "OK".into(),
+            })
+            .unwrap();
+        step(0).await;
+        let (fixture, _) = fixture.reboot(configure, Some(review.clone())).await;
+        step(0).await;
+        step(31_000).await;
+        assert!(review.checks.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.tracker.0.lock().unwrap().tickets[0]
+                .labels
+                .is_empty(),
+            outcome == ReviewOutcome::Ready
+        );
+        assert!(fixture.launches.is_empty());
+        let (fixture, _) = fixture.reboot(configure, Some(review)).await;
+        step(0).await;
+        if outcome == ReviewOutcome::Blocked {
+            step(31_000).await;
+            assert!(fixture.launches.is_empty());
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_quota_preserves_the_reviewer_and_round() {
+    let (mut fixture, _, checks) = configured_review_fixture(
+        vec![ticket("first", 1)],
+        (0..2).map(|_| review_check(ReviewOutcome::Ready, None)),
+        "\n    automatic: {agent: codex, instructions: audit, max_rounds: 1}",
+    );
+    track_published(fixture.launch().await).await;
+    step(30_000).await;
+    let reviewer = fixture.launch().await;
+    reviewer.finish.send(Outcome::QuotaExhausted(None)).unwrap();
+    step(0).await;
+    step(9_000).await;
+    assert!(fixture.launches.is_empty());
+    step(1_100).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.agent_kind, reviewer.run.agent_kind);
+    assert_eq!(
+        resumed.run.review_target.unwrap().commit,
+        reviewer.run.review_target.unwrap().commit
+    );
+    resumed
+        .finish
+        .send(Outcome::Reviewed {
+            verdict: meloetta::agent::Verdict::Approve,
+            observations: "OK".into(),
+        })
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert!(checks.lock().unwrap().is_empty());
+    assert!(
+        fixture.tracker.0.lock().unwrap().tickets[0]
+            .labels
+            .is_empty()
+    );
     fixture.stop().await;
 }

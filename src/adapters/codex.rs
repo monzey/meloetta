@@ -159,7 +159,9 @@ impl Agent for Codex {
                     result.map_or_else(|outcome| outcome, |()| Outcome::Completed)
                 }
             };
-            let handed_off = session.publication.handed_off.take();
+            let handed_off = session
+                .publication
+                .take_outcome(result == Outcome::Completed);
             drop(session);
             let status = terminate(&mut child).await;
             drain.abort();
@@ -398,7 +400,18 @@ impl Session<'_> {
         if let Some(publisher) = publisher {
             let mut tools = vec![Publisher::tool_spec()];
             if publisher.review_enabled() {
-                tools.extend(Publisher::review_tool_specs());
+                let [feedback, mut handoff] = Publisher::review_tool_specs();
+                if run.review_target.is_some() {
+                    tools.clear();
+                    handoff["description"] =
+                        json!("Submit the independent review for this commit to Meloetta.");
+                    handoff["inputSchema"]["properties"]["verdict"] =
+                        json!({"type":"string","enum":["approve","changes_requested"]});
+                    handoff["inputSchema"]["properties"]["observations"] = json!({"type":"string"});
+                    handoff["inputSchema"]["required"] =
+                        json!(["commit", "verdict", "observations"]);
+                }
+                tools.extend([feedback, handoff]);
             }
             thread_params["dynamicTools"] = json!(tools);
             writable_roots.push(run.cwd.join(".git"));

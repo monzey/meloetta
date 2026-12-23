@@ -25,6 +25,10 @@ pub struct BlockedReport {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    Reviewed {
+        verdict: Verdict,
+        observations: String,
+    },
     Completed,
     LocalHandoff,
     PublicationPending,
@@ -175,6 +179,7 @@ impl SecretRedactor {
 }
 
 pub struct Run {
+    pub review_target: Option<ReviewTarget>,
     pub key: u64,
     pub agent_kind: AgentKind,
     pub ticket: Ticket,
@@ -274,6 +279,13 @@ pub enum ReviewOutcome {
     Withdrawn,
     Blocked,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approve,
+    ChangesRequested,
 }
 
 pub struct ReviewCheck {
@@ -658,6 +670,16 @@ pub trait Agent {
         _conflict: Option<&MergeConflict>,
     ) -> impl Future<Output = Result<bool, ReviewOutcome>> + Send {
         async { Err(ReviewOutcome::Blocked) }
+    }
+
+    /// Verify the publication and checks without performing the handoff.
+    fn inspect_review(
+        &self,
+        _ticket: &Ticket,
+        _cwd: &Path,
+        _target: &ReviewTarget,
+    ) -> impl Future<Output = Option<ReviewCheck>> + Send {
+        async { None }
     }
 
     fn follow_review(

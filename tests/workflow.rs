@@ -1223,3 +1223,18 @@ fn github_assignee_is_an_optional_literal_login() {
         assert_eq!(login.as_deref(), Some("monzey"));
     }
 }
+
+#[test]
+fn automatic_review_requires_configured_agent_instructions_and_positive_bound() {
+    let parse = |policy: &str| {
+        Workflow::parse(&CONFIG.replace("workspace:",&format!("github_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\n    automatic: {{{policy}}}\nworkspace:")))
+    };
+    assert!(parse("agent: codex, instructions: audit, max_rounds: 2").is_ok());
+    for policy in [
+        "agent: claude, instructions: audit, max_rounds: 1",
+        "agent: codex, instructions: ' ', max_rounds: 1",
+        "agent: codex, instructions: audit, max_rounds: 0",
+    ] {
+        assert!(parse(policy).is_err());
+    }
+}

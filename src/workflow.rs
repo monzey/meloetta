@@ -352,6 +352,14 @@ pub struct GitHubBlockedSettings {
     pub comment: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomaticReviewSettings {
+    pub agent: AgentKind,
+    pub instructions: String,
+    pub max_rounds: std::num::NonZeroU32,
+}
+
 impl GitHubBlockedSettings {
     pub fn is_active(&self) -> bool {
         self.label.is_some() || self.status.is_some() || self.comment
@@ -361,6 +369,8 @@ impl GitHubBlockedSettings {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GitHubReviewSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<AutomaticReviewSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1275,6 +1285,18 @@ impl Workflow {
             .as_mut()
             .and_then(|publication| publication.review.as_mut())
         {
+            if let Some(policy) = &review.automatic
+                && (policy.instructions.trim().is_empty()
+                    || !settings
+                        .agent
+                        .preference()
+                        .any(|a| a == policy.agent && a != AgentKind::Unknown))
+            {
+                return Err(
+                    "review.automatic requires instructions and an agent in agent.kind or fallback"
+                        .into(),
+                );
+            }
             let valid_workflow = valid_segment(&review.workflow)
                 && review
                     .workflow

@@ -41,6 +41,7 @@ fn run(cwd: &Path) -> Run {
     )
     .unwrap();
     Run {
+        review_target: None,
         agent_kind: AgentKind::Grok,
         key: 9,
         prompt: workflow.render(&ticket, None).unwrap(),

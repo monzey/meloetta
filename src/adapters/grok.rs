@@ -237,7 +237,7 @@ impl Agent for Grok {
                 let _ = terminate(&mut child).await;
             }
             drop(prompt_file);
-            if let Some(outcome) = publication.handed_off {
+            if let Some(outcome) = publication.take_outcome(result.is_ok()) {
                 return outcome;
             }
             if let Err(outcome) = result {

@@ -61,6 +61,7 @@ fn run(cwd: &Path) -> Run {
         "---\ntracker:\n  kind: github\n  provider:\n    repository: test/project\n    token: $LANG\n  required_labels: [test]\nworkspace:\n  source: .\n  root: copies\n---\n{{ issue.identifier }}\n{{ issue.description }}",
     ).unwrap();
     Run {
+        review_target: None,
         agent_kind: meloetta::workflow::AgentKind::Antigravity,
         key: 7,
         prompt: workflow.render(&ticket, None).unwrap(),

@@ -342,6 +342,11 @@ impl Publisher {
             .map_err(|(_, reason)| reason)?;
         observe(target.observation(true, None));
         track(target.clone());
+        if self.review.as_ref().is_some_and(|r| r.automatic.is_some()) {
+            return Err(
+                "automatic_review_pending: Meloetta will follow CI and request review".into(),
+            );
+        }
         self.check_mergeability(&pull)
             .map_err(|(_, reason)| reason)?;
         self.advance_review(ticket, issue, &branch, &target, |ci| {
@@ -358,6 +363,25 @@ impl Publisher {
         ticket: &Ticket,
         cwd: &Path,
         target: &ReviewTarget,
+    ) -> ReviewCheck {
+        self.check_publication(ticket, cwd, target, true).await
+    }
+
+    pub async fn inspect_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> ReviewCheck {
+        self.check_publication(ticket, cwd, target, false).await
+    }
+
+    async fn check_publication(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        handoff: bool,
     ) -> ReviewCheck {
         let mut ci = None;
         let result = async {
@@ -381,6 +405,22 @@ impl Publisher {
             let branch = self.branch(issue);
             let pull = self.published_pull(target, &branch, issue).await?;
             self.check_mergeability(&pull)?;
+            if !handoff {
+                let review = self
+                    .review
+                    .as_ref()
+                    .ok_or((ReviewOutcome::Blocked, "review disabled".into()))?;
+                self.verify_ci(
+                    &review.workflow,
+                    &branch,
+                    target.number,
+                    &target.commit,
+                    |observation| ci = Some(observation),
+                )
+                .await?;
+                self.published_pull(target, &branch, issue).await?;
+                return Ok(());
+            }
             self.advance_review(ticket, issue, &branch, target, |observation| {
                 ci = Some(observation);
             })
