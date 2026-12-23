@@ -747,10 +747,7 @@ fn sanitize_rate_limit_value(value: &Value) -> Option<Value> {
             (!clean.is_empty()).then_some(Value::Object(clean))
         }
         Value::Array(items) => Some(Value::Array(
-            items
-                .iter()
-                .filter_map(sanitize_rate_limit_value)
-                .collect(),
+            items.iter().filter_map(sanitize_rate_limit_value).collect(),
         )),
         Value::String(text) => Some(Value::String(sanitize_rate_limit_string(text))),
         Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
@@ -1168,10 +1165,7 @@ fn error_response(status: StatusCode, code: &'static str, message: &str) -> Resp
 async fn operator_method_not_allowed() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
-        [
-            (header::ALLOW, "POST"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
+        [(header::ALLOW, "POST"), (header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "error": {
                 "code": "method_not_allowed",
@@ -1647,11 +1641,11 @@ mod tests {
     async fn built_dashboard_and_assets_are_served_on_the_api_origin() {
         let (_dashboard, state) = Dashboard::new();
         let router = state.router();
+        assert!(
+            !ASSETS.is_empty(),
+            "dashboard assets are empty; run `npm --prefix dashboard run build` before cargo test"
+        );
         let response = get(&router, "/").await;
-        if ASSETS.is_empty() {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            return;
-        }
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
@@ -1703,7 +1697,10 @@ mod tests {
         dashboard.record(&ticket, "metrics_updated", None, false);
         dashboard.record_turn_summary(
             &ticket,
-            format!("Résumé final TOKEN=ghp_1234567890abcdef {}", "x".repeat(2500)),
+            format!(
+                "Résumé final TOKEN=ghp_1234567890abcdef {}",
+                "x".repeat(2500)
+            ),
         );
         dashboard.publish(None, vec![], vec![], HashSet::new(), HashMap::new(), None);
 
@@ -1711,7 +1708,10 @@ mod tests {
             .await
             .unwrap();
         let state_json: serde_json::Value = serde_json::from_slice(&state_body).unwrap();
-        assert_eq!(state_json["issues"][0]["issue_title"], "Fil d'activité en direct");
+        assert_eq!(
+            state_json["issues"][0]["issue_title"],
+            "Fil d'activité en direct"
+        );
         assert_eq!(
             state_json["issues"][0]["issue_url"],
             "https://github.com/monzey/meloetta/issues/40"
@@ -1737,7 +1737,10 @@ mod tests {
             format!("cargo test step-{}", MAX_ACTIVITY_STEPS + 20)
         );
         let summary = detail["last_turn_summary"].as_str().unwrap();
-        assert_eq!(summary.chars().count(), crate::agent::MAX_TURN_SUMMARY_CHARS);
+        assert_eq!(
+            summary.chars().count(),
+            crate::agent::MAX_TURN_SUMMARY_CHARS
+        );
         assert!(!summary.contains("ghp_1234567890abcdef"));
         assert!(summary.contains("TOKEN=[REDACTED]"));
         assert!(!detail.to_string().contains("token=secret"));
@@ -2124,9 +2127,7 @@ mod tests {
         assert_eq!(first_json["queued"], true);
         assert_eq!(first_json["coalesced"], false);
         assert_eq!(first_json["operations"], json!(["poll", "reconcile"]));
-        assert!(
-            crate::tracker::parse_date(first_json["requested_at"].as_str().unwrap()).is_some()
-        );
+        assert!(crate::tracker::parse_date(first_json["requested_at"].as_str().unwrap()).is_some());
 
         // Second request while first is pending -> 202 Accepted, coalesced: true, no duplicate command
         let second = router

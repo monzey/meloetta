@@ -142,6 +142,7 @@ export function CurrentActivity(props) {
   return (
     <Show when={props.step}>
       {(step) => (
+        // biome-ignore lint/a11y/useSemanticElements: groupe de statut, pas un formulaire ; les tests exigent role=group
         <div class="current-activity" data-status={step().status} aria-label="Activité courante" role="group">
           <ActivityHeading step={step()} now={props.now} />
           <p class="activity-summary">{step().summary}</p>

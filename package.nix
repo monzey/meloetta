@@ -22,10 +22,17 @@ rustPlatform.buildRustPackage {
       ./Cargo.lock
       ./build.rs
       ./WORKFLOW.md
+      ./.github/workflows/nix.yml
       ./.github/workflows/release.yml
+      ./deny.toml
+      ./flake.nix
+      ./package.nix
+      ./dashboard/audit-exceptions.json
+      ./dashboard/biome.json
       ./dashboard/index.html
       ./dashboard/package.json
       ./dashboard/package-lock.json
+      ./dashboard/scripts
       ./dashboard/src
       ./dashboard/vite.config.js
       ./src
@@ -45,6 +52,10 @@ rustPlatform.buildRustPackage {
 
   preBuild = ''
     npm --prefix dashboard run build
+  '';
+
+  preCheck = ''
+    npm --prefix dashboard test
   '';
 
   postPatch = ''

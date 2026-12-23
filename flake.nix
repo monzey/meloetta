@@ -4,12 +4,21 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+    in
     {
-      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
+      packages = nixpkgs.lib.genAttrs systems (
         system: {
           default = nixpkgs.legacyPackages.${system}.callPackage ./package.nix { };
         }
       );
+      checks = nixpkgs.lib.genAttrs systems (system: {
+        meloetta = self.packages.${system}.default;
+      });
     };
 }

@@ -78,6 +78,33 @@ fn both_triggers_select_a_version_tag() {
 }
 
 #[test]
+fn dashboard_is_tested_and_built_before_the_locked_cargo_tests() {
+    let workflow = workflow();
+    let steps = workflow["jobs"]["build"]["steps"]
+        .as_sequence()
+        .expect("build steps");
+    let dashboard = steps
+        .iter()
+        .position(|step| {
+            let run = step["run"].as_str().unwrap_or("");
+            let install = run.find("npm --prefix dashboard ci");
+            let test = run.find("npm --prefix dashboard test");
+            let build = run.find("npm --prefix dashboard run build");
+            matches!((install, test, build), (Some(install), Some(test), Some(build)) if install < test && test < build)
+        })
+        .expect("dashboard install, test, and build");
+    let cargo = steps
+        .iter()
+        .position(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains("cargo +stable test --locked"))
+        })
+        .expect("locked cargo tests");
+    assert!(dashboard < cargo);
+}
+
+#[test]
 fn publication_waits_for_the_matrix_and_passes_four_assets_to_one_release() {
     let workflow = workflow();
     let publish = &workflow["jobs"]["publish"];

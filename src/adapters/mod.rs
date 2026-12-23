@@ -24,7 +24,7 @@ pub(crate) const HOST_ONLY_ENV: [&str; 2] =
     [github::publish::TOKEN_ENV, github::publish::HEAD_TOKEN_ENV];
 
 pub enum WorkflowTracker {
-    GitHub(github::GitHub),
+    GitHub(Box<github::GitHub>),
     GitHubProject(Box<github::project::GitHubProject>),
 }
 

@@ -69,22 +69,28 @@ et termine la tentative avant toute publication.
 
 ## Vérifications
 
-La cible `github_contract` utilise des sockets locaux et s’exécute dans le job
-`test` de `.github/workflows/nix.yml`. Pour les tests Cargo locaux, utilise la
-commande suivante, dans devenv si disponible. Elle s’applique dès le premier
-contrôle et lors des reprises après un échec de CI, même si un artefact Spec Kit
-prescrit la suite complète. N’essaie pas d’ouvrir un socket pour vérifier cette
-restriction.
+Les cibles `github_contract` et `ntfy_http_contract` ouvrent des sockets locaux
+et s’exécutent dans le job `test` de `.github/workflows/nix.yml`. Les tests
+`TcpListener` du suivi de projet sont dans `tests/github_contract/project.rs`,
+compilés avec `github_contract`. Les tests `--lib` de
+`src/adapters/github/project.rs` n’ouvrent pas de socket. Pour les tests Cargo
+locaux, utilise la commande suivante, dans devenv si disponible. Elle s’applique
+dès le premier contrôle et lors des reprises après un échec de CI, même si un
+artefact Spec Kit prescrit la suite complète. N’essaie pas d’ouvrir un socket
+pour vérifier cette restriction.
 
 ```sh
 cargo test --locked --lib --bins \
-  --test antigravity_contract --test codex_contract --test grok_contract \
-  --test orchestration --test speckit --test workflow --test workspace
+  --test antigravity_contract --test build_version --test claude_contract \
+  --test cli --test ci_contract --test codex_contract --test grok_contract \
+  --test multi_workflow --test ntfy_contract --test orchestration \
+  --test release_contract --test speckit --test workflow --test workspace
 ```
 
 Ajoute les nouvelles cibles d’intégration du ticket qui fonctionnent sans socket.
-Évite toute commande qui inclut `github_contract`, notamment `cargo test --locked`
-sans sélection de cibles et `nix build` avec les tests du paquet activés.
+Évite toute commande qui inclut `github_contract` ou `ntfy_http_contract`,
+notamment `cargo test --locked` sans sélection de cibles et `nix build` avec les
+tests du paquet activés.
 
 ## Cycle Spec Kit
 

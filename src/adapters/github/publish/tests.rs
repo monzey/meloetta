@@ -920,7 +920,7 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
         fixture.github.state.lock().unwrap().ci = Some(ci);
         let replies = fixture
             .run(
-                &[handoff.clone()],
+                std::slice::from_ref(&handoff),
                 Outcome::Transient("review_handoff_pending"),
             )
             .await;
@@ -946,7 +946,7 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
     }
     let failed = fixture
         .run(
-            &[handoff.clone()],
+            std::slice::from_ref(&handoff),
             Outcome::Transient("review_handoff_pending"),
         )
         .await;
@@ -959,7 +959,9 @@ async fn review_handoff_checks_ci_and_replays_label_removal() {
     );
     fixture.github.state.lock().unwrap().lose_removal_reply = true;
     for _ in 0..2 {
-        let replies = fixture.run(&[handoff.clone()], Outcome::ReviewReady).await;
+        let replies = fixture
+            .run(std::slice::from_ref(&handoff), Outcome::ReviewReady)
+            .await;
         assert_eq!(text(&replies[0]), "https://github.com/test/project/pull/27");
     }
     let state = fixture.github.state.lock().unwrap();

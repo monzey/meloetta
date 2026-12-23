@@ -1,0 +1,7 @@
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[output]
+feature-depth = 1

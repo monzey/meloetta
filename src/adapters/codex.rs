@@ -666,7 +666,8 @@ fn extract_activity(
             let Some(text) = text else {
                 return (None, None);
             };
-            let step = ActivityStep::new(ActivityKind::Message, text, Some(ActivityStatus::Completed));
+            let step =
+                ActivityStep::new(ActivityKind::Message, text, Some(ActivityStatus::Completed));
             let summary = sanitize_turn_summary(text);
             (step, summary)
         }
@@ -724,21 +725,17 @@ fn extract_item_activity(
             (step, None)
         }
         "fileChange" | "file_change" => {
-            let summary = extract_paths_summary(&item["changes"], cwd)
-                .or_else(|| {
-                    item["path"]
-                        .as_str()
-                        .or_else(|| item["file"].as_str())
-                        .and_then(|path| relative_path_summary(path, Some(cwd)))
-                });
-            let step = summary.and_then(|text| ActivityStep::new(ActivityKind::File, &text, status));
+            let summary = extract_paths_summary(&item["changes"], cwd).or_else(|| {
+                item["path"]
+                    .as_str()
+                    .or_else(|| item["file"].as_str())
+                    .and_then(|path| relative_path_summary(path, Some(cwd)))
+            });
+            let step =
+                summary.and_then(|text| ActivityStep::new(ActivityKind::File, &text, status));
             (step, None)
         }
-        "mcpToolCall"
-        | "mcp_tool_call"
-        | "toolCall"
-        | "tool_call"
-        | "dynamicToolCall"
+        "mcpToolCall" | "mcp_tool_call" | "toolCall" | "tool_call" | "dynamicToolCall"
         | "dynamic_tool_call" => {
             let tool = item["tool"].as_str().or_else(|| item["name"].as_str());
             let label = match (item["server"].as_str(), tool) {
@@ -759,7 +756,10 @@ fn extract_item_activity(
             let text = extract_text_blocks(&item["summary"])
                 .or_else(|| item["text"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| "Réflexion".into());
-            (ActivityStep::new(ActivityKind::Thinking, &text, status), None)
+            (
+                ActivityStep::new(ActivityKind::Thinking, &text, status),
+                None,
+            )
         }
         "agentMessage" | "agent_message" | "message" => {
             let text = item["text"]

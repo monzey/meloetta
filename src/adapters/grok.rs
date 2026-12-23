@@ -710,7 +710,11 @@ fn extract_message_activity(kind: &str, message: &Value) -> Option<ActivityStep>
                         .join("\n")
                 })
                 .or_else(|| message["text"].as_str().map(str::to_owned))?;
-            ActivityStep::new(ActivityKind::Message, &text, Some(ActivityStatus::Completed))
+            ActivityStep::new(
+                ActivityKind::Message,
+                &text,
+                Some(ActivityStatus::Completed),
+            )
         }
         _ => None,
     }
@@ -727,9 +731,7 @@ fn extract_result_activity(message: &Value, ok: bool) -> (Option<ActivityStep>, 
         let summary = sanitize_turn_summary(text);
         return (step, summary);
     }
-    if !ok
-        && let Some(err) = result_errors(message).next()
-    {
+    if !ok && let Some(err) = result_errors(message).next() {
         return (
             ActivityStep::new(ActivityKind::Lifecycle, err, Some(ActivityStatus::Failed)),
             None,
