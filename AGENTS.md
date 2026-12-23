@@ -17,7 +17,7 @@ Ce dépôt est un orchestrateur Rust conforme à [SPEC.md](SPEC.md) et à la con
   - `docs/github-publish.md` : publication de PR, forks, règles de branches,
     suivi CI, revue automatique et signalement des blocages.
   - `docs/dashboard.md` : tableau de bord local, API HTTP locale et dépannage.
-  - `docs/security.md` : secrets, images jointes, sandbox/approbations,
+  - `docs/security.md` : secrets, pièces jointes, sandbox/approbations,
     configuration Codex, durcissement et profil Symphony.
   - `docs/github-adapter-profile.md` / `docs/github-project-adapter-profile.md` :
     détails des adaptateurs GitHub Issues et GitHub Projects v2.

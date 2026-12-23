@@ -226,7 +226,7 @@ fn template_exposes_issue_attachments_and_stays_quiet_when_empty() {
         ..Ticket::default()
     };
     let without = workflow.render(&plain, None).unwrap();
-    assert!(!without.contains("Images du ticket"));
+    assert!(!without.contains("Pièces jointes du ticket"));
     assert!(without.contains("Décris le correctif."));
     let mut with_images = plain.clone();
     with_images.attachments = vec![
@@ -248,6 +248,7 @@ fn template_exposes_issue_attachments_and_stays_quiet_when_empty() {
         },
     ];
     let rendered = workflow.render(&with_images, None).unwrap();
+    assert!(rendered.contains("Pièces jointes du ticket"));
     assert!(rendered.contains("`.meloetta/attachments/01-plan.png`"));
     assert!(rendered.contains("01-plan.png"));
     assert!(rendered.contains("plan"));

@@ -59,14 +59,17 @@ sans collision ni fausse ambiguïté.
   `Retry-After`, `X-RateLimit-Remaining: 0` ainsi que les signaux GraphQL de
   limite primaire ou secondaire (`RATE_LIMITED`, `secondary rate limit`).
 
-## Images du ticket
+## Pièces jointes du ticket
 
 La pagination du tableau et le rafraîchissement d’un item ne demandent pas
 `bodyHTML` et ne téléchargent rien. À la préparation d’une tentative, une
 requête GraphQL distincte lit `repository.issue.bodyHTML` afin de résoudre les
-assets privés. Les plafonds, la liste d’hôtes, la validation PNG, JPEG, WebP et
-SVG, l’exclusion Git et l’exposition aux agents sont ceux du
-[profil GitHub](github-adapter-profile.md#images-du-ticket).
+assets privés du corps. Les commentaires d’issue sont lus par la même API REST
+que le profil GitHub, au plus trois pages, et partagent le plafond du corps.
+Les plafonds, la liste d’hôtes, les releases, les liens bruts, les fichiers
+`user-attachments`, la validation des images, PDF et textes, l’exclusion Git et
+l’exposition aux agents sont ceux du
+[profil GitHub](github-adapter-profile.md#pièces-jointes-du-ticket).
 
 ## Normalisation d’un élément
 

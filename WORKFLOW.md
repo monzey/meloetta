@@ -54,7 +54,7 @@ Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dan
 {{ issue.description }}
 {%- if issue.attachments.size > 0 %}
 
-## Images du ticket
+## Pièces jointes du ticket
 
 Ces fichiers sont dans la copie de travail. Utilise-les à la place des URL distantes.
 {%- for image in issue.attachments %}
