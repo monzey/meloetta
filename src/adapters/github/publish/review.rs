@@ -21,7 +21,7 @@ pub const HANDOFF_TOOL: &str = "github_handoff";
 
 const SCOPE: &str = "number state baseRefName headRefName headRepository { nameWithOwner } repository { nameWithOwner }";
 const PAGE_INFO: &str = "pageInfo { hasNextPage endCursor }";
-const COMMENT: &str = "url body createdAt author { login }";
+const COMMENT: &str = "url body bodyHTML createdAt author { login }";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,7 +306,7 @@ impl Publisher {
             json!({
                 "type": "function",
                 "name": FEEDBACK_TOOL,
-                "description": "Read the existing ticket pull request, submitted reviews, comments, unresolved review threads and CI diagnostics with bounded excerpts for failed jobs. A null pull_request means first publication.",
+                "description": "Read the existing ticket pull request, submitted reviews, comments, unresolved review threads and CI diagnostics with bounded excerpts for failed jobs. Image paths downloaded into the workspace are included when a comment cites one. A null pull_request means first publication.",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
             }),
             json!({
@@ -917,6 +917,16 @@ impl Publisher {
         args: &Value,
         observe: impl FnOnce(ReviewObservation) + Send,
     ) -> Result<String, String> {
+        self.feedback_in(ticket, args, observe, None).await
+    }
+
+    pub async fn feedback_in(
+        &self,
+        ticket: &Ticket,
+        args: &Value,
+        observe: impl FnOnce(ReviewObservation) + Send,
+        workspace: Option<&Path>,
+    ) -> Result<String, String> {
         let scope = self.resume(ticket_number(ticket)?)?;
         if !scope.review_enabled() || !args.as_object().is_some_and(|args| args.is_empty()) {
             return Err("request: review feedback expects an empty object".into());
@@ -1002,6 +1012,20 @@ impl Publisher {
         if scope.head_name() != scope.repository {
             feedback["head_repository"] = json!(scope.head_name());
         }
+        if let Some(workspace) = workspace
+            && let Ok(client) = super::super::http_client()
+        {
+            crate::adapters::github::attachments::enrich_review(
+                &mut feedback,
+                &scope.repository,
+                workspace,
+                &client,
+                &self.token,
+                &|| false,
+            )
+            .await;
+        }
+        crate::adapters::github::attachments::strip_body_html(&mut feedback);
         Ok(feedback.to_string())
     }
 

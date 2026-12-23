@@ -1,4 +1,7 @@
-use meloetta::{tracker::Ticket, workflow::Workflow};
+use meloetta::{
+    tracker::{Attachment, Ticket},
+    workflow::Workflow,
+};
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink};
 
@@ -211,6 +214,45 @@ fn template_renders_ticket_and_rejects_unknown_variables() {
     let workflow = Workflow::parse(&format!("{CONFIG}{{{{ missing }}}}")).unwrap();
     assert!(workflow.render(&ticket, None).is_err());
     assert!(Workflow::parse(&format!("{CONFIG}{{{{ issue.title | missing }}}}")).is_err());
+}
+
+#[test]
+fn template_exposes_issue_attachments_and_stays_quiet_when_empty() {
+    let workflow = Workflow::parse(include_str!("../WORKFLOW.md")).unwrap();
+    let plain = Ticket {
+        identifier: "GH-126".into(),
+        title: "Images".into(),
+        description: Some("Décris le correctif.".into()),
+        ..Ticket::default()
+    };
+    let without = workflow.render(&plain, None).unwrap();
+    assert!(!without.contains("Images du ticket"));
+    assert!(without.contains("Décris le correctif."));
+    let mut with_images = plain.clone();
+    with_images.attachments = vec![
+        Attachment {
+            path: ".meloetta/attachments/01-plan.png".into(),
+            alt: "plan".into(),
+            filename: "01-plan.png".into(),
+            status: "available".into(),
+            media: "png".into(),
+            reason: String::new(),
+        },
+        Attachment {
+            path: String::new(),
+            alt: "cassée".into(),
+            filename: "02-image.bin".into(),
+            status: "unavailable".into(),
+            media: String::new(),
+            reason: "host_rejected".into(),
+        },
+    ];
+    let rendered = workflow.render(&with_images, None).unwrap();
+    assert!(rendered.contains("`.meloetta/attachments/01-plan.png`"));
+    assert!(rendered.contains("01-plan.png"));
+    assert!(rendered.contains("plan"));
+    assert!(rendered.contains("indisponible"));
+    assert!(rendered.contains("host_rejected"));
 }
 
 #[test]

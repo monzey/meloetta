@@ -12,7 +12,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    fs,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -24,6 +25,40 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
+
+fn turn_input(run: &Run, prompt: &str, turn_number: u64) -> Vec<Value> {
+    let mut input = vec![json!({"type": "text", "text": prompt, "text_elements": []})];
+    if turn_number != 1 {
+        return input;
+    }
+    for attachment in &run.ticket.attachments {
+        if attachment.status != "available"
+            || !matches!(attachment.media.as_str(), "png" | "jpeg" | "webp")
+        {
+            continue;
+        }
+        let relative = Path::new(&attachment.path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            continue;
+        }
+        let absolute = run.cwd.join(relative);
+        if !absolute.starts_with(&run.cwd) {
+            continue;
+        }
+        if !fs::symlink_metadata(&absolute).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        let Some(path) = absolute.to_str() else {
+            continue;
+        };
+        input.push(json!({"type": "localImage", "path": path}));
+    }
+    input
+}
 
 pub struct Codex {
     settings: CodexSettings,
@@ -92,6 +127,8 @@ impl Agent for Codex {
         let removed_env = self.removed_env.clone();
         let publisher = self.publisher.clone();
         async move {
+            let mut run = run;
+            run.apply_prepared_prompt();
             if *stop.borrow() {
                 return Outcome::Cancelled;
             }
@@ -434,7 +471,7 @@ impl Session<'_> {
         self.thread_id = Some(thread.to_owned());
         for turn_number in 1..=run.max_turns {
             let prompt = if turn_number == 1 {
-                &run.prompt
+                run.prompt.as_str()
             } else {
                 "Continue working on this issue from the current state."
             };
@@ -447,7 +484,7 @@ impl Session<'_> {
                         "threadId": thread,
                         "approvalPolicy": approval_policy,
                         "sandboxPolicy": sandbox_policy,
-                        "input": [{"type": "text", "text": prompt, "text_elements": []}]
+                        "input": turn_input(run, prompt, turn_number)
                     }),
                     read,
                 )

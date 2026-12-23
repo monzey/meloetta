@@ -906,9 +906,57 @@ fn validate_codex_options(codex: &CodexSettings) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct PromptRenderer {
+    body: String,
+    publication_base: Option<String>,
+    publication_issue_prefix: String,
+    review_label: Option<String>,
+    review_status: Option<String>,
+    review_workflow: Option<String>,
+}
+
+impl PromptRenderer {
+    pub(crate) fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
+        let template = liquid::ParserBuilder::with_stdlib()
+            .build()
+            .and_then(|parser| parser.parse(&self.body))
+            .map_err(|_| "invalid workflow prompt template".to_string())?;
+        let variables = liquid::object!({
+            "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
+            "attempt": attempt,
+            "publication_base": self.publication_base.as_deref(),
+            "publication_issue_prefix": self.publication_issue_prefix,
+            "review_label": self.review_label.as_deref(),
+            "review_status": self.review_status.as_deref(),
+            "review_workflow": self.review_workflow.as_deref(),
+        });
+        template
+            .render(&variables)
+            .map_err(|_| "cannot render workflow prompt".into())
+    }
+}
+
+fn prompt_renderer(settings: &Settings, body: String) -> PromptRenderer {
+    let publication = settings.github_publish.as_ref();
+    let review = publication.and_then(|settings| settings.review.as_ref());
+    let tracker = settings.tracker.issue_repository();
+    let publication_issue_prefix = publication
+        .filter(|settings| !settings.repository(tracker).eq_ignore_ascii_case(tracker))
+        .map_or(String::new(), |_| tracker.to_owned());
+    PromptRenderer {
+        body,
+        publication_base: publication.map(|settings| settings.base.clone()),
+        publication_issue_prefix,
+        review_label: review.and_then(|settings| settings.label.clone()),
+        review_status: review.and_then(|settings| settings.status.clone()),
+        review_workflow: review.map(|settings| settings.workflow.clone()),
+    }
+}
+
 pub struct Workflow {
     pub settings: Settings,
-    template: liquid::Template,
+    renderer: PromptRenderer,
 }
 
 fn open() -> Vec<String> {
@@ -1458,36 +1506,24 @@ impl Workflow {
         }
         let prompt = lines.collect::<Vec<_>>().join("\n");
         let body = if prompt.trim().is_empty() {
-            "You are working on an issue from the configured tracker."
+            "You are working on an issue from the configured tracker.".to_owned()
         } else {
-            &prompt
+            prompt
         };
-        let template = liquid::ParserBuilder::with_stdlib()
+        liquid::ParserBuilder::with_stdlib()
             .build()
-            .and_then(|parser| parser.parse(body))
+            .and_then(|parser| parser.parse(&body))
             .map_err(|_| "invalid workflow prompt template".to_string())?;
-        Ok(Self { settings, template })
+        let renderer = prompt_renderer(&settings, body);
+        Ok(Self { settings, renderer })
+    }
+
+    pub(crate) fn prompt_renderer(&self) -> PromptRenderer {
+        self.renderer.clone()
     }
 
     pub fn render(&self, ticket: &Ticket, attempt: Option<u32>) -> Result<String, String> {
-        let publication = self.settings.github_publish.as_ref();
-        let review = publication.and_then(|settings| settings.review.as_ref());
-        let tracker = self.settings.tracker.issue_repository();
-        let publication_issue_prefix = publication
-            .filter(|settings| !settings.repository(tracker).eq_ignore_ascii_case(tracker))
-            .map_or("", |_| tracker);
-        let variables = liquid::object!({
-            "issue": liquid::to_object(ticket).map_err(|_| "cannot represent ticket in prompt")?,
-            "attempt": attempt,
-            "publication_base": publication.map(|settings| &settings.base),
-            "publication_issue_prefix": publication_issue_prefix,
-            "review_label": review.and_then(|settings| settings.label.as_deref()),
-            "review_status": review.and_then(|settings| settings.status.as_deref()),
-            "review_workflow": review.map(|settings| &settings.workflow)
-        });
-        self.template
-            .render(&variables)
-            .map_err(|_| "cannot render workflow prompt".into())
+        self.renderer.render(ticket, attempt)
     }
 
     pub fn poll_interval(&self) -> Duration {

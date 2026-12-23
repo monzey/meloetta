@@ -1,11 +1,11 @@
 use super::{GitHub, http_client, rate_limit_delay};
 use crate::{
-    tracker::{Routing, Ticket, Tracker, normalized, parse_date},
+    tracker::{Attachment, Routing, Ticket, Tracker, normalized, parse_date},
     workflow::{GitHubProjectProvider, OwnerType},
 };
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
 pub struct GitHubProject {
@@ -413,6 +413,7 @@ impl GitHubProject {
                 "project_item_id": item_id,
                 "status_field_id": status_field_id,
             })),
+            attachments: Vec::new(),
         };
         if !ticket.valid() {
             return Err("GitHub returned an invalid project item".into());
@@ -639,6 +640,43 @@ impl Tracker for GitHubProject {
             return Ok(None);
         }
         self.enrich(current, number, routing).await.map(Some)
+    }
+
+    async fn materialize_attachments(
+        &self,
+        ticket: &Ticket,
+        workspace: &Path,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Attachment> {
+        let Some(number) = ticket
+            .native_ref
+            .as_ref()
+            .and_then(|value| value["number"].as_u64())
+            .filter(|number| *number > 0)
+        else {
+            return Vec::new();
+        };
+        let plan = match self.config.repository.split_once('/') {
+            Some((owner, name)) if !owner.is_empty() && !name.is_empty() => {
+                super::attachments::HtmlPlan::Graphql {
+                    endpoint: self.graphql.clone(),
+                    owner: owner.to_owned(),
+                    name: name.to_owned(),
+                    number,
+                }
+            }
+            _ => super::attachments::HtmlPlan::None,
+        };
+        super::attachments::materialize_issue(
+            ticket.description.as_deref().unwrap_or(""),
+            &self.config.repository,
+            workspace,
+            &self.client,
+            &self.token,
+            &plan,
+            cancelled,
+        )
+        .await
     }
 }
 

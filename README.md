@@ -17,6 +17,7 @@ Meloetta surveille vos dépôts GitHub, prépare automatiquement une copie de tr
 - **Pilotage GitHub natif** — Routing par labels GitHub Issues ou colonnes Kanban [GitHub Projects v2](#utiliser-github-projects-v2-comme-tracker), gestion des [dépendances d’issues](#dépendances-dissues-github) et support [multi-workflows](#charger-plusieurs-workflows).
 - **Multi-agents** — Compatible avec **Codex** (par défaut), [**Claude Code CLI**](#utiliser-claude-code-cli), [**Google Antigravity CLI**](#utiliser-google-antigravity-cli) et [**Grok CLI**](#utiliser-grok-cli).
 - **Résilient en continu** — Workspaces isolés avec [hooks de cycle de vie](#configurer-les-hooks-du-cycle-de-vie-des-workspaces), [reprise après quota](#reprendre-un-ticket-après-épuisement-dun-quota) ou [redémarrage](#reprendre-après-un-redémarrage), plafond d’échecs et [arrêt progressif](#arrêt-progressif-avant-maintenance).
+- **Images des tickets** — Les captures PNG, JPEG, WebP et SVG collées dans l’issue ou une revue sont téléchargées dans la copie, ignorées par Git, et exposées aux agents. Codex reçoit en plus les images matricielles au premier tour.
 - **Observabilité & distribution** — [Tableau de bord local](#consulter-le-tableau-de-bord-local), notifications asynchrones, binaire statique Linux (`x86_64` / `aarch64`) et flake **NixOS / Home Manager**.
 
 ### Navigation rapide
@@ -376,6 +377,19 @@ ces variables de jetons et de notification retirées. Garde les jetons hors du d
 fichiers lus au démarrage des shells et des magasins d’identifiants
 accessibles aux agents. Les outils GitHub utilisent le jeton côté hôte dans
 le [périmètre du ticket](docs/github-adapter-profile.md#outils-natifs).
+
+### Images jointes
+
+Lors de la préparation d’une tentative, Meloetta télécharge les images du corps
+de l’issue (`github` et `github_project`) dans `.meloetta/attachments/`.
+`github_review_feedback` fait de même pour les revues, commentaires et fils non
+résolus, dans `.meloetta/review-attachments/`. Le dossier `.meloetta/` est ajouté
+à `.git/info/exclude` : `git status` et `git add` ne le prennent pas. Les URL hors de la liste d’hôtes GitHub, les redirections vers un hôte non
+autorisé, les fichiers de plus de 5 Mio et les formats autres que PNG, JPEG,
+WebP ou SVG sain sont ignorés. Le jeton n’est pas envoyé vers une URL signée ni après une redirection.
+Une image indisponible n’empêche pas la tentative. Le prompt peut citer
+`issue.attachments`. Codex ajoute les fichiers PNG, JPEG et WebP disponibles en
+`localImage` au premier tour ; les SVG restent des fichiers à ouvrir.
 
 ### Approbations, sandbox et demandes interactives
 

@@ -52,6 +52,15 @@ Tu travailles sur le ticket **{{ issue.identifier }} — {{ issue.title }}** dan
 ## Demande du ticket
 
 {{ issue.description }}
+{%- if issue.attachments.size > 0 %}
+
+## Images du ticket
+
+Ces fichiers sont dans la copie de travail. Utilise-les à la place des URL distantes.
+{%- for image in issue.attachments %}
+- {% if image.status == "available" %}`{{ image.path }}`{% else %}indisponible{% endif %} — {{ image.filename }}{% if image.alt != "" %} — {{ image.alt }}{% endif %}{% if image.media != "" %} ({{ image.media }}){% endif %}{% if image.reason != "" %} — {{ image.reason }}{% endif %}
+{%- endfor %}
+{%- endif %}
 
 {% if review_label or review_status %}
 ## Retours de revue

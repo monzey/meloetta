@@ -145,6 +145,7 @@ impl Agent for Claude {
     ) -> impl Future<Output = Outcome> + Send + 'static {
         let agent = self.clone();
         async move {
+            run.apply_prepared_prompt();
             if *stop.borrow() {
                 return Outcome::Cancelled;
             }

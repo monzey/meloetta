@@ -1,6 +1,17 @@
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Path;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Attachment {
+    pub path: String,
+    pub alt: String,
+    pub filename: String,
+    pub status: String,
+    pub media: String,
+    pub reason: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Ticket {
@@ -19,6 +30,7 @@ pub struct Ticket {
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub native_ref: Option<Value>,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -97,4 +109,14 @@ pub trait Tracker {
         ticket: &Ticket,
         routing: Routing<'_>,
     ) -> impl Future<Output = Result<Option<Ticket>, String>> + Send;
+
+    /// Download issue images after the workspace exists. Listing and refresh do not call it.
+    fn materialize_attachments<'a>(
+        &'a self,
+        _ticket: &'a Ticket,
+        _workspace: &'a Path,
+        _cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> impl Future<Output = Vec<Attachment>> + Send + 'a {
+        async { Vec::new() }
+    }
 }

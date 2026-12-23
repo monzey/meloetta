@@ -1,11 +1,13 @@
-use crate::tracker::{Blocker, Routing, Ticket, Tracker, normalized, parse_date};
+use crate::tracker::{Attachment, Blocker, Routing, Ticket, Tracker, normalized, parse_date};
 use reqwest::{Client, Response, StatusCode, Url, header::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::Mutex, time::Instant};
 
+pub(crate) mod attachments;
 pub mod project;
 pub mod publish;
 
@@ -385,6 +387,41 @@ impl Tracker for GitHub {
             return Ok(None);
         };
         self.enrich(current, number, routing).await.map(Some)
+    }
+
+    async fn materialize_attachments(
+        &self,
+        ticket: &Ticket,
+        workspace: &Path,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Attachment> {
+        let Some(number) = ticket
+            .native_ref
+            .as_ref()
+            .and_then(|value| value["number"].as_u64())
+            .filter(|number| *number > 0)
+        else {
+            return Vec::new();
+        };
+        let (owner, name) = self
+            .repository
+            .split_once('/')
+            .unwrap_or((self.repository.as_str(), ""));
+        let plan = if owner.is_empty() || name.is_empty() {
+            attachments::HtmlPlan::None
+        } else {
+            attachments::HtmlPlan::Rest(self.issue_url(number))
+        };
+        attachments::materialize_issue(
+            ticket.description.as_deref().unwrap_or(""),
+            &self.repository,
+            workspace,
+            &self.client,
+            &self.token,
+            &plan,
+            cancelled,
+        )
+        .await
     }
 }
 

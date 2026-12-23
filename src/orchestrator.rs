@@ -11,11 +11,11 @@ use self::notifications::NotificationQueue;
 
 use crate::{
     agent::{
-        ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, ReadyReview, ReviewOutcome,
-        ReviewTarget, Run, SecretRedactor, SessionEvent, TokenUsage, TurnDecision,
+        ActivityStatus, Agent, BlockedReport, MergeConflict, Outcome, PreparedPrompt, ReadyReview,
+        ReviewOutcome, ReviewTarget, Run, SecretRedactor, SessionEvent, TokenUsage, TurnDecision,
     },
     dashboard::{self, Dashboard, DashboardState, OperatorCommand, RetryCommandResult, Totals},
-    tracker::{Routing, Ticket, Tracker, normalized},
+    tracker::{Attachment, Routing, Ticket, Tracker, normalized},
     workflow::{AgentKind, GitHubBlockedSettings, GitHubPublishSettings, Workflow},
     workspace::{BASE_SYNC_FAILED, Workspaces, is_base_sync_error, is_hook_error},
 };
@@ -319,7 +319,7 @@ pub struct Orchestrator<T, A> {
     commands: mpsc::Receiver<OperatorCommand>,
 }
 
-impl<T: Tracker, A: Agent> Orchestrator<T, A> {
+impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
     pub fn new(workflow: Workflow, workspaces: Workspaces, tracker: T, agent: A) -> Self {
         let (events, receiver) = mpsc::unbounded_channel();
         let (command_sender, commands) = mpsc::channel(64);
@@ -1434,6 +1434,38 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         Ok(())
     }
 
+    fn attachment_note(attachments: &[Attachment]) -> String {
+        let mut note = String::from("\n\n## Images jointes\n");
+        for image in attachments {
+            note.push_str("- ");
+            if image.status == "available" {
+                note.push('`');
+                note.push_str(&image.path);
+                note.push('`');
+            } else {
+                note.push_str("indisponible");
+                if !image.reason.is_empty() {
+                    note.push_str(" (");
+                    note.push_str(&image.reason);
+                    note.push(')');
+                }
+            }
+            note.push_str(" — ");
+            note.push_str(&image.filename);
+            if !image.alt.is_empty() {
+                note.push_str(" — ");
+                note.push_str(&image.alt);
+            }
+            if !image.media.is_empty() {
+                note.push_str(" (");
+                note.push_str(&image.media);
+                note.push(')');
+            }
+            note.push('\n');
+        }
+        note
+    }
+
     async fn start(
         &mut self,
         ticket: Ticket,
@@ -1470,6 +1502,8 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 return;
             }
         };
+        let liquid_end = prompt.len();
+        let rerender = !reviewing;
         self.blocked.remove(&ticket.id);
         self.local_handoffs.remove(&ticket.id);
         if let Some(resume) = &context.resume {
@@ -1527,6 +1561,15 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         let (stop, mut cancellation) = watch::channel(false);
         let events = self.events.clone();
         let secrets = self.agent.diagnostic_secrets();
+        let tail = if rerender {
+            prompt[liquid_end..].to_owned()
+        } else {
+            String::new()
+        };
+        let fallback_prompt = prompt.clone();
+        let prepared = PreparedPrompt::default();
+        let renderer = self.workflow.prompt_renderer();
+        let tracker = Arc::clone(&self.tracker);
         let run = self.agent.run(
             Run {
                 review_target,
@@ -1537,6 +1580,7 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
                 prompt,
                 max_turns: self.workflow.settings.agent.max_turns,
                 secrets: secrets.clone(),
+                prepared: prepared.clone(),
             },
             cancellation.clone(),
             events.clone(),
@@ -1590,22 +1634,53 @@ impl<T: Tracker, A: Agent> Orchestrator<T, A> {
         tokio::spawn(async move {
             let outcome = match workspace.prepare(&ticket, &mut cancellation).await {
                 Ok(_) if *cancellation.borrow() => Outcome::Cancelled,
-                Ok(path) => match workspace
-                    .run_before_run(&ticket, &path, &mut cancellation)
-                    .await
-                {
-                    Ok(()) if *cancellation.borrow() => Outcome::Cancelled,
-                    Ok(()) => {
-                        let outcome = run.await;
-                        workspace.run_after_run(&ticket, &path).await;
-                        outcome
+                Ok(path) => {
+                    if !*cancellation.borrow() {
+                        let watch = cancellation.clone();
+                        let cancelled = move || *watch.borrow();
+                        let attachments = tracker
+                            .materialize_attachments(&ticket, &path, &cancelled)
+                            .await;
+                        if !attachments.is_empty() {
+                            let next_prompt = if rerender {
+                                let mut enriched = ticket.clone();
+                                enriched.attachments.clone_from(&attachments);
+                                match renderer.render(&enriched, attempt) {
+                                    Ok(body) => format!("{body}{tail}"),
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            event = "attachment_prompt_fallback",
+                                            %reason
+                                        );
+                                        format!(
+                                            "{fallback_prompt}{}",
+                                            Self::attachment_note(&attachments)
+                                        )
+                                    }
+                                }
+                            } else {
+                                format!("{fallback_prompt}{}", Self::attachment_note(&attachments))
+                            };
+                            prepared.set(next_prompt, attachments);
+                        }
                     }
-                    Err(_) if *cancellation.borrow() => Outcome::Cancelled,
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                        Outcome::Transient("before_run_hook_timeout")
+                    match workspace
+                        .run_before_run(&ticket, &path, &mut cancellation)
+                        .await
+                    {
+                        Ok(()) if *cancellation.borrow() => Outcome::Cancelled,
+                        Ok(()) => {
+                            let outcome = run.await;
+                            workspace.run_after_run(&ticket, &path).await;
+                            outcome
+                        }
+                        Err(_) if *cancellation.borrow() => Outcome::Cancelled,
+                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                            Outcome::Transient("before_run_hook_timeout")
+                        }
+                        Err(_) => Outcome::Transient("before_run_hook_failed"),
                     }
-                    Err(_) => Outcome::Transient("before_run_hook_failed"),
-                },
+                }
                 Err(_) if *cancellation.borrow() => Outcome::Cancelled,
                 Err(error) if is_base_sync_error(&error) => Outcome::Transient(BASE_SYNC_FAILED),
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
