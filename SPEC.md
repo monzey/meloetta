@@ -1,5 +1,9 @@
 # Symphony Service Specification
 
+Adapted from the [Symphony Service Specification](https://github.com/openai/symphony/blob/main/SPEC.md)
+by OpenAI (Copyright 2025 OpenAI, Apache-2.0). This file has been modified for
+Meloetta. See [NOTICE](NOTICE) for the upstream attribution.
+
 Status: Draft v1 (language-agnostic)
 
 Purpose: Define a service that orchestrates coding agents to get project work done.
