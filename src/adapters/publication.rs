@@ -44,7 +44,7 @@ impl Channel {
         );
         let mut instructions = format!(
             "Use {agent_label}'s local command tool for Meloetta's GitHub operations in this attempt. \
-             Run this command with the workflow's JSON arguments:\n\n\
+             Use source, target and commit with body for publication or pull_number for registration. Run this command with the workflow's JSON arguments:\n\n\
              {command} {TOOL_NAME} '<JSON object>'"
         );
         if review {

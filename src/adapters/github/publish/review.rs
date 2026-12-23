@@ -44,27 +44,29 @@ impl Publisher {
         }
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
-        for page in 1u64.. {
-            let mut url = self.url(&["pulls"]);
-            url.query_pairs_mut().extend_pairs([
-                ("state", "open"),
-                ("base", &self.base),
-                ("per_page", "100"),
-                ("sort", "created"),
-                ("direction", "asc"),
-                ("page", &page.to_string()),
-            ]);
-            let data = self.api.request(Method::GET, url, None).await?;
-            let pulls = data.as_array().ok_or("invalid GitHub pull request page")?;
-            for pull in pulls {
-                if let Some(candidate) = self.ready_candidate(pull)
-                    && seen.insert(candidate.target.number)
-                {
-                    candidates.push(candidate);
+        for base in self.targets() {
+            for page in 1u64.. {
+                let mut url = self.url(&["pulls"]);
+                url.query_pairs_mut().extend_pairs([
+                    ("state", "open"),
+                    ("base", base),
+                    ("per_page", "100"),
+                    ("sort", "created"),
+                    ("direction", "asc"),
+                    ("page", &page.to_string()),
+                ]);
+                let data = self.api.request(Method::GET, url, None).await?;
+                let pulls = data.as_array().ok_or("invalid GitHub pull request page")?;
+                for pull in pulls {
+                    if let Some(candidate) = self.ready_candidate(pull)
+                        && seen.insert(candidate.target.number)
+                    {
+                        candidates.push(candidate);
+                    }
                 }
-            }
-            if pulls.len() < 100 {
-                break;
+                if pulls.len() < 100 {
+                    break;
+                }
             }
         }
         Ok(candidates)
@@ -75,14 +77,24 @@ impl Publisher {
             return None;
         }
         let branch = pull["head"]["ref"].as_str()?;
-        let number = self.pull_number(pull, branch)?;
-        let issue = branch
-            .strip_prefix(&self.branch_prefix)?
-            .strip_prefix("/GH-")?
+        let issue = review_section(pull)?
+            .lines()
+            .next()?
+            .rsplit('/')
+            .next()?
             .parse::<u64>()
             .ok()?;
+        let scope = self.resume(issue).ok()?;
+        let number = scope.pull_number(pull, branch)?;
         let identifier = format!("GH-{issue}");
-        if issue == 0 || branch != self.branch(issue) {
+        if !scope.can_lookup(issue)
+            || issue == 0
+            || branch != scope.branch(issue)
+            || scope
+                .binding
+                .as_ref()
+                .is_some_and(|b| pull["head"]["sha"] != b.commit)
+        {
             return None;
         }
         let commit = pull["head"]["sha"].as_str().filter(|sha| valid_sha(sha))?;
@@ -152,7 +164,10 @@ impl Publisher {
         target: &ReviewTarget,
         reactivating: bool,
     ) -> ReviewOutcome {
-        let pull = match self.review_reactivation_pull(ticket, cwd, target).await {
+        let Ok(scope) = ticket_number(ticket).and_then(|i| self.resume(i)) else {
+            return ReviewOutcome::Blocked;
+        };
+        let pull = match scope.review_reactivation_pull(ticket, cwd, target).await {
             Ok((_, _, pull)) => pull,
             Err((outcome, reason)) => {
                 if outcome == ReviewOutcome::Unavailable {
@@ -165,7 +180,7 @@ impl Publisher {
         if draft && !reactivating {
             return ReviewOutcome::Withdrawn;
         }
-        match self.check_mergeability(&pull) {
+        match scope.check_mergeability(&pull) {
             Err((outcome, _)) => outcome,
             Ok(()) if draft => ReviewOutcome::Ready,
             Ok(()) => ReviewOutcome::Withdrawn,
@@ -179,10 +194,13 @@ impl Publisher {
         target: &ReviewTarget,
         conflict: Option<&MergeConflict>,
     ) -> Result<bool, ReviewOutcome> {
+        let scope = ticket_number(ticket)
+            .and_then(|i| self.resume(i))
+            .map_err(|_| ReviewOutcome::Blocked)?;
         let result = async {
-            let (issue, branch, pull) = self.review_reactivation_pull(ticket, cwd, target).await?;
+            let (issue, branch, pull) = scope.review_reactivation_pull(ticket, cwd, target).await?;
             let draft = pull["draft"] == true;
-            let conflicting = match self.check_mergeability(&pull) {
+            let conflicting = match scope.check_mergeability(&pull) {
                 Err((ReviewOutcome::Conflicting(current), _)) if Some(&current) == conflict => true,
                 Err((ReviewOutcome::Conflicting(_), reason)) => {
                     return Err((ReviewOutcome::Waiting, reason));
@@ -194,10 +212,13 @@ impl Publisher {
                 Err(error) => return Err(error),
             };
             let issue = issue.to_string();
-            let review = self.review.as_ref().expect("verified review configuration");
+            let review = scope
+                .review
+                .as_ref()
+                .expect("verified review configuration");
             let unavailable = |reason| (ReviewOutcome::Unavailable, reason);
             if let Some(review_label) = review.label.as_deref() {
-                let labels = self
+                let labels = scope
                     .issue_labels(ticket, &issue)
                     .await
                     .map_err(unavailable)?;
@@ -206,16 +227,17 @@ impl Publisher {
                     .is_some();
                 // Keep the issue unrouted until this publication is safely back in draft.
                 if !draft {
-                    self.set_draft(&pull, target.number, &branch, &target.commit, true)
+                    scope
+                        .set_draft(&pull, target.number, &branch, &target.commit, true)
                         .await
                         .map_err(unavailable)?;
                 }
                 if !routed {
-                    let labels = self
+                    let labels = scope
                         .api
                         .request(
                             Method::POST,
-                            self.tracker_url(&["issues", &issue, "labels"]),
+                            scope.tracker_url(&["issues", &issue, "labels"]),
                             Some(json!({"labels": [review_label]})),
                         )
                         .await
@@ -230,15 +252,17 @@ impl Publisher {
                     }
                 }
             } else if review.status.is_some() {
-                self.issue_labels(ticket, &issue)
+                scope
+                    .issue_labels(ticket, &issue)
                     .await
                     .map_err(unavailable)?;
-                let project_state = self
+                let project_state = scope
                     .read_project_status(ticket)
                     .await
                     .map_err(unavailable)?;
                 if !draft {
-                    self.set_draft(&pull, target.number, &branch, &target.commit, true)
+                    scope
+                        .set_draft(&pull, target.number, &branch, &target.commit, true)
                         .await
                         .map_err(unavailable)?;
                 }
@@ -246,9 +270,11 @@ impl Publisher {
                     .current_status
                     .as_deref()
                     .map(normalized)
-                    .is_some_and(|status| self.project_active_states.contains(&status));
-                if !already_active && let Some(target_active) = self.project_active_states.first() {
-                    self.apply_project_item_status(&project_state, target_active, true)
+                    .is_some_and(|status| scope.project_active_states.contains(&status));
+                if !already_active && let Some(target_active) = scope.project_active_states.first()
+                {
+                    scope
+                        .apply_project_item_status(&project_state, target_active, true)
                         .await
                         .map_err(unavailable)?;
                 }
@@ -316,7 +342,8 @@ impl Publisher {
         track: impl FnOnce(ReviewTarget) + Send,
         observe: &mut (impl FnMut(ReviewObservation) + Send),
     ) -> Result<String, String> {
-        if !self.review_enabled() {
+        let scope = self.resume(ticket_number(ticket)?)?;
+        if !scope.review_enabled() {
             return Err("request: review is disabled".into());
         }
         let Handoff { commit } =
@@ -325,30 +352,36 @@ impl Publisher {
             return Err("workspace: requested commit is not the current HEAD".into());
         }
         let issue = ticket_number(ticket)?;
-        let branch = self.branch(issue);
-        self.validate_destination().await?;
-        let number = self
+        if !scope.can_lookup(issue) {
+            return Err("request: no registered publication".into());
+        }
+        let branch = scope.branch(issue);
+        scope.validate_destination().await?;
+        let number = scope
             .find_pull(&branch, issue)
             .await?
             .ok_or("find_pr: no published pull request")?;
         let target = ReviewTarget {
             number,
-            pull_url: self.pull_url(number),
+            pull_url: scope.pull_url(number),
             commit: commit.into(),
         };
-        let pull = self
+        let pull = scope
             .published_pull(&target, &branch, issue)
             .await
             .map_err(|(_, reason)| reason)?;
+        scope.save(issue, Some(number), commit)?;
         observe(target.observation(true, None));
         track(target.clone());
-        self.check_mergeability(&pull)
+        scope
+            .check_mergeability(&pull)
             .map_err(|(_, reason)| reason)?;
-        self.advance_review(ticket, issue, &branch, &target, |ci| {
-            observe(target.observation(true, Some(ci)));
-        })
-        .await
-        .map_err(|(_, reason)| reason)?;
+        scope
+            .advance_review(ticket, issue, &branch, &target, |ci| {
+                observe(target.observation(true, Some(ci)));
+            })
+            .await
+            .map_err(|(_, reason)| reason)?;
         observe(target.observation(false, None));
         Ok(target.pull_url)
     }
@@ -359,12 +392,18 @@ impl Publisher {
         cwd: &Path,
         target: &ReviewTarget,
     ) -> ReviewCheck {
+        let Ok(scope) = ticket_number(ticket).and_then(|i| self.resume(i)) else {
+            return ReviewCheck {
+                ci: None,
+                outcome: ReviewOutcome::Blocked,
+            };
+        };
         let mut ci = None;
         let result = async {
             let issue = ticket_number(ticket).map_err(|error| (ReviewOutcome::Blocked, error))?;
             if !target
                 .pull_url
-                .eq_ignore_ascii_case(&self.pull_url(target.number))
+                .eq_ignore_ascii_case(&scope.pull_url(target.number))
                 || !valid_sha(&target.commit)
             {
                 return Err((
@@ -378,13 +417,14 @@ impl Publisher {
             if head.trim() != target.commit {
                 return Err((ReviewOutcome::Changed, "workspace HEAD changed".into()));
             }
-            let branch = self.branch(issue);
-            let pull = self.published_pull(target, &branch, issue).await?;
-            self.check_mergeability(&pull)?;
-            self.advance_review(ticket, issue, &branch, target, |observation| {
-                ci = Some(observation);
-            })
-            .await
+            let branch = scope.branch(issue);
+            let pull = scope.published_pull(target, &branch, issue).await?;
+            scope.check_mergeability(&pull)?;
+            scope
+                .advance_review(ticket, issue, &branch, target, |observation| {
+                    ci = Some(observation);
+                })
+                .await
         }
         .await;
         let outcome = match result {
@@ -550,6 +590,19 @@ impl Publisher {
         branch: &str,
         issue: u64,
     ) -> Result<Value, ReviewError> {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.commit != target.commit)
+        {
+            return Err((ReviewOutcome::Changed, "registered SHA changed".into()));
+        }
+        if !self.can_lookup(issue) {
+            return Err((
+                ReviewOutcome::Blocked,
+                "publication outside workflow scope".into(),
+            ));
+        }
         let pull = self.read_review_pull(target.number, branch, issue).await?;
         require_published_commit(&pull, &target.commit)
             .map_err(|error| (ReviewOutcome::Changed, error))?;
@@ -808,16 +861,27 @@ impl Publisher {
         args: &Value,
         observe: impl FnOnce(ReviewObservation) + Send,
     ) -> Result<String, String> {
-        if !self.review_enabled() || !args.as_object().is_some_and(|args| args.is_empty()) {
+        let scope = self.resume(ticket_number(ticket)?)?;
+        if !scope.review_enabled() || !args.as_object().is_some_and(|args| args.is_empty()) {
             return Err("request: review feedback expects an empty object".into());
         }
         let issue = ticket_number(ticket)?;
-        let branch = self.branch(issue);
-        self.validate_destination().await?;
-        let Some(number) = self.find_pull(&branch, issue).await? else {
+        if !scope.can_lookup(issue) {
+            return Ok(json!({"pull_request":null}).to_string());
+        }
+        let branch = scope.branch(issue);
+        scope.validate_destination().await?;
+        let Some(number) = scope.find_pull(&branch, issue).await? else {
+            if let Some(binding) = &scope.binding {
+                return Ok(
+                    json!({"pull_request":null,"source":branch,"target":scope.base,
+                    "commit":binding.commit,"publication_verified":false})
+                    .to_string(),
+                );
+            }
             return Ok(json!({"pull_request": null}).to_string());
         };
-        let pull = self
+        let pull = scope
             .read_review_pull(number, &branch, issue)
             .await
             .map_err(|(_, reason)| reason)?;
@@ -825,14 +889,19 @@ impl Publisher {
             .as_str()
             .filter(|sha| valid_sha(sha))
             .ok_or("read_pr: missing or invalid pull request head SHA")?;
-        let pull_url = self.pull_url(number);
+        let verified = require_published_commit(&pull, commit).is_ok()
+            && scope.binding.as_ref().is_none_or(|b| b.commit == commit);
+        if verified && scope.binding.as_ref().and_then(|b| b.number).is_none() {
+            scope.save(issue, Some(number), commit)?;
+        }
+        let pull_url = scope.pull_url(number);
         observe(ReviewObservation {
             pull_url: pull_url.clone(),
             commit: commit.into(),
             awaiting_review: pull["draft"] == true,
             ci: None,
         });
-        let mut reviews = self
+        let mut reviews = scope
             .pull_feedback(
                 number,
                 &branch,
@@ -841,13 +910,13 @@ impl Publisher {
             )
             .await?;
         reviews.retain(|review| review["state"] != "PENDING");
-        let comments = self
+        let comments = scope
             .pull_feedback(number, &branch, "comments", COMMENT)
             .await?;
         let thread_fields = format!("id isResolved isOutdated path diffSide startDiffSide line startLine originalLine originalStartLine
             comments(first: 50) {{ {PAGE_INFO} nodes {{ {COMMENT} }} }}");
         let mut threads = Vec::new();
-        for mut thread in self
+        for mut thread in scope
             .pull_feedback(number, &branch, "reviewThreads", &thread_fields)
             .await?
         {
@@ -856,14 +925,18 @@ impl Publisher {
                 Some(false) => {}
                 None => return Err("feedback: invalid thread resolution state".into()),
             }
-            thread["comments"] = json!(self.thread_comments(&thread, number, &branch).await?);
+            thread["comments"] = json!(scope.thread_comments(&thread, number, &branch).await?);
             threads.push(thread);
         }
-        let ci = self.ci_feedback(&branch, number, commit).await;
+        let ci = scope.ci_feedback(&branch, number, commit).await;
         Ok(json!({
             "pull_request": pull_url,
             "commit": commit,
-            "publication_verified": require_published_commit(&pull, commit).is_ok(),
+            "publication_verified": verified,
+            "source": branch,
+            "target": scope.base,
+            "number": number,
+            "repository": scope.repository,
             "draft": pull["draft"],
             "reviews": reviews,
             "comments": comments,
@@ -970,7 +1043,7 @@ pub(super) fn review_section(pull: &Value) -> Option<&str> {
         .map(|(section, _)| section.trim_start())
 }
 
-fn require_published_commit(pull: &Value, commit: &str) -> Result<(), String> {
+pub(super) fn require_published_commit(pull: &Value, commit: &str) -> Result<(), String> {
     let section_commit = review_section(pull).and_then(|section| section.lines().nth(2));
     if pull["head"]["sha"] != commit || section_commit != Some(&format!("Commit: `{commit}`")) {
         return Err(

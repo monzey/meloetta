@@ -27,12 +27,18 @@ const REVIEW_END: &str = "<!-- /meloetta:review -->";
 const GIT_CREDENTIAL_ENV: &str = "MELOETTA_GIT_PUSH_CREDENTIAL";
 const GIT_CREDENTIAL_HELPER: &str = "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' \"$MELOETTA_GIT_PUSH_CREDENTIAL\"; fi; }; f";
 
+mod binding;
 mod blocked;
 mod review;
 mod session;
 pub(crate) use session::PublicationSession;
 
+#[derive(Clone)]
 pub struct Publisher {
+    policy: Option<crate::workflow::BranchPolicy>,
+    registry: Option<std::path::PathBuf>,
+    binding: Option<binding::Binding>,
+    source: Option<String>,
     repository: String,
     tracker_repository: String,
     branch_prefix: String,
@@ -147,6 +153,9 @@ impl Api for GitHubHttp {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Publication<'a> {
+    source: Option<&'a str>,
+    target: Option<&'a str>,
+    pull_number: Option<u64>,
     commit: &'a str,
     #[serde(borrow, default, deserialize_with = "present_text")]
     title: Option<&'a str>,
@@ -266,6 +275,10 @@ impl Publisher {
             limit: Mutex::default(),
         });
         Ok(Self {
+            policy: None,
+            registry: None,
+            binding: None,
+            source: None,
             repository: repository.into(),
             tracker_repository: repository.into(),
             branch_prefix: BRANCH_NAMESPACE.into(),
@@ -311,7 +324,9 @@ impl Publisher {
     }
 
     fn branch(&self, issue: u64) -> String {
-        format!("{}/GH-{issue}", self.branch_prefix)
+        self.source
+            .clone()
+            .unwrap_or_else(|| self.legacy_branch(issue))
     }
 
     fn issue_link(&self, issue: u64) -> String {
@@ -544,10 +559,13 @@ impl Publisher {
         json!({
             "type": "function",
             "name": TOOL_NAME,
-            "description": "Publish this ticket's current workspace HEAD to its GitHub pull request. Follow the repository workflow for the title and Markdown body. Supply either body or both summary and checks. Set draft to true when full validation is deferred to CI.",
+            "description": "Supply source and target branches to publish this ticket's HEAD, or register an existing PR with source, target, commit and pull_number only. Follow the repository workflow for the title and Markdown body. Supply either body or both summary and checks. Set draft to true when full validation is deferred to CI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "source":{"type":"string","description":"Workflow source branch"},
+                    "target":{"type":"string","description":"Workflow target branch"},
+                    "pull_number":{"type":"integer","minimum":1,"description":"Register an existing GitHub PR without pushing. Requires the issue and commit section."},
                     "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
                     "title": {
                         "type": "string", "minLength": 1, "maxLength": MAX_TITLE,
@@ -562,12 +580,18 @@ impl Publisher {
                     "checks": text,
                     "draft": {"type": "boolean"}
                 },
-                "required": ["commit"],
+                "required": ["commit", "source", "target"],
                 "oneOf": [
-                    {"required": ["body"], "not": {"anyOf": [
-                        {"required": ["summary"]}, {"required": ["checks"]}
+                    {"required":["pull_number"],"not":{"anyOf":[
+                        {"required":["title"]},{"required":["draft"]},{"required":["body"]},
+                        {"required":["summary"]},{"required":["checks"]}
                     ]}},
-                    {"required": ["summary", "checks"], "not": {"required": ["body"]}}
+                    {"required": ["body"], "not": {"anyOf": [
+                        {"required": ["summary"]}, {"required": ["checks"]}, {"required":["pull_number"]}
+                    ]}},
+                    {"required": ["summary", "checks"], "not": {"anyOf":[
+                        {"required": ["body"]},{"required":["pull_number"]}
+                    ]}}
                 ],
                 "additionalProperties": false
             }
@@ -580,7 +604,36 @@ impl Publisher {
         cwd: &Path,
         arguments: &Value,
     ) -> Result<crate::agent::ReviewTarget, String> {
-        let result = self.publish_in_scope(ticket, cwd, arguments).await;
+        let issue = ticket_number(ticket)?;
+        let request = Publication::deserialize(arguments)
+            .map_err(|_| "request: expected string fields source, target, commit, title, body, summary and checks, positive pull_number and boolean draft")?;
+        if request.pull_number.is_some() && arguments.get("draft").is_some() {
+            return Err("request: draft is unavailable for registration".into());
+        }
+        let mut scope = self.resume(issue)?;
+        match (request.source, request.target) {
+            (Some(source), Some(target)) => scope.select(issue, source, target)?,
+            (None, None)
+                if request.pull_number.is_none()
+                    && (self.policy.is_none() || scope.binding.is_some()) => {}
+            _ => return Err("request: supply source and target".into()),
+        }
+        // During migration a workflow may allow both old and new names.
+        // Never create a second PR when the original has not yet been imported.
+        if scope.binding.is_none()
+            && scope.branch(issue) != self.legacy_branch(issue)
+            && self.can_lookup(issue)
+            && let Some(number) = self.find_pull(&self.legacy_branch(issue), issue).await?
+        {
+            return Err(format!(
+                "request: resume existing publication {}",
+                self.pull_url(number)
+            ));
+        }
+        let result = scope.publish_in_scope(ticket, cwd, &request).await;
+        if let Ok(number) = &result {
+            scope.save(issue, Some(*number), request.commit)?;
+        }
         match &result {
             Ok(number) => tracing::info!(event = "publication_ready", issue_id = %ticket.id,
                 issue_identifier = %ticket.identifier, url = %self.pull_url(*number)),
@@ -601,12 +654,9 @@ impl Publisher {
         &self,
         ticket: &Ticket,
         cwd: &Path,
-        arguments: &Value,
+        request: &Publication<'_>,
     ) -> Result<u64, String> {
         let number = ticket_number(ticket)?;
-        let request = Publication::deserialize(arguments).map_err(|_| {
-            "request: expected string fields commit, title, body, summary and checks when supplied, and optional boolean draft"
-        })?;
         if !valid_sha(request.commit) {
             return Err("request: commit must be a full lowercase SHA".into());
         }
@@ -621,6 +671,38 @@ impl Publisher {
                 "request: title must be nonempty, single-line and at most {MAX_TITLE} characters"
             ));
         }
+        if let Some(pull_number) = request.pull_number {
+            if pull_number == 0
+                || request.title.is_some()
+                || request.body.is_some()
+                || request.summary.is_some()
+                || request.checks.is_some()
+                || request.draft
+            {
+                return Err(
+                    "request: registration takes only source, target, commit and pull_number"
+                        .into(),
+                );
+            }
+            if git_head(cwd).await?.trim() != request.commit {
+                return Err("workspace: requested commit is not the current HEAD".into());
+            }
+            self.validate_destination().await?;
+            let pull = self
+                .api
+                .request(
+                    Method::GET,
+                    self.url(&["pulls", &pull_number.to_string()]),
+                    None,
+                )
+                .await?;
+            if self.pull_number(&pull, &self.branch(number)) != Some(pull_number) {
+                return Err("register: unexpected pull request".into());
+            }
+            self.require_review_issue(&pull, number)?;
+            review::require_published_commit(&pull, request.commit)?;
+            return Ok(pull_number);
+        }
         let editorial_body = request.editorial_body()?;
         let head = git_head(cwd).await?;
         if head.trim() != request.commit {
@@ -630,9 +712,12 @@ impl Publisher {
         let branch = self.branch(number);
         let existing = self.find_pull(&branch, number).await?;
         let require_draft = request.draft && !self.review_enabled();
-        if let Some(pull_number) = existing
-            .filter(|_| require_draft || self.review_enabled() || self.has_separate_tracker())
-        {
+        if let Some(pull_number) = existing.filter(|_| {
+            require_draft
+                || self.review_enabled()
+                || self.has_separate_tracker()
+                || self.registry.is_some()
+        }) {
             let pull = self
                 .api
                 .request(
@@ -642,7 +727,7 @@ impl Publisher {
                 )
                 .await
                 .map_err(|error| format!("read_pr: {error}"))?;
-            if (self.review_enabled() || self.has_separate_tracker())
+            if (self.review_enabled() || self.has_separate_tracker() || self.registry.is_some())
                 && self.pull_number(&pull, &branch) != Some(pull_number)
             {
                 return Err(
@@ -658,6 +743,9 @@ impl Publisher {
                 );
             }
             self.check_existing_issue(&pull, number)?;
+        }
+        if self.binding.is_none() {
+            self.save(number, existing, request.commit)?;
         }
         self.push(cwd, request.commit, &branch).await?;
         let validation_status = if self.review_enabled() {
@@ -735,7 +823,10 @@ impl Publisher {
     }
 
     fn check_existing_issue(&self, pull: &Value, issue: u64) -> Result<(), String> {
-        if !self.has_separate_tracker() && review::review_section(pull).is_none() {
+        if self.branch(issue) == self.legacy_branch(issue)
+            && !self.has_separate_tracker()
+            && review::review_section(pull).is_none()
+        {
             // Existing single-repository publications may predate the managed section.
             return Ok(());
         }
@@ -769,13 +860,21 @@ impl Publisher {
     }
 
     async fn find_pull(&self, branch: &str, issue: u64) -> Result<Option<u64>, String> {
+        // A known number is authoritative. Callers re-read and validate it before use.
+        if let Some(number) = self.binding.as_ref().and_then(|b| b.number) {
+            return Ok(Some(number));
+        }
         let owner = self
             .repository
             .split_once('/')
             .expect("validated repository")
             .0;
         let mut url = self.url(&["pulls"]);
-        let state = if self.review_enabled() { "all" } else { "open" };
+        let state = if self.review_enabled() || self.registry.is_some() {
+            "all"
+        } else {
+            "open"
+        };
         url.query_pairs_mut()
             .extend_pairs([("state", state), ("head", &format!("{owner}:{branch}"))]);
         let pulls = self
@@ -877,6 +976,11 @@ impl Publisher {
     fn scoped_pull_number(&self, pull: &Value, branch: &str) -> Option<u64> {
         pull["number"].as_u64().filter(|number| {
             *number > 0
+                && self
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.number)
+                    .is_none_or(|n| n == *number)
                 && pull["head"]["ref"] == branch
                 && pull["base"]["ref"] == self.base
                 && self.matches_repository(&pull["head"]["repo"])
@@ -920,12 +1024,12 @@ impl Publisher {
         cwd: &Path,
         conflict: &MergeConflict,
     ) -> Result<String, String> {
-        if conflict.base != self.base || !valid_sha(&conflict.base_sha) {
+        if !self.targets().contains(&conflict.base) || !valid_sha(&conflict.base_sha) {
             return Err("fetch_base: invalid pull request base".into());
         }
         let staging = isolated_git(cwd).await?;
         let dir = staging.path();
-        let base = format!("refs/heads/{}", self.base);
+        let base = format!("refs/heads/{}", conflict.base);
         self.fetch_base(dir, &base).await?;
         git_status(
             git(dir).args(["merge-base", "--is-ancestor", &conflict.base_sha, &base]),
@@ -933,7 +1037,7 @@ impl Publisher {
         )
         .await?;
 
-        let local = format!("refs/remotes/meloetta/{}", self.base);
+        let local = format!("refs/remotes/meloetta/{}", conflict.base);
         import_base(cwd, dir, &base, &local).await?;
         Ok(local)
     }
@@ -993,6 +1097,19 @@ impl WorkspaceBaseSync for Publisher {
             let base = format!("refs/heads/{}", self.base);
             self.fetch_base(dir, &base).await?;
             import_base(path, dir, &base, WORKSPACE_BASE_REF).await?;
+            for target in self.targets() {
+                let reference = format!("refs/heads/{target}");
+                if reference != base {
+                    self.fetch_base(dir, &reference).await?;
+                }
+                import_base(
+                    path,
+                    dir,
+                    &reference,
+                    &format!("refs/remotes/meloetta/{target}"),
+                )
+                .await?;
+            }
             git_status(
                 git(path).args([
                     "--git-dir=.git",
