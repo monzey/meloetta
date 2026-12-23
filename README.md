@@ -791,7 +791,9 @@ Les boutons **Rafraîchir** et **Drainer** appellent, sur la même origine,
 confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même
 bundle et `GET /api/v1/workflows` décrit l’instance (rangs, préfixes
 `/workflows/<rang>/`, compteurs, créneaux, tokens et activité assainie, sans
-secret). Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
+secret). Le hub affiche les deux activités en cours les plus récentes par
+workflow ou, à défaut, la première relance disponible.
+Le drain de l’instance passe par `POST /workflows/1/api/v1/drain`. En
 mode mono-workflow, `/api/v1/workflows` reste une route de ticket et répond
 `404`.
 

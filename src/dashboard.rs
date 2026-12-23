@@ -1117,7 +1117,7 @@ fn result_counts(snapshot: &Value) -> (u64, u64) {
 }
 
 fn activity_line(snapshot: &Value) -> Option<String> {
-    let mut best: Option<(String, String)> = None;
+    let mut activities = Vec::new();
     if let Some(rows) = snapshot.get("running").and_then(Value::as_array) {
         for row in rows {
             let Some(summary) = row
@@ -1144,16 +1144,17 @@ fn activity_line(snapshot: &Value) -> Option<String> {
                 _ => "",
             };
             let line = format!("{identifier} · {prefix}{summary}");
-            if best
-                .as_ref()
-                .is_none_or(|(previous, _)| at >= previous.as_str())
-            {
-                best = Some((at.to_owned(), line));
-            }
+            activities.push((at, line));
         }
     }
-    if let Some((_, line)) = best {
-        return Some(line);
+    activities.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    if !activities.is_empty() {
+        let lines: Vec<_> = activities
+            .into_iter()
+            .take(2)
+            .map(|(_, line)| line)
+            .collect();
+        return Some(lines.join(" · "));
     }
     let retry = snapshot
         .get("retrying")
@@ -1642,6 +1643,22 @@ mod tests {
     };
     use futures_util::{Stream, StreamExt};
     use tower::ServiceExt;
+
+    #[test]
+    fn hub_shows_the_two_latest_active_tickets_before_retries() {
+        let snapshot = json!({
+            "running": [
+                {"issue_identifier":"GH-1","current_activity":{"at":"10:01","kind":"tool","summary":"publish"}},
+                {"issue_identifier":"GH-2","current_activity":{"at":"10:00","summary":"older"}},
+                {"issue_identifier":"GH-3","current_activity":{"at":"10:02","kind":"command","summary":"cargo test"}}
+            ],
+            "retrying": [{"issue_identifier":"GH-4","reason":"quota"}]
+        });
+        assert_eq!(
+            activity_line(&snapshot).as_deref(),
+            Some("GH-3 · $ cargo test · GH-1 · > publish")
+        );
+    }
 
     #[tokio::test]
     async fn workflow_routes_distinguish_tickets_with_the_same_number() {
