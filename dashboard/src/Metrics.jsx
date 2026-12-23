@@ -100,12 +100,13 @@ export default function Metrics(props) {
         <>
           <Show when={part() !== 'agents'}>
             <section class="usage-panel usage-global" aria-labelledby={props.totalsId ?? 'metrics-global'}>
-              <h2 id={props.totalsId ?? 'metrics-global'}>Tokens cumulés</h2>
+              <h2 id={props.totalsId ?? 'metrics-global'}><span class="desktop-only">Tokens cumulés</span><span class="mobile-label">Tokens ·</span></h2>
               <Totals
                 usage={props.snapshot.agent_totals}
                 duration={props.snapshot.agent_totals.seconds_running + elapsed() * props.snapshot.running.length}
                 label="Compteurs globaux"
               />
+              <span class="mobile-agents">{`· ${agentKinds().length} agent${agentKinds().length > 1 ? 's' : ''}`}</span>
             </section>
           </Show>
           <Show when={part() !== 'totals' && agentKinds().length > 0}>

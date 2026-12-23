@@ -18,6 +18,11 @@ function ActivityLine(props) {
 
 export default function Hub(props) {
   const totals = () => catalogTotals(props.catalog);
+  const trackers = () => {
+    const projects = props.catalog.workflows.filter((workflow) => workflow.tracker.startsWith('github_project:')).length;
+    const issues = totals().loaded - projects;
+    return [projects && `${projects} Projects v2`, issues && `${issues} Issues`].filter(Boolean).join(' · ');
+  };
   const breakdown = (key) => props.catalog.workflows
     .filter((workflow) => workflow.counts[key])
     .map((workflow) => `${trackerContext(workflow.tracker).repository.split('/').pop()} (${workflow.counts[key]})`)
@@ -27,7 +32,7 @@ export default function Hub(props) {
   return (
     <div class="hub">
       <dl class="kpi-grid kpi-grid-6" aria-label="Synthèse de l’instance">
-        <div class="kpi"><dt>Workflows actifs</dt><dd>{totals().active}</dd><dd class="kpi-sub">{totals().loaded} chargés</dd></div>
+        <div class="kpi"><dt>Workflows actifs</dt><dd>{totals().active}</dd><dd class="kpi-sub">{trackers()}</dd></div>
         <div class="kpi" data-tone="info"><dt>Tentatives actives</dt><dd>{totals().running}</dd><dd class="kpi-sub">{breakdown('running')}</dd></div>
         <div class="kpi"><dt>Relances</dt><dd>{totals().retrying}</dd><dd class="kpi-sub">{breakdown('retrying')}</dd></div>
         <div class="kpi"><dt>PR prêtes</dt><dd>{totals().ready}</dd><dd class="kpi-sub">{breakdown('ready')}</dd></div>

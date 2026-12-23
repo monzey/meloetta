@@ -63,6 +63,7 @@ test('renders the workflow selector', async () => {
     })).replaceAll(/<!--.*?-->/g, '');
     assert.match(html, /data-active="true".*monzey\/meloetta.*github_project #3.*1 active.*1\/2 slots/s);
     assert.match(html, /Workflows actifs<\/dt><dd>1/);
+    assert.match(html, /1 Projects v2 · 1 Issues/);
     assert.match(html, /Tentatives actives<\/dt><dd>1/);
     assert.match(html, /Échecs définitifs<\/dt><dd>4/);
     assert.match(html, /data-agent="claude">Claude/);

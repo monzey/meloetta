@@ -29,6 +29,7 @@ test('renders global, per-agent and active metrics with live durations', async (
     const props = { snapshot, now: Date.parse(generated_at) + 1000, live: true };
     const totals = renderToString(() => createComponent(Metrics, props));
     assert.match(totals, /Tokens cumulés.*>15<.*>29<.*>3<.*>6s</s);
+    assert.match(totals, /class="mobile-agents">· 2 agents</);
     assert.match(totals, /class="token-input" style="width:90.625%/);
     assert.match(totals, /Part du total de tokens.*class="share-fill" style="width:100%/s);
     assert.match(totals, /Antigravity.*Part du total de tokens.*class="share-fill" style="width:0%/s);

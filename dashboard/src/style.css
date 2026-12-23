@@ -86,7 +86,7 @@ code, .mono, .ticket-id, .pill, .badge, .kpi dd, .topbar h1, .mark, th, .countdo
   align-items: center;
 }
 fieldset.filters { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
-.back-short, .operator-toggle, .mobile-slots { display: none; }
+.back-short, .operator-toggle, .mobile-slots, .mobile-label, .mobile-agents { display: none; }
 .back-link { color: var(--muted); text-decoration: none; }
 
 .connection, .pill {
@@ -497,9 +497,12 @@ td { background: var(--surface-alt); border: none; }
   .ops-side .kpi { padding: 7px 9px; background: var(--surface); }
   .ops-side .kpi dd { font-size: 20px; }
   .usage-global { display: flex; align-items: center; padding: 6px 9px; gap: 6px; background: var(--surface); }
-  .usage-global .metrics { margin: 0; }
+  .mobile-label, .mobile-agents { display: inline; font: 11px/1.4 var(--mono); }
+  .mobile-label { color: var(--text); font-weight: bold; }
+  .mobile-agents { color: var(--muted); }
+  .usage-global .metrics { margin: 0; flex: 1; align-items: center; justify-content: space-between; }
   .usage-global .metrics > :is(:nth-child(2), :nth-child(3)) { display: none; }
-  .usage-global .metrics > :last-child { top: 7px; }
+  .usage-global .metrics > :last-child { position: static; }
   .topbar { gap: 6px; padding: 9px; }
   .brand > div { display: block; flex: 1; min-width: 0; }
   .context { font-size: 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
