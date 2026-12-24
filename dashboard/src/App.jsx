@@ -2,22 +2,21 @@ import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, on
 import { createStore, reconcile } from 'solid-js/store';
 import { catalogTotals, trackerContext } from './catalog.js';
 import Hub from './Hub.jsx';
-import { visibleResults } from './filters.js';
-import { countdown, duration, exactDuration, exactTokens, plural, shortDuration, tokens as formatTokens } from './format.js';
-import { agents, connectionLabels, labels, reason } from './labels.js';
-import { connectCatalog, connectDashboard, fetchIssueDetail, loadWorkflowCatalog, postOperator, retryIssue } from './live.js';
-import Metrics from './Metrics.jsx';
-import TicketDetail, { createRetryController } from './TicketDetail.jsx';
+import { groups, issueQueue, matchesIssue } from './filters.js';
+import { duration, exactDuration, plural } from './format.js';
+import { connectionLabels, labels, reason } from './labels.js';
+import ConfirmButton from './ConfirmButton.jsx';
 import {
-  AgentBadge, AttemptStatus, CiStatus, CurrentActivity, ResultStatus, ResumeStatus, RetryStatus,
-} from './TicketStatus.jsx';
-
-const PAGE_SIZE = 7;
-const FILTERS = [
-  { id: 'all', label: 'TOUS' },
-  { id: 'ready', label: 'PR PRÊTES' },
-  { id: 'failed', label: 'ÉCHECS' },
-];
+  connectCatalog,
+  connectDashboard,
+  fetchIssueDetail,
+  loadWorkflowCatalog,
+  postOperator,
+  retryIssue,
+} from './live.js';
+import Metrics, { TelemetryCard } from './Metrics.jsx';
+import TicketDetail, { createRetryController } from './TicketDetail.jsx';
+import { QueueStatus, ResumeStatus, activityText } from './TicketStatus.jsx';
 
 function nestedWorkflow(pathname = globalThis.location?.pathname ?? '/') {
   return /^\/workflows\/\d+\/?$/.test(pathname);
@@ -26,9 +25,7 @@ function nestedWorkflow(pathname = globalThis.location?.pathname ?? '/') {
 export function operatorMessage(action, result) {
   if (result?.ok) {
     if (action === 'refresh') {
-      return result.payload?.coalesced
-        ? 'Rafraîchissement déjà en cours.'
-        : 'Rafraîchissement demandé.';
+      return result.payload?.coalesced ? 'Rafraîchissement déjà en cours.' : 'Rafraîchissement demandé.';
     }
     const active = result.payload?.active_attempts;
     return active
@@ -49,21 +46,6 @@ export function operatorMessage(action, result) {
   }
 }
 
-function TicketIdentity(props) {
-  return (
-    <div class="ticket-identity">
-      <h3>
-        <Show when={props.row.issue_url} fallback={<span class="ticket-id">{props.row.issue_identifier}</span>}>
-          <a class="ticket-id" href={props.row.issue_url}>{props.row.issue_identifier}</a>
-        </Show>
-      </h3>
-      <Show when={props.row.issue_title}>
-        <p class="ticket-title">{props.row.issue_title}</p>
-      </Show>
-    </div>
-  );
-}
-
 function pullNumber(url) {
   const match = String(url ?? '').match(/\/pull\/(\d+)/);
   return match ? `#${match[1]}` : '';
@@ -74,31 +56,6 @@ function copyStatus(row) {
   if (row.phase === 'handing_off') return 'remise en revue';
   if (row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')) return 'en attente';
   return 'copie active';
-}
-
-function ResultAgent(props) {
-  const seconds = () => props.attempt.seconds_running;
-  return (
-    <>
-      {agents[props.attempt.agent_kind] ?? props.attempt.agent_kind ?? '—'}
-      <Show when={seconds() != null}>
-        {' · '}<span title={exactDuration(seconds())}>{shortDuration(seconds())}</span>
-      </Show>
-    </>
-  );
-}
-
-function DetailButton(props) {
-  return (
-    <button
-      type="button"
-      class="detail-trigger button button-primary"
-      aria-expanded={props.selected === props.row.issue_identifier}
-      onClick={() => props.onSelect?.(props.row.issue_identifier)}
-    >
-      Détails
-    </button>
-  );
 }
 
 function LimitList(props) {
@@ -119,321 +76,366 @@ function LimitList(props) {
   );
 }
 
+const tabs = [['all', 'Toutes'], ...groups.slice(0, 4)];
+const icons = {
+  running: 'M3 5l7 7-7 7M12 19h9',
+  retrying: 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2',
+  failed: 'M12 2a10 10 0 1 0 .01 0M12 6v7m0 3v2',
+  ready: 'M6 8v14M6 2a3 3 0 1 0 .01 0M18 16V9l-5-5m0 0h6m-6 0v6M18 16a3 3 0 1 0 .01 0',
+};
+function Icon(props) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      aria-hidden="true"
+    >
+      <path d={props.path} />
+    </svg>
+  );
+}
+
+function IssueRow(props) {
+  const row = () => props.row;
+  const running = () => row().bucket === 'running';
+  const seconds = () => (running() ? row().seconds_running + props.elapsed : row().last_attempt?.seconds_running);
+  const message = () =>
+    reason(row().reason || row().resume_reason || row().last_result?.reason || row().last_event?.reason || '') ||
+    labels[row().last_event?.event] ||
+    row().last_event?.event ||
+    '';
+  return (
+    <button
+      type="button"
+      class="issue-row"
+      data-bucket={row().bucket}
+      data-selected={props.selected}
+      aria-pressed={props.selected}
+      onClick={() => props.select(row().issue_identifier)}
+    >
+      <span class="issue-row-top">
+        <span class="ticket-id">{row().issue_identifier}</span>
+        <span class="issue-title">{row().issue_title}</span>
+        <QueueStatus row={row()} now={props.now} />
+      </span>
+      <span class="issue-row-meta">
+        <Show
+          when={running() && row().current_activity}
+          fallback={
+            <span
+              class="issue-reason"
+              data-tone={row().bucket === 'failed' ? 'failure' : row().bucket === 'retrying' ? 'warning' : undefined}
+            >
+              {pullNumber(row().review?.pull_url)} {message()}
+              <Show when={row().attempt && !running()}> · Tentative {row().attempt}</Show>
+              <Show when={row().last_event?.reason}>
+                <span class="sr-only">{reason(row().last_event.reason)}</span>
+              </Show>
+            </span>
+          }
+        >
+          <span class="issue-live-cmd">
+            <span class="cmd-text">{activityText(row().current_activity)}</span>
+          </span>
+        </Show>
+        <span class="issue-right-meta">
+          <Show when={running()}>
+            {row().max_turns ? `Tour ${row().turn_count}/${row().max_turns}` : plural(row().turn_count, 'tour')}
+          </Show>
+          <Show when={seconds() != null}>
+            <span title={exactDuration(seconds())}>{duration(seconds())}</span>
+          </Show>
+        </span>
+      </span>
+    </button>
+  );
+}
+
 export function SnapshotView(props) {
   const [filter, setFilter] = createSignal('all');
-  const [page, setPage] = createSignal(0);
-  const [mobile, setMobile] = createSignal(false);
-  onMount(() => {
-    const query = window.matchMedia('(max-width: 48rem)');
-    const update = () => { setMobile(query.matches); setPage(0); };
-    update();
-    query.addEventListener('change', update);
-    onCleanup(() => query.removeEventListener('change', update));
-  });
-  const pageSize = () => mobile() ? 3 : PAGE_SIZE;
+  const [query, setQuery] = createSignal('');
+  const [system, setSystem] = createSignal(false);
+  const media = globalThis.matchMedia?.('(max-width: 900px)');
+  const [mobile, setMobile] = createSignal(media?.matches ?? false);
+  const [open, setOpen] = createSignal(false);
+  const queue = createMemo(() => issueQueue(props.snapshot));
+  const rows = (id) => queue().filter((row) => id === 'all' || row.bucket === id);
+  const visible = createMemo(() => rows(filter()).filter((row) => matchesIssue(row, query())));
+  const elapsed = () => (props.live ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000 : 0);
+  let search, list, inspector;
+  function close() {
+    const previous = list.querySelector('[data-selected=true]');
+    setOpen(false);
+    if (mobile()) props.onSelect(null);
+    queueMicrotask(() => (previous ?? search).focus());
+  }
+  function select(id) {
+    props.onSelect(id);
+    if (mobile()) {
+      setOpen(true);
+      queueMicrotask(() => inspector.querySelector('.mobile-close-btn')?.focus());
+    }
+  }
   createEffect(() => {
-    filter();
-    setPage(0);
+    if (mobile() && !open()) return;
+    if (!visible().some((row) => row.issue_identifier === props.selected)) {
+      if (!visible().length) setOpen(false);
+      props.onSelect(visible()[0]?.issue_identifier ?? null);
+    }
   });
-  const results = createMemo(() => visibleResults(props.snapshot.issues, filter()));
-  const pageCount = createMemo(() => Math.max(1, Math.ceil(results().length / pageSize())));
-  createEffect(() => setPage((value) => Math.min(value, pageCount() - 1)));
-  const pageRows = createMemo(() => {
-    const start = page() * pageSize();
-    return results().slice(start, start + pageSize());
+  onMount(() => {
+    const resize = () => {
+      setMobile(media.matches);
+      setOpen(false);
+      if (media.matches) props.onSelect(null);
+    };
+    resize();
+    function key(event) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === 'Escape') {
+        if (open()) close();
+        else if (system()) setSystem(false);
+        else search.blur();
+        return;
+      }
+      if (event.target === search) return;
+      if (event.key === '/' && !open()) {
+        event.preventDefault();
+        search.focus();
+      }
+      if (['ArrowDown', 'ArrowUp'].includes(event.key) && visible().length) {
+        event.preventDefault();
+        const index = visible().findIndex((row) => row.issue_identifier === props.selected);
+        const next = Math.max(0, Math.min(visible().length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
+        select(visible()[next].issue_identifier);
+        if (!mobile()) list.querySelectorAll('.issue-row')[next]?.focus();
+      }
+    }
+    media.addEventListener('change', resize);
+    window.addEventListener('keydown', key);
+    onCleanup(() => {
+      media.removeEventListener('change', resize);
+      window.removeEventListener('keydown', key);
+    });
   });
-  const ready = createMemo(() => props.snapshot.issues.filter((row) => row.last_result?.event === 'review_ready').length);
-  const failed = createMemo(() => props.snapshot.issues.filter((row) => {
-    const event = row.last_result?.event;
-    return event === 'failed' || event === 'retryable_failure';
-  }).length);
-  const slots = () => props.snapshot.slots;
-  const elapsed = () => props.live
-    ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000
-    : 0;
-  const quotas = createMemo(() => (props.snapshot.running ?? []).filter((row) => row.quota_retry_at || String(row.resume_reason ?? '').includes('quota')));
-  const nextRetryAt = createMemo(() => {
-    const times = (props.snapshot.retrying ?? []).map((row) => Date.parse(row.due_at)).filter(Number.isFinite);
-    return times.length ? Math.min(...times) : null;
-  });
-
+  const nextRetry = createMemo(() =>
+    Math.min(
+      ...rows('retrying')
+        .map((row) => Date.parse(row.due_at))
+        .filter(Number.isFinite)
+    )
+  );
+  const hints = {
+    running: () =>
+      props.snapshot.slots ? `${props.snapshot.slots.used}/${props.snapshot.slots.configured} créneaux` : '',
+    retrying: () =>
+      Number.isFinite(nextRetry()) ? `prochaine ${duration(Math.max(0, (nextRetry() - props.now) / 1000))}` : '',
+    ready: () =>
+      `${rows('ready').filter((row) => row.review?.ci?.status === 'success').length}/${rows('ready').length} CI OK`,
+    failed: () => (rows('failed').length ? 'action requise' : ''),
+  };
   return (
-    <div class="ops">
-      <aside class="ops-side">
-        <section class="panel" aria-labelledby="workflow-state">
-          <header class="panel-heading">
-            <h2 id="workflow-state">État workflow</h2>
-            <Show when={slots()?.configured}>
-              <span class="pill">SLOTS {slots().used ?? props.snapshot.counts.running}/{slots().configured}</span>
-            </Show>
-          </header>
-          <dl class="kpi-grid" aria-label="Synthèse des tickets">
-            <div class="kpi" data-tone="info"><dt>Actives<Show when={slots()?.configured}><span class="mobile-slots"> ({slots().used}/{slots().configured})</span></Show></dt><dd>{props.snapshot.counts.running}</dd></div>
-            <div class="kpi"><dt>Relances</dt><dd>{props.snapshot.counts.retrying}</dd></div>
-            <div class="kpi"><dt>PR prêtes</dt><dd>{ready()}</dd></div>
-            <div class="kpi" data-tone="danger"><dt>Échecs</dt><dd>{failed()}</dd></div>
-          </dl>
-          <Metrics snapshot={props.snapshot} now={props.now} live={props.live} part="totals" totalsId="workflow-tokens" />
-        </section>
-
-        <section class="panel" aria-labelledby="retrying">
-          <header class="panel-heading">
-            <h2 id="retrying">Relances <span class="section-count">{props.snapshot.counts.retrying}</span></h2>
-            <Show when={nextRetryAt() != null}>
-              <strong class="countdown panel-countdown" title={exactDuration((nextRetryAt() - props.now) / 1000)}>
-                {countdown((nextRetryAt() - props.now) / 1000)}
-              </strong>
-            </Show>
-          </header>
-          <For each={props.snapshot.retrying} fallback={<p class="empty">Aucune relance planifiée.</p>}>
+    <>
+      <section class="kpi-strip" aria-label="Synthèse des tickets" inert={open()}>
+        <For each={[groups[0], groups[1], groups[3], groups[2]]}>
+          {([id, label, , tone]) => (
+            <button
+              type="button"
+              class="kpi-card"
+              data-tone={tone}
+              aria-pressed={filter() === id}
+              onClick={() => setFilter(filter() === id ? 'all' : id)}
+            >
+              <span>
+                <span class="kpi-label">
+                  <span class="kpi-dot" />
+                  {label}
+                </span>
+                <span class="kpi-value-row">
+                  <strong class="kpi-value">{rows(id).length}</strong>
+                  <span class="kpi-sub">{hints[id]()}</span>
+                </span>
+              </span>
+              <Icon path={icons[id]} />
+            </button>
+          )}
+        </For>
+        <TelemetryCard
+          snapshot={props.snapshot}
+          now={props.now}
+          live={props.live}
+          open={system()}
+          toggle={() => setSystem(!system())}
+        />
+      </section>
+      <section
+        class="telemetry-drawer"
+        id="telemetry"
+        aria-label="Télémétrie Agents & Système"
+        hidden={!system()}
+        inert={open()}
+      >
+        <div class="drawer-col">
+          <Metrics snapshot={props.snapshot} now={props.now} live={props.live} />
+        </div>
+        <div class="drawer-col">
+          <h3>Limites de débit &amp; quotas</h3>
+          <LimitList value={props.snapshot.rate_limits} />
+          <For each={props.snapshot.running}>
             {(row) => (
-              <article class="subcard">
-                <p class="mono retry-id">
-                  <span class="retry-kicker">Relance · </span>
-                  <Show when={row.issue_url} fallback={<span class="ticket-id">{row.issue_identifier}</span>}>
-                    <a class="ticket-id" href={row.issue_url}>{row.issue_identifier}</a>
-                  </Show>
-                  <span class="retry-attempt">{' · '}Tentative {row.attempt}</span>
-                  <Show when={row.agent_kind}> · <AgentBadge kind={row.agent_kind} /></Show>
-                </p>
-                <p class="ticket-title">{row.issue_title}</p>
-                <RetryStatus row={row} now={props.now} />
-                <DetailButton row={row} selected={props.selected} onSelect={props.onSelect} />
-              </article>
-            )}
-          </For>
-        </section>
-
-        <section class="panel" aria-labelledby="agents-panel">
-          <h2 id="agents-panel" class="sr-only">Agents et limites</h2>
-          <Metrics snapshot={props.snapshot} now={props.now} live={props.live} part="agents" agentsId="agents-heading" />
-          <section class="limits" aria-labelledby="limits">
-            <h3 id="limits">Limites de débit &amp; système</h3>
-            <LimitList value={props.snapshot.rate_limits} />
-            <Show when={quotas().length > 0}>
-              <ul class="quota-list">
-                <For each={quotas()}>
-                  {(row) => <li><span class="ticket-id">{row.issue_identifier}</span> · {reason(row.resume_reason)}</li>}
-                </For>
-              </ul>
-            </Show>
-            <h3>Workspaces isolés ({props.snapshot.running.length})</h3>
-            <Show when={props.snapshot.running.length > 0} fallback={<p class="empty">Aucune copie active.</p>}>
-              <ul class="copy-list">
-                <For each={props.snapshot.running}>
-                  {(row) => (
-                    <li>
-                      <span class="ticket-id">{row.issue_identifier}</span>
-                      <span class="copy-status">{copyStatus(row)}</span>
-                    </li>
-                  )}
-                </For>
-              </ul>
-            </Show>
-          </section>
-        </section>
-      </aside>
-
-      <div class="ops-main">
-        <section class="panel" aria-labelledby="running">
-          <header class="panel-heading">
-            <h2 id="running">Tentatives actives <span class="section-count">{props.snapshot.counts.running}</span></h2>
-            <Show when={slots()?.configured}>
-              <span class="metadata">STREAM {props.live ? 'TEMPS RÉEL' : 'EN PAUSE'} · {slots().used} / {slots().configured} CRÉNEAUX</span>
-            </Show>
-          </header>
-          <For each={props.snapshot.running} fallback={<p class="empty">Aucune tentative active.</p>}>
-            {(row) => (
-              <article class="subcard attempt-card" data-selected={props.selected === row.issue_identifier}>
-                <header class="attempt-head">
-                  <TicketIdentity row={row} />
-                  <div class="ticket-actions">
-                    <Show when={row.review?.pull_url}>
-                      <a href={row.review.pull_url} aria-label={`PR de ${row.issue_identifier}`}>PR {pullNumber(row.review.pull_url) || '↗'}</a>
-                    </Show>
-                    <CiStatus review={row.review} now={props.now} compact />
-                    <DetailButton row={row} selected={props.selected} onSelect={props.onSelect} />
-                  </div>
-                </header>
-                <div class="attempt-line">
-                  <AttemptStatus row={row} />
-                  <p class="attempt-metrics-line mono">
-                    <Show when={row.turn_count != null}>
-                      <span class="mobile-tour">
-                        <Show when={row.max_turns} fallback={plural(row.turn_count ?? 0, 'tour')}>
-                          Tour {row.turn_count}/{row.max_turns}
-                        </Show>
-                        {' · '}
-                      </span>
-                    </Show>
-                    <span title={exactDuration(row.seconds_running + elapsed())}>{duration(row.seconds_running + elapsed())}</span>
-                    {' · '}
-                    <span title={exactTokens(row.tokens?.input_tokens)}>{formatTokens(row.tokens?.input_tokens)} in</span>
-                    {' / '}
-                    <span title={exactTokens(row.tokens?.output_tokens)}>{formatTokens(row.tokens?.output_tokens)} out</span>
-                    <Show when={row.review?.pull_url}>
-                      <a class="mobile-pr" href={row.review.pull_url}>{' · '}PR {pullNumber(row.review.pull_url) || '↗'}</a>
-                    </Show>
-                  </p>
-                </div>
-                <CurrentActivity step={row.current_activity} now={props.now} />
+              <Show when={row.resume_reason || row.quota_retry_at}>
+                <span class="ticket-id">{row.issue_identifier}</span>
                 <ResumeStatus row={row} now={props.now} />
-                <Show when={row.last_event && !row.current_activity}>
-                  <p class="metadata">{labels[row.last_event.event] ?? row.last_event.event}</p>
-                </Show>
-              </article>
+              </Show>
             )}
           </For>
-        </section>
-
-        <section class="panel" aria-labelledby="results">
-          <header class="panel-heading">
-            <h2 id="results">Derniers résultats <span class="section-count">{results().length}</span></h2>
-            <fieldset class="filters" aria-label="Filtrer les résultats">
-              <For each={FILTERS}>
-                {(item) => (
-                  <button
-                    type="button"
-                    class="filter"
-                    aria-pressed={filter() === item.id}
-                    onClick={() => setFilter(item.id)}
-                  >
-                    {item.label}
+        </div>
+        <div class="drawer-col">
+          <h3>Workspaces isolés ({props.snapshot.running.length})</h3>
+          <ul class="sys-list">
+            <For each={props.snapshot.running} fallback={<li>Aucune copie active.</li>}>
+              {(row) => (
+                <li>
+                  <span class="ticket-id">{row.issue_identifier}</span>
+                  {copyStatus(row)}
+                </li>
+              )}
+            </For>
+          </ul>
+        </div>
+      </section>
+      <main class="workspace">
+        <section class="pane pane-master issue-master" inert={open()} aria-label="File des issues">
+          <div class="pane-toolbar">
+            <div class="filter-tabs">
+              <For each={tabs}>
+                {([id, label]) => (
+                  <button type="button" class="filter-tab" aria-pressed={filter() === id} onClick={() => setFilter(id)}>
+                    {label}
+                    <span class="filter-count">{rows(id).length}</span>
                   </button>
                 )}
               </For>
-            </fieldset>
-          </header>
-          <Show when={pageRows().length > 0} fallback={<p class="empty">Aucun ticket traité.</p>}>
-            <div class="results-table">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>TICKET</th>
-                    <th>STATUT</th>
-                    <th>AGENT</th>
-                    <th>ACTION</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={pageRows()}>
-                    {(row) => (
-                      <tr>
-                        <td class="col-id"><span class="ticket-id">{row.issue_identifier}</span></td>
-                        <td class="col-ticket">
-                          <span class="ticket-title">{row.issue_title}</span>
-                          <span class="sr-only">
-                            {row.last_result?.reason ? reason(row.last_result.reason) : ''}
-                            {' '}
-                            {row.last_event?.reason ? reason(row.last_event.reason) : ''}
-                          </span>
-                        </td>
-                        <td class="col-status">
-                          <ResultStatus result={row.last_result} compact ci={row.review?.ci} />
-                        </td>
-                        <td class="col-agent mono">
-                          <ResultAgent attempt={row.last_attempt ?? row} />
-                        </td>
-                        <td class="col-action"><DetailButton row={row} selected={props.selected} onSelect={props.onSelect} /></td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
             </div>
-          </Show>
-          <p class="table-foot">
-            Affichage {results().length ? page() * pageSize() + 1 : 0}–{page() * pageSize() + pageRows().length} sur {results().length} tickets
-          </p>
-          <Show when={pageCount() > 1}>
-            <div class="pager">
-              <button type="button" disabled={page() === 0} onClick={() => setPage(page() - 1)}>Précédent</button>
-              <span>{page() + 1} / {pageCount()}</span>
-              <button type="button" disabled={page() + 1 >= pageCount()} onClick={() => setPage(page() + 1)}>Suivant</button>
-            </div>
-          </Show>
+            <label class="search-box">
+              <span class="search-icon">⌕</span>
+              <input
+                ref={search}
+                type="search"
+                class="search-input"
+                aria-label="Rechercher une issue"
+                placeholder="Filtrer ID, titre, agent…"
+                onInput={(e) => setQuery(e.currentTarget.value)}
+              />
+              <kbd class="kbd-hint">/</kbd>
+            </label>
+          </div>
+          <div class="issue-list" ref={list}>
+            <Show when={!visible().length}>
+              <p class="empty">Aucune issue à afficher.</p>
+            </Show>
+            <For each={groups}>
+              {([id, , label]) => {
+                const items = createMemo(() => visible().filter((row) => row.bucket === id));
+                return (
+                  <Show when={items().length}>
+                    <h2 class="group-label">
+                      {label}
+                      <span>{items().length}</span>
+                    </h2>
+                    <For each={items()}>
+                      {(row) => (
+                        <IssueRow
+                          row={row}
+                          now={props.now}
+                          elapsed={elapsed()}
+                          selected={row.issue_identifier === props.selected}
+                          select={select}
+                        />
+                      )}
+                    </For>
+                  </Show>
+                );
+              }}
+            </For>
+          </div>
+          <footer class="pane-footer">
+            {visible().length} issues affichées sur {queue().length}
+            <span class="kbd-legend">↑ ↓ naviguer · / rechercher</span>
+          </footer>
         </section>
-      </div>
-    </div>
+        <div ref={inspector} class="pane pane-detail issue-inspector" data-mobile-open={String(open())}>
+          <Show when={props.selected} keyed fallback={<p class="empty">Aucune issue sélectionnée.</p>}>
+            {(identifier) => (
+              <TicketDetail
+                identifier={identifier}
+                detail={props.detail}
+                status={props.status}
+                snapshot={props.snapshot}
+                now={props.now}
+                live={props.live}
+                retryState={props.retryState}
+                onRetry={props.onRetry}
+                onClose={close}
+              />
+            )}
+          </Show>
+        </div>
+      </main>
+    </>
   );
 }
 
 function ConnectionPill(props) {
   return (
-    <span class="connection" data-connection={props.connection} role="status" aria-live="polite">
+    <span class="connection connection-pill" data-connection={props.connection} role="status" aria-live="polite">
       <span class="connection-dot" aria-hidden="true" />
       <Show when={props.connection === 'live'} fallback={connectionLabels[props.connection] ?? props.connection}>
-        <span><span class="desktop-only">SSE </span>LIVE</span>
+        <span>SSE LIVE</span>
       </Show>
     </span>
   );
 }
 
 function OperatorControls(props) {
-  const [expanded, setExpanded] = createSignal(false);
-  const [refreshState, setRefreshState] = createSignal({ status: 'idle', message: null });
-  const [drainArmed, setDrainArmed] = createSignal(false);
-  const [drainState, setDrainState] = createSignal({ status: 'idle', message: null });
-  const draining = () => props.draining;
-
-  async function refresh() {
-    setRefreshState({ status: 'pending', message: 'Rafraîchissement…' });
-    const result = await postOperator('refresh');
-    setRefreshState({ status: result.ok ? 'success' : 'error', message: operatorMessage('refresh', result) });
+  const [pending, setPending] = createSignal(null);
+  const [message, setMessage] = createSignal('');
+  let timer;
+  onCleanup(() => clearTimeout(timer));
+  async function send(action) {
+    clearTimeout(timer);
+    setPending(action);
+    setMessage(action === 'refresh' ? 'Rafraîchissement…' : 'Drain en cours…');
+    const result = await postOperator(action, { path: action === 'drain' ? props.drainPath : undefined });
+    setMessage(operatorMessage(action, result));
+    setPending(null);
+    timer = setTimeout(() => setMessage(''), 5000);
   }
-
-  async function drain() {
-    if (!drainArmed()) {
-      setDrainArmed(true);
-      setDrainState({ status: 'confirm', message: 'Confirmer le drain arrête les nouvelles tentatives.' });
-      return;
-    }
-    setDrainArmed(false);
-    setDrainState({ status: 'pending', message: 'Drain en cours…' });
-    const result = await postOperator('drain', { path: props.drainPath });
-    setDrainState({ status: result.ok ? 'success' : 'error', message: operatorMessage('drain', result) });
-  }
-
   return (
     <>
-      <button type="button" class="operator-toggle" aria-label="Actions du workflow" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
-        ⋯
-      </button>
-      <div class="operator-controls" data-expanded={expanded()}>
-        <Show when={props.refresh}>
-          <button type="button" class="button" aria-busy={refreshState().status === 'pending' ? 'true' : undefined} onClick={() => { void refresh(); }}>
-            Rafraîchir
-          </button>
-        </Show>
-        <button
-          type="button"
-          class="button button-primary"
-          aria-busy={drainState().status === 'pending' ? 'true' : undefined}
-          disabled={draining() || drainState().status === 'pending'}
-          onClick={() => { void drain(); }}
-        >
-          {drainArmed() ? 'Confirmer le drain' : props.drainLabel}
+      <Show when={props.refresh}>
+        <button type="button" class="btn" id="btn-refresh" disabled={!!pending()} onClick={() => send('refresh')}>
+          <Icon path="M21 3v6h-6M3 21v-6h6M4 10a8 8 0 0 1 15-3l2 2M3 15l2 2a8 8 0 0 0 15-3" />
+          Rafraîchir
         </button>
-        <Show when={draining()}>
-          <span class="pill" data-tone="warning" role="status">Drain en cours</span>
-        </Show>
-        <Show when={refreshState().message}>
-          <p class="operator-feedback" role="status" aria-live="polite" data-tone={refreshState().status === 'error' ? 'failure' : 'info'}>
-            {refreshState().message}
-          </p>
-        </Show>
-        <Show when={drainState().message}>
-          <p
-            class="operator-feedback"
-            role={drainState().status === 'error' ? 'alert' : 'status'}
-            aria-live="polite"
-            data-tone={drainState().status === 'error' ? 'failure' : 'info'}
-          >
-            {drainState().message}
-          </p>
-        </Show>
-      </div>
+      </Show>
+      <ConfirmButton
+        class="btn btn-accent"
+        disabled={props.draining || !!pending()}
+        pending={pending() === 'drain'}
+        question="Confirmer le drain ?"
+        onConfirm={() => send('drain')}
+      >
+        <Icon path="M12 2L1 21h22ZM12 8v6m0 2v2" />
+        {props.draining ? 'Drain en cours' : props.drainLabel}
+      </ConfirmButton>
+      <span class="toast-inline" hidden={!message()} aria-live="polite">
+        {message()}
+      </span>
     </>
   );
 }
@@ -451,7 +453,6 @@ export default function App() {
   const [detailStatus, setDetailStatus] = createSignal('idle');
   const [retryState, setRetryState] = createSignal(IDLE_RETRY);
 
-  let detailOverlay;
   let detailAbort = null;
   let detailSeq = 0;
 
@@ -488,20 +489,19 @@ export default function App() {
     getRetryState: retryState,
     setRetryState,
     requestRetry: retryIssue,
-    refreshDetail: (identifier) => { void refreshDetail(identifier); },
+    refreshDetail: (identifier) => {
+      void refreshDetail(identifier);
+    },
   });
 
   function selectTicket(identifier) {
-    if (selected() === identifier) {
-      closeDetail();
-      return;
-    }
+    if (selected() === identifier) return;
+    if (!identifier) return closeDetail();
     batch(() => {
       setSelected(identifier);
       setRetryState(IDLE_RETRY);
+      void refreshDetail(identifier, { reset: true });
     });
-    detailOverlay.showModal();
-    void refreshDetail(identifier, { reset: true });
   }
 
   function closeDetail() {
@@ -513,7 +513,6 @@ export default function App() {
       setDetailStatus('idle');
       setRetryState(IDLE_RETRY);
     });
-    detailOverlay.close();
   }
 
   onMount(() => {
@@ -521,12 +520,13 @@ export default function App() {
     let alive = true;
     let disconnect = () => {};
     const applySnapshot = (next) => {
+      const previous = selected();
       batch(() => {
         setState('snapshot', reconcile(next, { key: 'issue_id' }));
         setNow(Date.now());
       });
       const active = selected();
-      if (active) void refreshDetail(active);
+      if (active && active === previous) void refreshDetail(active);
     };
     const startOps = () => {
       disconnect();
@@ -573,37 +573,68 @@ export default function App() {
   };
 
   return (
-    <div class="shell">
-      <Show when={mode() === 'hub' && catalog()} fallback={
-        <Show when={mode() !== 'loading'} fallback={<p class="empty" role="status">Connexion…</p>}>
-          <header class="topbar">
-            <div class="brand">
-              <Show when={nestedWorkflow()}>
-                <a class="back-link" href="/">
-                  <span class="back-full">← Workflows</span>
-                  <span class="back-short">WF ▾</span>
-                </a>
-              </Show>
-              <span class="mark" aria-hidden="true">M</span>
-              <div>
-                <h1>MELOETTA<span class="desktop-only">{' // OPS'}</span></h1>
-                <p class="context">{context().repository}<span class="desktop-only"> [{context().tracker}]</span></p>
+    <div class={mode() === 'hub' ? 'shell' : 'app-shell'}>
+      <Show
+        when={mode() === 'hub' && catalog()}
+        fallback={
+          <Show
+            when={mode() !== 'loading'}
+            fallback={
+              <p class="empty" role="status">
+                Connexion…
+              </p>
+            }
+          >
+            <header class="topbar">
+              <div class="brand">
+                <Show when={nestedWorkflow()}>
+                  <a class="back-link" href="/">
+                    ← Workflows
+                  </a>
+                </Show>
+                <span class="mark" aria-hidden="true">
+                  M
+                </span>
+                <div class="brand-title">
+                  <h1>{'MELOETTA // OPS'}</h1>
+                  <span class="brand-context">{context().repository}</span>
+                  <span class="tracker-chip">{context().tracker}</span>
+                </div>
               </div>
-            </div>
-            <div class="topbar-actions">
-              <ConnectionPill connection={connection()} />
-              <OperatorControls
-                refresh
-                drainLabel="Drainer"
-                drainPath={undefined}
-                draining={state.snapshot?.draining}
-              />
-            </div>
-          </header>
-          <main class="shell-body">
-            <Show when={state.snapshot} fallback={
-              <p class="empty">{connection() === 'loading' ? 'Chargement de l’état…' : 'État indisponible.'}</p>
-            }>
+              <div class="topbar-actions">
+                <Show when={state.snapshot?.slots}>
+                  {(slots) => (
+                    <span class="slots-pill">
+                      SLOTS {slots().used}/{slots().configured}
+                      <span class="slot-bars">
+                        <For each={Array.from({ length: Math.min(slots().configured, 16) }, (_, i) => i)}>
+                          {(i) => (
+                            <span
+                              class="slot-bar"
+                              classList={{ filled: i < Math.ceil(slots().used * Math.min(1, 16 / slots().configured)) }}
+                            />
+                          )}
+                        </For>
+                      </span>
+                    </span>
+                  )}
+                </Show>
+                <ConnectionPill connection={connection()} />
+                <OperatorControls
+                  refresh
+                  drainLabel="Drainer"
+                  drainPath={undefined}
+                  draining={state.snapshot?.draining}
+                />
+              </div>
+            </header>
+
+            <Show
+              when={state.snapshot}
+              fallback={
+                <p class="empty">{connection() === 'loading' ? 'Chargement de l’état…' : 'État indisponible.'}</p>
+              }
+            >
               {(snapshot) => (
                 <SnapshotView
                   snapshot={snapshot()}
@@ -611,71 +642,60 @@ export default function App() {
                   live={connection() === 'live'}
                   selected={selected()}
                   onSelect={selectTicket}
+                  detail={detail()}
+                  status={detailStatus()}
+                  retryState={retryState()}
+                  onRetry={handleRetry}
                 />
               )}
             </Show>
-          </main>
-        </Show>
-      }>
+          </Show>
+        }
+      >
         <div class="hub-shell">
           <header class="topbar">
             <div class="brand">
-              <span class="mark" aria-hidden="true">M</span>
+              <span class="mark" aria-hidden="true">
+                M
+              </span>
               <div>
                 <h1>{'MELOETTA // INSTANCE'}</h1>
-                <p class="context">{catalogTotals(catalog()).loaded} workflows chargés · {globalThis.location?.host}</p>
+                <p class="context">
+                  {catalogTotals(catalog()).loaded} workflows chargés · {globalThis.location?.host}
+                </p>
               </div>
             </div>
             <div class="topbar-actions">
               <Show when={hubSlots()}>
-                {(slots) => <span class="pill">SLOTS INSTANCE {slots().used} / {slots().configured}</span>}
+                {(slots) => (
+                  <span class="pill">
+                    SLOTS INSTANCE {slots().used} / {slots().configured}
+                  </span>
+                )}
               </Show>
               <ConnectionPill connection={connection()} />
-              <OperatorControls drainLabel="Drainer l'instance" drainPath="/workflows/1/api/v1/drain" draining={catalog()?.draining} />
+              <OperatorControls
+                drainLabel="Drainer l'instance"
+                drainPath="/workflows/1/api/v1/drain"
+                draining={catalog()?.draining}
+              />
             </div>
           </header>
           <main class="shell-body">
             <Hub catalog={catalog()} now={now()} receivedAt={receivedAt()} live={connection() === 'live'} />
           </main>
           <footer class="instance-footer">
-            <span class="mono">meloetta {catalog().version} · API locale {globalThis.location?.host}</span>
+            <span class="mono">
+              meloetta {catalog().version} · API locale {globalThis.location?.host}
+            </span>
             <span>
-              Workspaces isolés : {hubSlots()?.used ?? 0} {(hubSlots()?.used ?? 0) > 1 ? 'copies actives' : 'copie active'}
+              Workspaces isolés : {hubSlots()?.used ?? 0}{' '}
+              {(hubSlots()?.used ?? 0) > 1 ? 'copies actives' : 'copie active'}
               {' · '}Drain : {catalog().draining ? 'en cours' : 'inactif'}
             </span>
           </footer>
         </div>
       </Show>
-
-      <dialog
-        ref={detailOverlay}
-        class="detail-overlay"
-        aria-labelledby="ticket-detail-heading"
-        onCancel={(event) => {
-          event.preventDefault();
-          closeDetail();
-        }}
-        onClick={(event) => { if (event.target === event.currentTarget) closeDetail(); }}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') closeDetail();
-        }}
-      >
-        <Show when={selected()}>
-          {(identifier) => (
-            <TicketDetail
-              identifier={identifier()}
-              detail={detail()}
-              status={detailStatus()}
-              snapshot={state.snapshot}
-              now={now()}
-              live={connection() === 'live'}
-              retryState={retryState()}
-              onRetry={handleRetry}
-              onClose={closeDetail}
-            />
-          )}
-        </Show>
-      </dialog>
     </div>
   );
 }

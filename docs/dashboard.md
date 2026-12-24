@@ -14,27 +14,38 @@ L’écoute est limitée à `127.0.0.1` et se configure au démarrage. Sans port
 configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 échoue, `dashboard_failed` signale l’erreur et l’orchestration continue.
 
-La page Pulse Terminal affiche les cumuls de tokens et de durée pour l’ensemble
-du service, puis par agent (`Antigravity`, `Codex`, `Claude`, `Grok`). Chaque
-carte (tentatives actives, relances et derniers résultats) affiche le titre du
-ticket aux côtés de son identifiant. Les derniers résultats se filtrent côté
-client (`Tous`, `PR prêtes`, `Échecs`) sans interrompre le flux SSE. Chaque
-tentative active affiche sa durée en direct, ses compteurs dès qu’ils sont
-disponibles ainsi que l’action normalisée en cours (`$` commande, `>` outil,
-sinon `Fichier`, `Message`, `Réflexion` ou `Cycle`), mise à jour en direct via
-SSE. Pour chaque publication suivie, elle indique le dernier état CI observé,
-son horodatage et le lien du run GitHub Actions dès qu’il est disponible.
+La file Pulse Terminal réunit les tickets par priorité opérationnelle. Les
+tentatives actives précèdent les relances, les échecs et les PR prêtes. Chaque
+ticket apparaît une seule fois, même si sa dernière tentative a échoué.
+**Toutes** inclut les autres résultats. Dans chaque groupe de résultats, les
+plus récents apparaissent en premier.
 
-Les résultats sont triés du plus récent au plus ancien, par pages de sept
-sur ordinateur et de trois sur mobile. Sur mobile, le menu **⋯** regroupe les
-actions. Le champ facultatif `last_attempt` conserve l’agent (`agent_kind`) et
+- Clique sur un indicateur pour filtrer la file, puis à nouveau pour revenir à
+  **Toutes**. La recherche par identifiant, titre, agent ou raison et les
+  filtres s’appliquent localement sans interrompre le flux SSE.
+- Appuie sur **/** pour chercher, puis sur **Échap** pour quitter la saisie.
+  **↑** et **↓** parcourent la file visible. Clique sur une ligne pour
+  inspecter le ticket. Jusqu’à 900 px de large, **Fermer** ou **Échap**
+  ramène à la file depuis l’inspecteur plein écran.
+- Déplie **Système** dans **Agents & Tokens** pour consulter les cumuls de
+  durée et de tokens, leur répartition par agent, les limites de débit,
+  les suspensions pour quota et les copies de travail isolées.
+- **Rafraîchir** agit immédiatement. Pour **Drainer** ou **Relancer**, clique
+  une seconde fois avant que la barre de trois secondes ne disparaisse.
+  **Échap** annule la confirmation en priorité. Le résultat apparaît sur place.
+
+Chaque tentative active affiche sa durée en direct et son action courante
+(`$` commande, `>` outil, sinon fichier, message, réflexion ou cycle).
+L’inspecteur présente les compteurs disponibles et le dernier état CI observé
+avec son horodatage et le lien du run GitHub Actions.
+
+Le champ facultatif `last_attempt` conserve l’agent (`agent_kind`) et
 la durée (`seconds_running`) de la dernière tentative terminée. Les historiques
 antérieurs restent lisibles. Les tentatives actives indiquent aussi la limite
 de tours configurée (`max_turns`).
 
 Les boutons **Rafraîchir** et **Drainer** appellent, sur la même origine,
-`POST /api/v1/refresh` et `POST /api/v1/drain`. Le drain demande une seconde
-confirmation. Lorsque plusieurs workflows partagent le port, `/` sert le même
+`POST /api/v1/refresh` et `POST /api/v1/drain`. Lorsque plusieurs workflows partagent le port, `/` sert le même
 bundle et `GET /api/v1/workflows` décrit l’instance (rangs, préfixes
 `/workflows/<rang>/`, compteurs, créneaux, tokens et activité assainie, sans
 secret). Le hub affiche les deux activités en cours les plus récentes par
@@ -68,11 +79,11 @@ La granularité dépend du flux natif de l’agent. Codex peut fournir le texte 
 `usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
 Antigravity et ajoute le message assemblé à la clôture de l’étape.
 
-Le tiroir affiche les six étapes les plus récentes en premier. Si davantage
+L’onglet **Activité & État** affiche les six étapes les plus récentes en premier. Si davantage
 d’étapes sont disponibles, « Afficher tout » déplie l’historique conservé.
 
-Chaque ticket dispose d’une vue détail (`Détails`, alimentée par
-`GET /api/v1/{issue_identifier}` et rafraîchie à chaque événement SSE) présentant
+L’inspecteur se rafraîchit à chaque événement SSE via
+`GET /api/v1/{issue_identifier}`. Les onglets **Activité & État** et **Git** présentent
 l’en-tête du ticket (liens GitHub, PR et CI), l’état courant de la tentative ou
 de la relance (incluant `session_id` et l’état tracker `state` sur les entrées
 `running`), le dernier compte rendu de tour borné, la timeline
@@ -117,7 +128,7 @@ curl -i -X POST http://127.0.0.1:8080/api/v1/refresh
 ## Relancer un ticket bloqué sans redémarrer Meloetta
 
 Lorsqu’un ticket est dans un état relançable (**échec définitif**, **relance
-planifiée** ou **remise locale**), le panneau **Détails** affiche un bouton
+planifiée** ou **remise locale**), l’inspecteur affiche un bouton
 **Relancer** qui permet de le réarmer sans redémarrer Meloetta, sans
 interrompre les autres tentatives actives et sans perdre les métriques ni
 l’historique en mémoire.
@@ -167,7 +178,7 @@ cargo run --locked -- --port 0
   `toolPermission` (voir
   [Permissions headless Antigravity](cli-agents.md#permissions-headless-antigravity)). Retire
   le label configuré sous `github_publish.blocked.label` sur l’issue GitHub s’il
-  est posé, puis relance depuis le panneau **Détails** ou via
+  est posé, puis relance depuis l’inspecteur ou via
   `POST /api/v1/{issue_identifier}/retry`.
 - **`agent_quota_wait`** (« En attente de la disponibilité d’un agent ») : tous
   les agents configurés dans `agent.kind` et `agent.fallback` sont en cooldown
@@ -182,8 +193,7 @@ cargo run --locked -- --port 0
   immédiat peut être déclenché via `POST /api/v1/refresh`).
 - **`max_failures_reached`** (« Plafond d’échecs consécutifs atteint ») : le
   ticket a atteint la limite configurée sous `agent.max_consecutive_failures` et
-  cesse d’être relancé automatiquement. Corrige la cause des échecs (panneau
-  **Détails**, journaux, lien CI ou commentaire de blocage), retire le label de
-  blocage `github_publish.blocked.label` s’il est posé, puis relance depuis le
-  panneau **Détails** ou via `POST /api/v1/{issue_identifier}/retry` (ce qui
+  cesse d’être relancé automatiquement. Corrige la cause des échecs (inspecteur, journaux, lien CI ou commentaire de blocage), retire le label de
+  blocage `github_publish.blocked.label` s’il est posé, puis relance depuis
+  l’inspecteur ou via `POST /api/v1/{issue_identifier}/retry` (ce qui
   remet le compteur d’échecs consécutifs à zéro sans redémarrer le service).
