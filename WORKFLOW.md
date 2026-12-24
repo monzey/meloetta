@@ -20,6 +20,7 @@ github_publish:
     workflow: nix.yml
     automatic:
       agent: codex
+      fallback: [grok]
       max_rounds: 3
       instructions: |
         Vérifie le diff au regard des critères du ticket et des artefacts
@@ -53,6 +54,7 @@ codex:
   stall_timeout_ms: 300000
   # model: gpt-5.4  # choix facultatif du modèle Codex
 grok:
+  reasoning_effort: low
   permission_mode: bypassPermissions
   sandbox: workspace
 ---
