@@ -96,6 +96,26 @@ La racine HTTP affiche les liens vers les vues de chaque workflow. Les API
 de ces vues sont sous `/workflows/<rang>/api/v1/`, dans l’ordre des options.
 Si les ports YAML diffèrent, `--port` désigne le port commun.
 
+## Actualiser le workflow depuis Git
+
+Place le fichier passé à `--workflow` dans le clone dédié `workspace.source`.
+À chaque cycle de poll, Meloetta lance au plus une synchronisation en arrière-plan
+par workflow. Le clone doit avoir une branche active qui suit son distant ou porte
+le même nom que la branche sur `origin`. Seules les avances rapides sont appliquées.
+Les copies en cours sous `workspace.root` restent intactes.
+
+Pour un dépôt GitHub privé, utilise une URL `https://github.com/organisation/dépôt.git`
+sans identifiants. Le jeton `MELOETTA_GITHUB_PUBLISH_TOKEN` doit pouvoir lire le
+contenu du dépôt. Git le reçoit par un assistant temporaire pendant le transfert.
+En cas de divergence, de conflit local ou de panne, vérifie
+`workflow_source_refresh_failed`. La relecture locale continue, y compris sans distant.
+
+Après synchronisation, Meloetta relit le fichier et applique la cadence, les
+instructions et les options d’agent aux prochaines exécutions. En instance multiple,
+si le dépôt tracker, `workspace.source` ou `workspace.root` change, Meloetta
+journalise `workflow_restart_required` et garde le workflow précédent pour les
+lancements jusqu’à correction ou redémarrage.
+
 ## Arrêt progressif avant maintenance
 
 Envoie `SIGUSR1` au processus Meloetta pour demander un arrêt progressif, par

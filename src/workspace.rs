@@ -605,6 +605,10 @@ impl Workspaces {
             .await;
     }
 
+    pub(crate) fn source(&self) -> &Path {
+        &self.source
+    }
+
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
