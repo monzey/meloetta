@@ -18,6 +18,7 @@ while [[ $# -gt 0 ]]; do
         --output-format) output_format="$2"; shift 2 ;;
         --cwd) cwd_arg="$2"; shift 2 ;;
         --no-memory) no_memory=1; shift ;;
+        --reasoning-effort) printf "%s" "$2" > effort.txt; shift 2 ;;
         --model) model="$2"; shift 2 ;;
         --permission-mode) permission_mode="$2"; shift 2 ;;
         --sandbox) sandbox="$2"; shift 2 ;;

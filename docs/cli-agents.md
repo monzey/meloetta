@@ -1,5 +1,30 @@
 # Agents pris en charge
 
+## Régler le niveau de raisonnement
+
+Dans l’en-tête de `WORKFLOW.md`, chaque agent peut avoir son propre réglage,
+y compris lorsqu’il prend le relais après épuisement d’un quota.
+
+```yaml
+grok:
+  reasoning_effort: low
+claude:
+  reasoning_effort: medium
+codex:
+  reasoning_effort: high
+```
+
+Grok reçoit `--reasoning-effort low` et Claude Code reçoit `--effort medium`.
+Pour [Codex](security.md), la valeur est transmise à chaque tour.
+Antigravity ne propose pas ce réglage dans Meloetta.
+
+Utilise une chaîne non vide sur une seule ligne. Meloetta retire les espaces
+périphériques et laisse à chaque agent le contrôle des niveaux compatibles
+avec sa version et son modèle. Omettre le champ ou écrire `null` conserve
+le défaut de l’agent sans ajouter d’argument. Un changement valide s’applique
+aux prochaines tentatives. Une erreur de type ou de format conserve la dernière
+configuration valide et suspend les nouveaux départs jusqu’à correction.
+
 ## Utiliser Google Antigravity CLI
 
 Installe `agy` et authentifie-le une première fois en mode interactif avec le

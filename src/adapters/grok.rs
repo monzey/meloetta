@@ -36,6 +36,7 @@ pub struct Grok {
     removed_env: Vec<String>,
     turn_timeout: Duration,
     model: Option<Arc<str>>,
+    reasoning_effort: Option<Arc<str>>,
     permission_mode: Option<Arc<str>>,
     sandbox: Option<Arc<str>>,
     publisher: Option<Arc<Publisher>>,
@@ -55,6 +56,7 @@ impl Grok {
             removed_env: Vec::new(),
             turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
             model: settings.model.as_deref().map(Arc::from),
+            reasoning_effort: settings.reasoning_effort.as_deref().map(Arc::from),
             permission_mode: settings.permission_mode.as_deref().map(Arc::from),
             sandbox: settings.sandbox.as_deref().map(Arc::from),
             publisher: None,
@@ -92,6 +94,9 @@ impl Grok {
             .arg("--no-memory");
         if let Some(model) = &self.model {
             command.args(["--model", &**model]);
+        }
+        if let Some(effort) = self.reasoning_effort.as_deref() {
+            command.args(["--reasoning-effort", effort]);
         }
         if let Some(permission_mode) = &self.permission_mode {
             command.args(["--permission-mode", &**permission_mode]);

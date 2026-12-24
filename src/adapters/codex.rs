@@ -475,17 +475,21 @@ impl Session<'_> {
             } else {
                 "Continue working on this issue from the current state."
             };
+            let mut params = json!({
+                "cwd": cwd,
+                "threadId": thread,
+                "approvalPolicy": approval_policy,
+                "sandboxPolicy": sandbox_policy,
+                "input": turn_input(run, prompt, turn_number)
+            });
+            if let Some(effort) = &settings.reasoning_effort {
+                params["effort"] = json!(effort);
+            }
             let turn = self
                 .request(
                     json!(format!("turn-{turn_number}")),
                     "turn/start",
-                    json!({
-                        "cwd": cwd,
-                        "threadId": thread,
-                        "approvalPolicy": approval_policy,
-                        "sandboxPolicy": sandbox_policy,
-                        "input": turn_input(run, prompt, turn_number)
-                    }),
+                    params,
                     read,
                 )
                 .await?;

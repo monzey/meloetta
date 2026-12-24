@@ -86,6 +86,13 @@ sous `codex`. La valeur doit être une chaîne qui contient au moins un
 caractère autre qu’un blanc. Si le champ est omis ou vaut `null`, Codex
 résout son modèle par défaut à partir de sa configuration locale.
 
+Pour régler le raisonnement indépendamment du modèle, ajoute par exemple
+`reasoning_effort: medium` sous `codex`. Meloetta transmet `effort` à chaque
+`turn/start` de la session. Si `codex.reasoning_effort` est omis ou vaut
+`null`, la requête laisse Codex choisir son niveau. La valeur doit être une
+chaîne non vide sur une ligne, dont les espaces périphériques sont retirés.
+Un rechargement valide prend effet à la prochaine tentative.
+
 Les valeurs de sécurité ci-dessous s’appliquent séparément à chaque champ
 omis ou `null`.
 

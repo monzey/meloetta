@@ -739,6 +739,8 @@ pub struct GrokSettings {
     pub turn_timeout_ms: u64,
     pub stall_timeout_ms: i64,
     pub model: Option<String>,
+    #[serde(deserialize_with = "reasoning_effort")]
+    pub reasoning_effort: Option<String>,
     pub permission_mode: Option<String>,
     pub sandbox: Option<String>,
 }
@@ -750,6 +752,7 @@ impl Default for GrokSettings {
             turn_timeout_ms: 3_600_000,
             stall_timeout_ms: 300_000,
             model: None,
+            reasoning_effort: None,
             permission_mode: None,
             sandbox: None,
         }
@@ -763,6 +766,8 @@ pub struct ClaudeSettings {
     pub turn_timeout_ms: u64,
     pub stall_timeout_ms: i64,
     pub model: Option<String>,
+    #[serde(deserialize_with = "reasoning_effort")]
+    pub reasoning_effort: Option<String>,
     pub permission_mode: Option<String>,
 }
 
@@ -773,6 +778,7 @@ impl Default for ClaudeSettings {
             turn_timeout_ms: 3_600_000,
             stall_timeout_ms: 300_000,
             model: None,
+            reasoning_effort: None,
             permission_mode: None,
         }
     }
@@ -815,6 +821,8 @@ pub struct CodexSettings {
     pub command: String,
     #[serde(deserialize_with = "optional_strict_string")]
     pub model: Option<String>,
+    #[serde(deserialize_with = "reasoning_effort")]
+    pub reasoning_effort: Option<String>,
     pub approval_policy: Option<Value>,
     #[serde(deserialize_with = "optional_strict_string")]
     pub thread_sandbox: Option<String>,
@@ -835,6 +843,23 @@ where
     }
 }
 
+fn reasoning_effort<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = optional_strict_string(deserializer)? else {
+        return Ok(None);
+    };
+    if value.trim().is_empty()
+        || value.contains(['\n', '\r', '\0', '\u{85}', '\u{2028}', '\u{2029}'])
+    {
+        return Err(serde::de::Error::custom(
+            "reasoning_effort must be a nonempty single-line string",
+        ));
+    }
+    Ok(Some(value.trim().to_owned()))
+}
+
 fn present_strict_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -849,6 +874,7 @@ impl Default for CodexSettings {
         Self {
             command: "codex app-server".into(),
             model: None,
+            reasoning_effort: None,
             approval_policy: None,
             thread_sandbox: None,
             turn_sandbox_policy: None,
