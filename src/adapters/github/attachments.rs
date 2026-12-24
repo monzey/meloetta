@@ -12,8 +12,9 @@ use std::{
 };
 
 pub(crate) const MAX_DOWNLOADS: usize = 8;
-const MAX_REPORTED: usize = 16;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_REPORTED: usize = 16;
+pub(crate) const MAX_COMMENT_PAGES: usize = 3;
+const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 
@@ -28,11 +29,20 @@ pub(crate) enum HtmlPlan {
     },
 }
 
+pub(crate) struct Source {
+    pub body: String,
+    pub html: Option<String>,
+}
+
 enum Class {
     Rejected,
     UserAttachment { id: String },
+    UserFile,
     Direct,
     Raw,
+    ReleaseDownload,
+    ReleaseAsset,
+    RepoFile,
 }
 
 struct ImageRef {
@@ -60,6 +70,7 @@ trait Transport {
         &'a self,
         url: &'a str,
         bearer: Option<&'a str>,
+        accept: Option<&'a str>,
     ) -> impl Future<Output = Result<Hop, &'static str>> + Send + 'a;
 }
 
@@ -169,11 +180,19 @@ impl Transport for AssetClient<'_> {
         }
     }
 
-    async fn hop(&self, url: &str, bearer: Option<&str>) -> Result<Hop, &'static str> {
+    async fn hop(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        accept: Option<&str>,
+    ) -> Result<Hop, &'static str> {
         let target = Url::parse(url).map_err(|_| "request_failed")?;
         let mut request = self.client.get(target).header("User-Agent", "meloetta");
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
+        }
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
         }
         let response = request.send().await.map_err(map_reqwest)?;
         let status = response.status().as_u16();
@@ -191,10 +210,10 @@ impl Transport for AssetClient<'_> {
                 body: Vec::new(),
             });
         }
-        if content_length.is_some_and(|length| length > MAX_IMAGE_BYTES as u64) {
+        if content_length.is_some_and(|length| length > MAX_FILE_BYTES as u64) {
             return Err("too_large");
         }
-        let body = read_limited(response, MAX_IMAGE_BYTES).await?;
+        let body = read_limited(response, MAX_FILE_BYTES).await?;
         Ok(Hop {
             status,
             location,
@@ -213,7 +232,7 @@ struct Scope<'a> {
 }
 
 pub(crate) async fn materialize_issue(
-    body: &str,
+    sources: &[Source],
     repository: &str,
     workspace: &Path,
     client: &Client,
@@ -226,14 +245,64 @@ pub(crate) async fn materialize_issue(
         token,
         plan,
     };
-    let mut budget = Budget::default();
     let scope = Scope {
         repository,
         workspace,
         directory: "attachments",
         token,
     };
-    materialize_text(body, None, &scope, &transport, &mut budget, cancelled).await
+    materialize_sources(sources, &scope, &transport, cancelled).await
+}
+
+async fn materialize_sources<T: Transport>(
+    sources: &[Source],
+    scope: &Scope<'_>,
+    transport: &T,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<Attachment> {
+    let mut budget = Budget::default();
+    let mut attachments = Vec::new();
+    for source in sources {
+        if budget.reported >= MAX_REPORTED {
+            break;
+        }
+        attachments.extend(
+            materialize_text(
+                &source.body,
+                source.html.as_deref(),
+                scope,
+                transport,
+                &mut budget,
+                cancelled,
+            )
+            .await,
+        );
+    }
+    attachments
+}
+
+pub(crate) fn reference_count(text: &str, repository: &str) -> usize {
+    extract_refs(text, repository).len()
+}
+
+pub(crate) fn should_fetch_comment_page(pages_fetched: usize, references: usize) -> bool {
+    pages_fetched < MAX_COMMENT_PAGES && references < MAX_REPORTED
+}
+
+pub(crate) fn sources_from_comments(page: &[Value]) -> Vec<Source> {
+    page.iter()
+        .filter_map(|comment| {
+            let body = comment["body"].as_str()?.to_owned();
+            if body.trim().is_empty() {
+                return None;
+            }
+            let html = comment["body_html"]
+                .as_str()
+                .filter(|html| !html.is_empty())
+                .map(str::to_owned);
+            Some(Source { body, html })
+        })
+        .collect()
 }
 
 pub(crate) async fn enrich_review(
@@ -316,7 +385,7 @@ async fn attach_group<T: Transport>(
     for node in nodes {
         let body = node["body"].as_str().unwrap_or("").to_owned();
         let html = node["bodyHTML"].as_str().map(str::to_owned);
-        if extract_images(&body).is_empty() {
+        if extract_refs(&body, repository).is_empty() {
             continue;
         }
         let scope = Scope {
@@ -358,7 +427,7 @@ async fn materialize_text<T: Transport>(
         directory,
         token,
     } = *scope;
-    let refs = extract_images(body);
+    let refs = extract_refs(body, repository);
     if refs.is_empty() {
         return Vec::new();
     }
@@ -430,60 +499,68 @@ async fn materialize_text<T: Transport>(
         }
         budget.downloads += 1;
         match download(&target, repository, token, transport, cancelled).await {
-            Ok(bytes) => match media_of(&bytes) {
-                Some(media) => {
-                    if budget.exclude_failed {
-                        attachments.push(unavailable(&alt, index, media, "exclude_failed"));
-                        continue;
-                    }
-                    if !budget.exclude_ready {
-                        match exclude_meloetta(workspace) {
-                            Ok(ExcludeMeloetta::Ignored) => budget.exclude_ready = true,
-                            Ok(ExcludeMeloetta::GitMissing) => {
-                                budget.exclude_ready = true;
-                                tracing::warn!(
-                                    event = "attachment_unavailable",
-                                    reason = "git_missing"
-                                );
+            Ok(bytes) => {
+                let names = content_names(&target, &alt);
+                match media_of(&bytes, &names) {
+                    Some(media) => {
+                        if budget.exclude_failed {
+                            attachments.push(unavailable(&alt, index, media, "exclude_failed"));
+                            continue;
+                        }
+                        if !budget.exclude_ready {
+                            match exclude_meloetta(workspace) {
+                                Ok(ExcludeMeloetta::Ignored) => budget.exclude_ready = true,
+                                Ok(ExcludeMeloetta::GitMissing) => {
+                                    budget.exclude_ready = true;
+                                    tracing::warn!(
+                                        event = "attachment_unavailable",
+                                        reason = "git_missing"
+                                    );
+                                }
+                                Err(error) => {
+                                    budget.exclude_failed = true;
+                                    tracing::warn!(
+                                        event = "attachment_unavailable",
+                                        reason = "exclude_failed",
+                                        error = %error
+                                    );
+                                    attachments.push(unavailable(
+                                        &alt,
+                                        index,
+                                        media,
+                                        "exclude_failed",
+                                    ));
+                                    continue;
+                                }
                             }
+                        }
+                        let filename = filename(index, &alt, media);
+                        let relative = format!(".meloetta/{directory}/{filename}");
+                        match write_attachment(workspace, &relative, &bytes) {
+                            Ok(()) => attachments.push(Attachment {
+                                path: relative,
+                                alt,
+                                filename,
+                                status: "available".into(),
+                                media: media_name(media).into(),
+                                reason: String::new(),
+                            }),
                             Err(error) => {
-                                budget.exclude_failed = true;
                                 tracing::warn!(
                                     event = "attachment_unavailable",
-                                    reason = "exclude_failed",
+                                    reason = "request_failed",
                                     error = %error
                                 );
-                                attachments.push(unavailable(&alt, index, media, "exclude_failed"));
-                                continue;
+                                attachments.push(unavailable(&alt, index, media, "request_failed"));
                             }
                         }
                     }
-                    let filename = filename(index, &alt, media);
-                    let relative = format!(".meloetta/{directory}/{filename}");
-                    match write_attachment(workspace, &relative, &bytes) {
-                        Ok(()) => attachments.push(Attachment {
-                            path: relative,
-                            alt,
-                            filename,
-                            status: "available".into(),
-                            media: media_name(media).into(),
-                            reason: String::new(),
-                        }),
-                        Err(error) => {
-                            tracing::warn!(
-                                event = "attachment_unavailable",
-                                reason = "request_failed",
-                                error = %error
-                            );
-                            attachments.push(unavailable(&alt, index, media, "request_failed"));
-                        }
+                    None => {
+                        log_unavailable(&target, "invalid_format");
+                        attachments.push(unavailable(&alt, index, "", "invalid_format"));
                     }
                 }
-                None => {
-                    log_unavailable(&target, "invalid_format");
-                    attachments.push(unavailable(&alt, index, "", "invalid_format"));
-                }
-            },
+            }
             Err(reason) => {
                 let reason = if matches!(class, Class::UserAttachment { .. })
                     && signed_url(
@@ -528,12 +605,12 @@ async fn download<T: Transport>(
     transport: &T,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, &'static str> {
-    let mut current = strip_fragment(start).map_err(|_| "host_rejected")?;
+    let mut current = request_target(start, repository).map_err(|_| "host_rejected")?;
     for hop in 0..=MAX_REDIRECTS {
         if cancelled() {
             return Err("cancelled");
         }
-        let class = classify(&current, repository);
+        let class = classify_hop(&current, repository, hop);
         if matches!(class, Class::Rejected) {
             return Err(if hop == 0 {
                 "host_rejected"
@@ -541,12 +618,16 @@ async fn download<T: Transport>(
                 "redirect_rejected"
             });
         }
-        let bearer = if hop == 0 && matches!(class, Class::Raw) {
+        let bearer = if hop == 0 && sends_token(&class) {
             Some(token)
         } else {
             None
         };
-        let response = transport.hop(&current, bearer).await?;
+        let accept = match class {
+            Class::ReleaseAsset => Some("application/octet-stream"),
+            _ => None,
+        };
+        let response = transport.hop(&current, bearer, accept).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
                 return Err("redirect_rejected");
@@ -560,8 +641,8 @@ async fn download<T: Transport>(
         }
         if response
             .content_length
-            .is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
-            || response.body.len() > MAX_IMAGE_BYTES
+            .is_some_and(|length| length > MAX_FILE_BYTES as u64)
+            || response.body.len() > MAX_FILE_BYTES
         {
             return Err("too_large");
         }
@@ -570,18 +651,63 @@ async fn download<T: Transport>(
     Err("redirect_rejected")
 }
 
+fn sends_token(class: &Class) -> bool {
+    matches!(
+        class,
+        Class::UserFile | Class::Raw | Class::ReleaseDownload | Class::ReleaseAsset
+    )
+}
+
+fn classify_hop(raw: &str, repository: &str, hop: usize) -> Class {
+    let class = classify(raw, repository);
+    if !matches!(class, Class::Rejected) {
+        return class;
+    }
+    if hop > 0 && is_signed_cdn(raw) {
+        Class::Direct
+    } else {
+        Class::Rejected
+    }
+}
+
+fn request_target(raw: &str, repository: &str) -> Result<String, ()> {
+    match classify(raw, repository) {
+        Class::Rejected => Err(()),
+        Class::RepoFile => rewrite_to_raw(raw, repository),
+        _ => strip_fragment(raw),
+    }
+}
+
+fn rewrite_to_raw(raw: &str, repository: &str) -> Result<String, ()> {
+    let url = Url::parse(raw).map_err(|_| ())?;
+    let segments: Vec<&str> = url
+        .path_segments()
+        .ok_or(())?
+        .filter(|part| !part.is_empty())
+        .collect();
+    if segments.len() < 5 || !matches!(segments[2], "blob" | "raw") {
+        return Err(());
+    }
+    let mut out = Url::parse("https://raw.githubusercontent.com/").map_err(|_| ())?;
+    {
+        let mut path = out.path_segments_mut().map_err(|_| ())?;
+        path.pop_if_empty();
+        path.extend(&segments[..2]);
+        path.extend(&segments[3..]);
+    }
+    let rewritten = out.to_string();
+    if matches!(classify(&rewritten, repository), Class::Raw) {
+        Ok(rewritten)
+    } else {
+        Err(())
+    }
+}
+
 fn classify(raw: &str, repository: &str) -> Class {
     let Ok(url) = Url::parse(raw) else {
         return Class::Rejected;
     };
-    if raw_path_has_dot_segment(raw) {
-        return Class::Rejected;
-    }
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !secure_https(&url, raw) {
         return Class::Rejected;
     }
     let Some(host) = url.host_str() else {
@@ -591,44 +717,134 @@ fn classify(raw: &str, repository: &str) -> Class {
         return Class::Rejected;
     }
     let host = host.to_ascii_lowercase();
-    let segments: Vec<&str> = url
-        .path_segments()
-        .map(|parts| parts.filter(|part| !part.is_empty()).collect())
-        .unwrap_or_default();
+    let segments = path_segments(&url);
     if segments.iter().any(|part| *part == "." || *part == "..") {
         return Class::Rejected;
     }
     match host.as_str() {
-        "github.com" => {
-            let [folder, assets, id] = segments.as_slice() else {
-                return Class::Rejected;
-            };
-            if *folder == "user-attachments" && *assets == "assets" && valid_asset_id(id) {
-                Class::UserAttachment {
-                    id: (*id).to_owned(),
-                }
-            } else {
-                Class::Rejected
-            }
-        }
+        "github.com" => classify_github(&url, &segments, repository),
+        "api.github.com" => classify_release_asset(&url, &segments, repository),
         "user-images.githubusercontent.com" | "private-user-images.githubusercontent.com"
             if !segments.is_empty() =>
         {
             Class::Direct
         }
-        "raw.githubusercontent.com" => {
-            let (Ok((owner, name)), true) = (repository_parts(repository), segments.len() >= 3)
-            else {
-                return Class::Rejected;
-            };
-            if segments[0].eq_ignore_ascii_case(owner) && segments[1].eq_ignore_ascii_case(name) {
-                Class::Raw
-            } else {
-                Class::Rejected
-            }
+        "raw.githubusercontent.com"
+            if segments.len() >= 3 && same_repository(segments[0], segments[1], repository) =>
+        {
+            Class::Raw
         }
         _ => Class::Rejected,
     }
+}
+
+fn classify_github(url: &Url, segments: &[&str], repository: &str) -> Class {
+    match segments {
+        ["user-attachments", "assets", id] if valid_asset_id(id) => Class::UserAttachment {
+            id: (*id).to_owned(),
+        },
+        ["user-attachments", "files", id, name]
+            if valid_numeric_id(id) && valid_file_name(name) =>
+        {
+            Class::UserFile
+        }
+        [owner, repo, "releases", "download", tag, file]
+            if same_repository(owner, repo, repository)
+                && bounded_segment(tag)
+                && bounded_segment(file) =>
+        {
+            Class::ReleaseDownload
+        }
+        [owner, repo, "blob", rest @ ..]
+            if same_repository(owner, repo, repository)
+                && rest.len() >= 2
+                && has_raw_true(url)
+                && rest.iter().all(|part| bounded_segment(part)) =>
+        {
+            Class::RepoFile
+        }
+        [owner, repo, "raw", rest @ ..]
+            if same_repository(owner, repo, repository)
+                && rest.len() >= 2
+                && rest.iter().all(|part| bounded_segment(part)) =>
+        {
+            Class::RepoFile
+        }
+        _ => Class::Rejected,
+    }
+}
+
+fn classify_release_asset(url: &Url, segments: &[&str], repository: &str) -> Class {
+    match segments {
+        ["repos", owner, repo, "releases", "assets", id]
+            if url.query().is_none()
+                && same_repository(owner, repo, repository)
+                && valid_numeric_id(id) =>
+        {
+            Class::ReleaseAsset
+        }
+        _ => Class::Rejected,
+    }
+}
+
+fn is_signed_cdn(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if !secure_https(&url, raw) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host != "objects.githubusercontent.com" && host != "release-assets.githubusercontent.com" {
+        return false;
+    }
+    let segments = path_segments(&url);
+    !segments.is_empty() && segments.iter().all(|part| *part != "." && *part != "..")
+}
+
+fn secure_https(url: &Url, raw: &str) -> bool {
+    !raw_path_has_dot_segment(raw)
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn path_segments(url: &Url) -> Vec<&str> {
+    url.path_segments()
+        .map(|parts| parts.filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn same_repository(owner: &str, name: &str, repository: &str) -> bool {
+    let Ok((expected_owner, expected_name)) = repository_parts(repository) else {
+        return false;
+    };
+    owner.eq_ignore_ascii_case(expected_owner) && name.eq_ignore_ascii_case(expected_name)
+}
+
+fn has_raw_true(url: &Url) -> bool {
+    url.query_pairs()
+        .any(|(key, value)| key.eq_ignore_ascii_case("raw") && value.eq_ignore_ascii_case("true"))
+}
+
+fn bounded_segment(part: &str) -> bool {
+    !part.is_empty() && part.len() <= 200
+}
+
+fn valid_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
 }
 
 fn raw_path_has_dot_segment(raw: &str) -> bool {
@@ -703,9 +919,9 @@ fn join_redirect(current: &str, location: &str) -> Result<String, ()> {
     Ok(next.to_string())
 }
 
-fn extract_images(text: &str) -> Vec<ImageRef> {
+fn extract_refs(text: &str, repository: &str) -> Vec<ImageRef> {
     let mut refs = Vec::new();
-    for_each_outside_fence(text, |chunk| push_refs(chunk, &mut refs));
+    for_each_outside_fence(text, |chunk| push_refs(chunk, repository, &mut refs));
     refs
 }
 
@@ -762,7 +978,7 @@ fn opening_fence(line: &str) -> Option<(u8, usize)> {
     Some((marker, len))
 }
 
-fn push_refs(chunk: &str, refs: &mut Vec<ImageRef>) {
+fn push_refs(chunk: &str, repository: &str, refs: &mut Vec<ImageRef>) {
     let bytes = chunk.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -797,6 +1013,16 @@ fn push_refs(chunk: &str, refs: &mut Vec<ImageRef>) {
             index = next;
             continue;
         }
+        if bytes[index] == b'['
+            && (index == 0 || (bytes[index - 1] != b'\\' && bytes[index - 1] != b'!'))
+            && let Some((alt, url, next)) = markdown_link(bytes, index)
+        {
+            if !matches!(classify(&url, repository), Class::Rejected) {
+                refs.push(ImageRef { alt, url });
+            }
+            index = next;
+            continue;
+        }
         index += utf8_len(bytes[index]);
     }
 }
@@ -820,7 +1046,17 @@ fn find_closing_ticks(bytes: &[u8], mut from: usize, ticks: usize) -> Option<usi
 }
 
 fn markdown_image(bytes: &[u8], start: usize) -> Option<(String, String, usize)> {
-    let mut index = start + 2;
+    if bytes.get(start) != Some(&b'!') {
+        return None;
+    }
+    markdown_link(bytes, start + 1)
+}
+
+fn markdown_link(bytes: &[u8], start: usize) -> Option<(String, String, usize)> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut index = start + 1;
     let alt_start = index;
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 1 < bytes.len() {
@@ -975,18 +1211,82 @@ fn urls_in(html: &str) -> Vec<String> {
     urls
 }
 
-fn media_of(bytes: &[u8]) -> Option<&'static str> {
+fn content_names(url: &str, alt: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(name) = file_name_of(url) {
+        names.push(name);
+    }
+    let alt = alt.trim();
+    if !alt.is_empty() {
+        names.push(alt.to_owned());
+    }
+    names
+}
+
+fn file_name_of(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    url.path_segments()?
+        .rfind(|part| !part.is_empty())
+        .map(str::to_owned)
+}
+
+fn media_of(bytes: &[u8], names: &[String]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("jpeg")
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         Some("webp")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("pdf")
     } else if is_svg(bytes) {
         Some("svg")
-    } else {
+    } else if is_rejected_binary(bytes) {
         None
+    } else {
+        let ext = names.iter().find_map(|name| text_extension(name))?;
+        if valid_text(bytes) { Some(ext) } else { None }
     }
+}
+
+fn is_rejected_binary(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+        || bytes.starts_with(&[0x1f, 0x8b])
+        || bytes.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || bytes.starts_with(b"Rar!\x1a\x07")
+        || bytes.starts_with(b"BZh")
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+}
+
+fn text_extension(name: &str) -> Option<&'static str> {
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "txt" => Some("txt"),
+        "log" => Some("log"),
+        "md" => Some("md"),
+        "json" => Some("json"),
+        "yaml" => Some("yaml"),
+        "yml" => Some("yml"),
+        "toml" => Some("toml"),
+        "csv" => Some("csv"),
+        "diff" => Some("diff"),
+        "patch" => Some("patch"),
+        _ => None,
+    }
+}
+
+fn valid_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
 fn is_svg(bytes: &[u8]) -> bool {
@@ -1142,27 +1442,36 @@ fn scan_tag_end(bytes: &[u8], mut index: usize) -> Option<(bool, usize)> {
 }
 
 fn filename(index: usize, alt: &str, media: &str) -> String {
-    format!("{index:02}-{}.{ext}", slug(alt), ext = extension(media))
+    let fallback = if matches!(media, "png" | "jpeg" | "webp" | "svg" | "") {
+        "image"
+    } else {
+        "file"
+    };
+    format!(
+        "{index:02}-{}.{ext}",
+        slug(alt, fallback),
+        ext = extension(media)
+    )
 }
 
-fn extension(media: &str) -> &'static str {
+fn extension(media: &str) -> &str {
     match media {
-        "png" => "png",
         "jpeg" => "jpg",
-        "webp" => "webp",
-        "svg" => "svg",
+        "png" | "webp" | "svg" | "pdf" | "txt" | "log" | "md" | "json" | "yaml" | "yml"
+        | "toml" | "csv" | "diff" | "patch" => media,
         _ => "bin",
     }
 }
 
 fn media_name(media: &str) -> &str {
     match media {
-        "png" | "jpeg" | "webp" | "svg" => media,
+        "png" | "jpeg" | "webp" | "svg" | "pdf" | "txt" | "log" | "md" | "json" | "yaml"
+        | "yml" | "toml" | "csv" | "diff" | "patch" => media,
         _ => "",
     }
 }
 
-fn slug(alt: &str) -> String {
+fn slug(alt: &str, fallback: &str) -> String {
     let mut out = String::new();
     let mut dash = false;
     for char in alt.chars() {
@@ -1179,7 +1488,7 @@ fn slug(alt: &str) -> String {
     }
     let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
-        "image".into()
+        fallback.into()
     } else {
         trimmed.to_owned()
     }
@@ -1334,10 +1643,12 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    type SeenRequest = (String, Option<String>, Option<String>);
+
     struct Scripted {
         html: Mutex<Result<String, HtmlError>>,
         hops: Mutex<Vec<ScriptHop>>,
-        seen: Mutex<Vec<(String, Option<String>)>>,
+        seen: Mutex<Vec<SeenRequest>>,
     }
 
     struct ScriptHop {
@@ -1352,11 +1663,17 @@ mod tests {
         async fn html(&self) -> Result<String, HtmlError> {
             self.html.lock().unwrap().clone()
         }
-        async fn hop(&self, url: &str, bearer: Option<&str>) -> Result<Hop, &'static str> {
-            self.seen
-                .lock()
-                .unwrap()
-                .push((url.to_owned(), bearer.map(str::to_owned)));
+        async fn hop(
+            &self,
+            url: &str,
+            bearer: Option<&str>,
+            accept: Option<&str>,
+        ) -> Result<Hop, &'static str> {
+            self.seen.lock().unwrap().push((
+                url.to_owned(),
+                bearer.map(str::to_owned),
+                accept.map(str::to_owned),
+            ));
             let mut hops = self.hops.lock().unwrap();
             let position = hops.iter().position(|hop| url.starts_with(&hop.url));
             let Some(position) = position else {
@@ -1414,7 +1731,7 @@ mod tests {
 ```
 <img alt=\"Maquette\" src='https://github.com/user-attachments/assets/abc-1'>
 <!-- ![hidden](https://user-images.githubusercontent.com/a/skip.png) -->";
-        let refs = extract_images(text);
+        let refs = extract_refs(text, "acme/app");
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].alt, "plan");
         assert_eq!(refs[1].alt, "Maquette");
@@ -1446,12 +1763,51 @@ mod tests {
             ),
             Class::Raw
         ));
+        assert!(matches!(
+            classify(
+                "https://github.com/acme/app/blob/main/notes.txt?raw=true",
+                repo
+            ),
+            Class::RepoFile
+        ));
+        assert!(matches!(
+            classify("https://github.com/acme/app/raw/main/dir/log.log", repo),
+            Class::RepoFile
+        ));
+        assert!(matches!(
+            classify(
+                "https://github.com/acme/app/releases/download/v1/notes.pdf",
+                repo
+            ),
+            Class::ReleaseDownload
+        ));
+        assert!(matches!(
+            classify(
+                "https://api.github.com/repos/acme/app/releases/assets/42",
+                repo
+            ),
+            Class::ReleaseAsset
+        ));
+        assert!(matches!(
+            classify(
+                "https://github.com/user-attachments/files/42/notes.txt",
+                repo
+            ),
+            Class::UserFile
+        ));
         for url in [
             "http://user-images.githubusercontent.com/a/b.png",
             "https://evil.example/a.png",
             "https://user:token@github.com/user-attachments/assets/abc",
             "https://github.com:8443/user-attachments/assets/abc",
             "https://github.com/acme/app/blob/main/a.png",
+            "https://github.com/other/app/releases/download/v1/a.pdf",
+            "https://api.github.com/repos/other/app/releases/assets/42",
+            "https://api.github.com/repos/acme/app/releases/assets/42?x=1",
+            "https://objects.githubusercontent.com/a/b",
+            "https://release-assets.githubusercontent.com/a/b",
+            "https://github.com/user-attachments/files/42",
+            "https://github.com/user-attachments/files/abc/a.txt",
             "https://user-images.githubusercontent.com/../secret",
             "https://user-images.githubusercontent.com/%2e%2e/secret",
             "https://raw.githubusercontent.com/other/app/main/a.png",
@@ -1464,33 +1820,62 @@ mod tests {
 
     #[test]
     fn validates_magic_bytes_and_rejects_unsafe_svg() {
-        assert_eq!(media_of(&png()), Some("png"));
-        assert_eq!(media_of(&[0xFF, 0xD8, 0xFF, 0x00]), Some("jpeg"));
+        assert_eq!(media_of(&png(), &[]), Some("png"));
+        assert_eq!(media_of(&[0xFF, 0xD8, 0xFF, 0x00], &[]), Some("jpeg"));
         let mut webp = b"RIFF".to_vec();
         webp.extend_from_slice(&[0, 0, 0, 0]);
         webp.extend_from_slice(b"WEBP");
-        assert_eq!(media_of(&webp), Some("webp"));
+        assert_eq!(media_of(&webp, &[]), Some("webp"));
         assert_eq!(
-            media_of(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            media_of(b"<svg xmlns='http://www.w3.org/2000/svg'/>", &[]),
             Some("svg")
         );
         assert_eq!(
-            media_of(b"<?xml version='1.0'?><svg><g></g></svg>"),
+            media_of(b"<?xml version='1.0'?><svg><g></g></svg>", &[]),
             Some("svg")
         );
         assert_eq!(
-            media_of(b"<svg><!DOCTYPE svg [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]></svg>"),
+            media_of(
+                b"<svg><!DOCTYPE svg [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]></svg>",
+                &[]
+            ),
             None
         );
         assert_eq!(
-            media_of(b"<svg><!ENTITY xxe SYSTEM 'file:///etc/passwd'></svg>"),
+            media_of(b"<svg><!ENTITY xxe SYSTEM 'file:///etc/passwd'></svg>", &[]),
             None
         );
-        assert_eq!(media_of(b"GIF89a"), None);
+        assert_eq!(media_of(b"GIF89a", &[]), None);
         assert_eq!(
-            media_of(br#"<svg><script>alert(1)</script></svg>"#),
+            media_of(br#"<svg><script>alert(1)</script></svg>"#, &[]),
             Some("svg")
         );
+        assert_eq!(media_of(b"%PDF-1.7\n", &[]), Some("pdf"));
+        assert_eq!(
+            media_of(b"%PDF-1.7\n", &[("notes.txt".into())]),
+            Some("pdf")
+        );
+        for (name, media) in [
+            ("notes.txt", "txt"),
+            ("run.log", "log"),
+            ("note.md", "md"),
+            ("data.json", "json"),
+            ("config.yaml", "yaml"),
+            ("config.yml", "yml"),
+            ("config.toml", "toml"),
+            ("rows.csv", "csv"),
+            ("change.diff", "diff"),
+            ("change.patch", "patch"),
+        ] {
+            assert_eq!(media_of(b"ok\n", &[name.into()]), Some(media), "{name}");
+        }
+        assert_eq!(media_of(b"ok\0\n", &["notes.txt".into()]), None);
+        assert_eq!(media_of(&[0xFF, 0xFE], &["notes.txt".into()]), None);
+        assert_eq!(media_of(b"\x7fELF", &["notes.txt".into()]), None);
+        assert_eq!(media_of(b"MZ\x90\x00", &["notes.txt".into()]), None);
+        assert_eq!(media_of(b"PK\x03\x04data", &["notes.txt".into()]), None);
+        assert_eq!(media_of(b"PK\x03\x04", &["notes.zip".into()]), None);
+        assert_eq!(media_of(b"plain\n", &["notes.bin".into()]), None);
     }
 
     #[tokio::test]
@@ -1613,8 +1998,8 @@ mod tests {
         assert_eq!(attachments[0].media, "svg");
         assert_eq!(attachments[1].reason, "redirect_rejected");
         let seen = transport.seen.lock().unwrap();
-        assert!(seen.iter().all(|(_, bearer)| bearer.is_none()));
-        assert!(seen.iter().all(|(url, _)| !url.contains(secret)));
+        assert!(seen.iter().all(|(_, bearer, _)| bearer.is_none()));
+        assert!(seen.iter().all(|(url, _, _)| !url.contains(secret)));
         assert!(
             seen[0]
                 .0
@@ -1635,7 +2020,7 @@ mod tests {
                 location: None,
                 body: png(),
                 content_length: if index == 2 {
-                    Some((MAX_IMAGE_BYTES as u64) + 1)
+                    Some((MAX_FILE_BYTES as u64) + 1)
                 } else {
                     Some(png().len() as u64)
                 },
@@ -1747,8 +2132,8 @@ mod tests {
         );
         let seen = transport.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
-        assert!(seen.iter().all(|(_, bearer)| bearer.is_none()));
-        assert!(seen.iter().all(|(url, _)| !url.contains(secret)));
+        assert!(seen.iter().all(|(_, bearer, _)| bearer.is_none()));
+        assert!(seen.iter().all(|(url, _, _)| !url.contains(secret)));
         assert!(seen[0].0.contains("jwt=review-a"));
         assert!(seen[2].0.contains("jwt=thread-c"));
         assert!(!seen[2].0.contains("jwt=review-a"));
@@ -1764,5 +2149,363 @@ mod tests {
                 .join(".meloetta/review-attachments/03-fil.svg")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn ignores_external_markdown_links_and_keeps_file_links() {
+        let text = "\
+[externe](https://evil.example/a.txt)
+`[code](https://github.com/user-attachments/files/9/skip.txt)`
+[notes](https://github.com/user-attachments/files/12/notes.txt)
+![plan](https://evil.example/a.png)";
+        let refs = extract_refs(text, "acme/app");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].alt, "notes");
+        assert!(refs[0].url.contains("/files/12/notes.txt"));
+        assert_eq!(refs[1].alt, "plan");
+    }
+
+    #[test]
+    fn parses_comment_pages_and_stops_when_the_report_cap_is_full() {
+        let page = serde_json::json!([
+            {"body": "  ", "body_html": "<p></p>"},
+            {
+                "body": "[journal](https://github.com/acme/app/raw/main/run.log)",
+                "body_html": "<p>https://private-user-images.githubusercontent.com/a/asset-9?jwt=1</p>"
+            }
+        ]);
+        let sources = sources_from_comments(page.as_array().unwrap());
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].html.as_deref().unwrap(),
+            "<p>https://private-user-images.githubusercontent.com/a/asset-9?jwt=1</p>"
+        );
+        assert!(should_fetch_comment_page(0, 0));
+        assert!(should_fetch_comment_page(2, 15));
+        assert!(!should_fetch_comment_page(3, 0));
+        assert!(!should_fetch_comment_page(0, 16));
+        assert!(!should_fetch_comment_page(1, MAX_REPORTED));
+    }
+
+    #[tokio::test]
+    async fn downloads_release_assets_and_repo_files_without_leaking_the_token() {
+        let secret = "super-secret-token";
+        let transport = script(vec![
+            ScriptHop {
+                url: "https://github.com/acme/app/releases/download/assets/notes.pdf".into(),
+                status: 302,
+                location: Some(
+                    "https://release-assets.githubusercontent.com/github-production-release-asset/notes.pdf?token=signed"
+                        .into(),
+                ),
+                body: Vec::new(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://release-assets.githubusercontent.com/".into(),
+                status: 200,
+                location: None,
+                body: b"%PDF-1.7\nnotes".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://api.github.com/repos/acme/app/releases/assets/42".into(),
+                status: 302,
+                location: Some(
+                    "https://objects.githubusercontent.com/github-production-release-asset/log.txt?token=signed"
+                        .into(),
+                ),
+                body: Vec::new(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://objects.githubusercontent.com/".into(),
+                status: 200,
+                location: None,
+                body: b"ligne\n".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://raw.githubusercontent.com/acme/app/main/dir/notes.txt".into(),
+                status: 200,
+                location: None,
+                body: b"bonjour\n".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://github.com/user-attachments/files/12/capture.png".into(),
+                status: 200,
+                location: None,
+                body: png(),
+                content_length: Some(png().len() as u64),
+            },
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let body = "\
+[pdf](https://github.com/acme/app/releases/download/assets/notes.pdf)
+[journal.txt](https://api.github.com/repos/acme/app/releases/assets/42)
+[notes](https://github.com/acme/app/blob/main/dir/notes.txt?raw=true)
+[capture](https://github.com/user-attachments/files/12/capture.png)
+[dehors](https://evil.example/secret.bin)";
+        let attachments = materialize_sources(
+            &[Source {
+                body: body.into(),
+                html: None,
+            }],
+            &issue_scope(dir.path(), secret),
+            &transport,
+            &|| false,
+        )
+        .await;
+        assert_eq!(attachments.len(), 4);
+        assert_eq!(attachments[0].status, "available");
+        assert_eq!(attachments[0].media, "pdf");
+        assert_eq!(attachments[0].path, ".meloetta/attachments/01-pdf.pdf");
+        assert_eq!(attachments[1].media, "txt");
+        assert_eq!(attachments[1].filename, "02-journal-txt.txt");
+        assert_eq!(attachments[2].media, "txt");
+        assert_eq!(attachments[2].path, ".meloetta/attachments/03-notes.txt");
+        assert_eq!(attachments[3].media, "png");
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[0].1.as_deref(), Some(secret));
+        assert_eq!(seen[0].2, None);
+        assert_eq!(seen[1].1, None);
+        assert!(!seen[1].0.contains(secret));
+        assert!(seen[1].0.contains("release-assets.githubusercontent.com"));
+        assert_eq!(seen[2].1.as_deref(), Some(secret));
+        assert_eq!(seen[2].2.as_deref(), Some("application/octet-stream"));
+        assert_eq!(seen[3].1, None);
+        assert!(seen[3].0.contains("objects.githubusercontent.com"));
+        assert!(!seen[3].0.contains(secret));
+        assert_eq!(
+            seen[4].0,
+            "https://raw.githubusercontent.com/acme/app/main/dir/notes.txt"
+        );
+        assert_eq!(seen[4].1.as_deref(), Some(secret));
+        assert_eq!(seen[5].1.as_deref(), Some(secret));
+        assert!(dir.path().join(&attachments[2].path).is_file());
+    }
+
+    #[tokio::test]
+    async fn shares_the_issue_budget_between_body_and_comments() {
+        let mut hops = Vec::new();
+        for index in 1..=8 {
+            hops.push(ScriptHop {
+                url: format!("https://user-images.githubusercontent.com/a/{index}.png"),
+                status: 200,
+                location: None,
+                body: png(),
+                content_length: Some(png().len() as u64),
+            });
+        }
+        hops.push(ScriptHop {
+            url: "https://user-images.githubusercontent.com/a/comment.png".into(),
+            status: 200,
+            location: None,
+            body: png(),
+            content_length: Some(png().len() as u64),
+        });
+        let transport = script(hops);
+        let dir = tempfile::tempdir().unwrap();
+        let body = (1..=8)
+            .map(|index| format!("![](https://user-images.githubusercontent.com/a/{index}.png)"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let comment = "![suite](https://user-images.githubusercontent.com/a/comment.png)";
+        let attachments = materialize_sources(
+            &[
+                Source { body, html: None },
+                Source {
+                    body: comment.into(),
+                    html: None,
+                },
+            ],
+            &issue_scope(dir.path(), "token"),
+            &transport,
+            &|| false,
+        )
+        .await;
+        assert_eq!(attachments.len(), 9);
+        assert_eq!(attachments[7].status, "available");
+        assert_eq!(attachments[8].reason, "limit");
+        assert_eq!(transport.seen.lock().unwrap().len(), 8);
+        assert_eq!(reference_count(comment, "acme/app"), 1);
+    }
+
+    #[tokio::test]
+    async fn stops_reporting_comment_files_after_sixteen_entries() {
+        let transport = script(vec![ScriptHop {
+            url: "https://user-images.githubusercontent.com/a/late.png".into(),
+            status: 200,
+            location: None,
+            body: png(),
+            content_length: Some(png().len() as u64),
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let body = (1..=16)
+            .map(|index| format!("![](https://evil.example/{index}.png)"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let attachments = materialize_sources(
+            &[
+                Source { body, html: None },
+                Source {
+                    body: "![tard](https://user-images.githubusercontent.com/a/late.png)".into(),
+                    html: None,
+                },
+            ],
+            &issue_scope(dir.path(), "token"),
+            &transport,
+            &|| false,
+        )
+        .await;
+        assert_eq!(attachments.len(), 16);
+        assert!(
+            attachments
+                .iter()
+                .all(|item| item.reason == "host_rejected")
+        );
+        assert!(transport.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn downloads_a_review_release_pdf_without_the_token_after_redirect() {
+        let secret = "super-secret-token";
+        let transport = script(vec![
+            ScriptHop {
+                url: "https://github.com/acme/app/releases/download/assets/revue.pdf".into(),
+                status: 302,
+                location: Some(
+                    "https://objects.githubusercontent.com/github-production-release-asset/revue.pdf?token=signed"
+                        .into(),
+                ),
+                body: Vec::new(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://objects.githubusercontent.com/".into(),
+                status: 200,
+                location: None,
+                body: b"%PDF-1.4\nreview".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://github.com/user-attachments/files/7/build.log".into(),
+                status: 200,
+                location: None,
+                body: b"ok\n".to_vec(),
+                content_length: None,
+            },
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut feedback = serde_json::json!({
+            "reviews": [{
+                "body": "[revue](https://github.com/acme/app/releases/download/assets/revue.pdf)",
+                "bodyHTML": "<p>secret</p>"
+            }],
+            "comments": [{
+                "body": "[journal](https://github.com/user-attachments/files/7/build.log)\n[hors](https://evil.example/a.bin)",
+                "bodyHTML": ""
+            }],
+            "threads": []
+        });
+        enrich_with(
+            &mut feedback,
+            "acme/app",
+            dir.path(),
+            secret,
+            &transport,
+            &|| false,
+        )
+        .await;
+        assert_eq!(feedback["reviews"][0]["attachments"][0]["media"], "pdf");
+        assert_eq!(
+            feedback["reviews"][0]["attachments"][0]["path"],
+            ".meloetta/review-attachments/01-revue.pdf"
+        );
+        assert_eq!(
+            feedback["comments"][0]["attachments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(feedback["comments"][0]["attachments"][0]["media"], "log");
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen[0].1.as_deref(), Some(secret));
+        assert_eq!(seen[1].1, None);
+        assert!(!seen[1].0.contains(secret));
+        assert_eq!(seen[2].1.as_deref(), Some(secret));
+        strip_body_html(&mut feedback);
+        assert!(feedback["reviews"][0].get("bodyHTML").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_binaries_and_accepts_text_extensions() {
+        let secret = "super-secret-token";
+        let transport = script(vec![
+            ScriptHop {
+                url: "https://raw.githubusercontent.com/acme/app/main/notes.txt".into(),
+                status: 200,
+                location: None,
+                body: "journal\n".into(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://raw.githubusercontent.com/acme/app/main/run.log".into(),
+                status: 200,
+                location: None,
+                body: b"ok\0".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://github.com/acme/app/releases/download/v1/tool".into(),
+                status: 302,
+                location: Some("https://release-assets.githubusercontent.com/a/tool".into()),
+                body: Vec::new(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://release-assets.githubusercontent.com/a/tool".into(),
+                status: 200,
+                location: None,
+                body: b"\x7fELF".to_vec(),
+                content_length: None,
+            },
+            ScriptHop {
+                url: "https://github.com/user-attachments/files/3/pack.zip".into(),
+                status: 200,
+                location: None,
+                body: b"PK\x03\x04data".to_vec(),
+                content_length: None,
+            },
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let body = "\
+[notes](https://github.com/acme/app/raw/main/notes.txt)
+[nul](https://github.com/acme/app/raw/main/run.log)
+[binaire](https://github.com/acme/app/releases/download/v1/tool)
+[archive](https://github.com/user-attachments/files/3/pack.zip)";
+        let attachments = materialize_sources(
+            &[Source {
+                body: body.into(),
+                html: None,
+            }],
+            &issue_scope(dir.path(), secret),
+            &transport,
+            &|| false,
+        )
+        .await;
+        assert_eq!(attachments[0].status, "available");
+        assert_eq!(attachments[0].media, "txt");
+        assert_eq!(attachments[1].reason, "invalid_format");
+        assert_eq!(attachments[2].reason, "invalid_format");
+        assert_eq!(attachments[3].reason, "invalid_format");
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen[0].1.as_deref(), Some(secret));
+        assert_eq!(seen[2].1.as_deref(), Some(secret));
+        assert_eq!(seen[3].1, None);
+        assert!(!seen[3].0.contains(secret));
     }
 }

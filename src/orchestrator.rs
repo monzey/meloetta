@@ -1436,7 +1436,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
     }
 
     fn attachment_note(attachments: &[Attachment]) -> String {
-        let mut note = String::from("\n\n## Images jointes\n");
+        let mut note = String::from("\n\n## Pièces jointes\n");
         for image in attachments {
             note.push_str("- ");
             if image.status == "available" {

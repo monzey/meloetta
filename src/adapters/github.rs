@@ -166,6 +166,16 @@ impl GitHub {
     }
 
     async fn get(&self, url: Url, allow_unsupported: bool) -> Result<Response, String> {
+        self.get_accept(url, allow_unsupported, "application/vnd.github+json")
+            .await
+    }
+
+    async fn get_accept(
+        &self,
+        url: Url,
+        allow_unsupported: bool,
+        accept: &str,
+    ) -> Result<Response, String> {
         if url.origin() != self.issues.origin()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -181,7 +191,7 @@ impl GitHub {
             .get(url)
             .bearer_auth(&self.token)
             .header("User-Agent", "meloetta")
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .send()
             .await
             .map_err(|_| "GitHub request failed")?;
@@ -200,6 +210,82 @@ impl GitHub {
             return Ok(response);
         }
         Err(format!("GitHub read failed with HTTP {status}"))
+    }
+
+    pub(crate) async fn attachment_comment_sources(
+        &self,
+        number: u64,
+        mut references: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<attachments::Source> {
+        let mut url = self.issue_url(number);
+        url.path_segments_mut()
+            .expect("HTTP base URL")
+            .push("comments");
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let mut next = Some(url);
+        let mut seen = HashSet::new();
+        let mut sources = Vec::new();
+        let mut pages = 0usize;
+        while let Some(url) = next {
+            if cancelled() || !attachments::should_fetch_comment_page(pages, references) {
+                break;
+            }
+            if !seen.insert(url.clone()) {
+                tracing::warn!(event = "attachment_unavailable", reason = "request_failed");
+                break;
+            }
+            let response = match self
+                .get_accept(url.clone(), false, "application/vnd.github.html+json")
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "attachment_unavailable",
+                        reason = "request_failed",
+                        error = %error
+                    );
+                    break;
+                }
+            };
+            pages += 1;
+            let followed = match next_link(&response, &url) {
+                Ok(followed) => followed,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "attachment_unavailable",
+                        reason = "request_failed",
+                        error = %error
+                    );
+                    break;
+                }
+            };
+            let page: Vec<Value> = match response.json().await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "attachment_unavailable",
+                        reason = "request_failed",
+                        error = %error
+                    );
+                    break;
+                }
+            };
+            let count = page.len();
+            for source in attachments::sources_from_comments(&page) {
+                if references >= attachments::MAX_REPORTED {
+                    break;
+                }
+                references += attachments::reference_count(&source.body, &self.repository);
+                sources.push(source);
+            }
+            next = if count < 100 { None } else { followed };
+            if pages >= attachments::MAX_COMMENT_PAGES && next.is_some() {
+                tracing::warn!(event = "attachment_unavailable", reason = "limit");
+            }
+        }
+        sources
     }
 
     fn issue_url(&self, number: u64) -> Url {
@@ -412,8 +498,17 @@ impl Tracker for GitHub {
         } else {
             attachments::HtmlPlan::Rest(self.issue_url(number))
         };
+        let body = ticket.description.clone().unwrap_or_default();
+        let references = attachments::reference_count(&body, &self.repository);
+        let mut sources = vec![attachments::Source { body, html: None }];
+        if attachments::should_fetch_comment_page(0, references) && !cancelled() {
+            sources.extend(
+                self.attachment_comment_sources(number, references, cancelled)
+                    .await,
+            );
+        }
         attachments::materialize_issue(
-            ticket.description.as_deref().unwrap_or(""),
+            &sources,
             &self.repository,
             workspace,
             &self.client,

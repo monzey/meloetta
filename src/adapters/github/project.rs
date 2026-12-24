@@ -667,8 +667,18 @@ impl Tracker for GitHubProject {
             }
             _ => super::attachments::HtmlPlan::None,
         };
+        let body = ticket.description.clone().unwrap_or_default();
+        let references = super::attachments::reference_count(&body, &self.config.repository);
+        let mut sources = vec![super::attachments::Source { body, html: None }];
+        if super::attachments::should_fetch_comment_page(0, references) && !cancelled() {
+            sources.extend(
+                self.rest
+                    .attachment_comment_sources(number, references, cancelled)
+                    .await,
+            );
+        }
         super::attachments::materialize_issue(
-            ticket.description.as_deref().unwrap_or(""),
+            &sources,
             &self.config.repository,
             workspace,
             &self.client,

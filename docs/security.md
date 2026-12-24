@@ -27,18 +27,27 @@ fichiers lus au démarrage des shells et des magasins d’identifiants
 accessibles aux agents. Les outils GitHub utilisent le jeton côté hôte dans
 le [périmètre du ticket](github-adapter-profile.md#outils-natifs).
 
-## Images jointes
+## Pièces jointes
 
-Lors de la préparation d’une tentative, Meloetta télécharge les images du corps
-de l’issue (`github` et `github_project`) dans `.meloetta/attachments/`.
-`github_review_feedback` fait de même pour les revues, commentaires et fils non
-résolus, dans `.meloetta/review-attachments/`. Le dossier `.meloetta/` est ajouté
-à `.git/info/exclude` : `git status` et `git add` ne le prennent pas. Les URL hors de la liste d’hôtes GitHub, les redirections vers un hôte non
-autorisé, les fichiers de plus de 5 Mio et les formats autres que PNG, JPEG,
-WebP ou SVG sain sont ignorés. Le jeton n’est pas envoyé vers une URL signée ni après une redirection.
-Une image indisponible n’empêche pas la tentative. Le prompt peut citer
+Lors de la préparation d’une tentative, Meloetta télécharge les pièces du corps
+et des commentaires de l’issue (`github` et `github_project`) dans
+`.meloetta/attachments/`. `github_review_feedback` fait de même pour les revues,
+commentaires et fils non résolus, dans `.meloetta/review-attachments/`. Le
+dossier `.meloetta/` est ajouté à `.git/info/exclude` : `git status` et `git add`
+ne le prennent pas. Les sources autorisées sont les assets et fichiers
+`user-attachments`, les releases et le contenu brut du même dépôt, ainsi que
+les hôtes d’images GitHub. `objects.githubusercontent.com` et
+`release-assets.githubusercontent.com` ne sont suivis qu’après redirection. Les
+URL hors de cette liste, les redirections vers un hôte non autorisé, les
+fichiers de plus de 5 Mio, les exécutables, les archives et les binaires
+inconnus sont ignorés. PNG, JPEG, WebP, SVG sain, PDF (`%PDF-`) et textes UTF-8
+sans octet nul (`.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`,
+`.csv`, `.diff`, `.patch`) sont acceptés. Le jeton reste côté hôte : il
+n’est pas envoyé vers une URL signée ni après une redirection. Une pièce
+indisponible n’empêche pas la tentative. Le prompt peut citer
 `issue.attachments`. Codex ajoute les fichiers PNG, JPEG et WebP disponibles en
-`localImage` au premier tour ; les SVG restent des fichiers à ouvrir.
+`localImage` au premier tour ; les SVG, PDF et textes restent des fichiers à
+ouvrir.
 
 ## Approbations, sandbox et demandes interactives
 

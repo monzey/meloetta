@@ -74,23 +74,49 @@ décodables. Meloetta ne distribue pas de liste partielle sur erreur de lecture.
 Un échec de réconciliation conserve les tentatives en cours et un échec du
 nettoyage initial est journalisé.
 
-## Images du ticket
+## Pièces jointes du ticket
 
-Le listage et le rafraîchissement ne téléchargent aucune image. À la préparation
-d’une tentative, le corps est parcouru hors blocs de code. Les images Markdown
-et HTML sont limitées à 8 téléchargements, 5 Mio et 10 s chacun, avec au plus
-3 redirections. Les hôtes acceptés sont `github.com/user-attachments/assets/…`,
+Le listage et le rafraîchissement ne téléchargent aucun fichier. À la préparation
+d’une tentative, le corps puis les commentaires d’issue sont parcourus hors
+blocs de code. Les images Markdown et HTML, ainsi que les liens Markdown vers
+une source autorisée, sont limités à 8 téléchargements et 16 entrées pour
+l’ensemble corps + commentaires, 5 Mio et 10 s chacun, avec au plus
+3 redirections. Un lien Markdown hors liste n’est pas compté.
+
+Les hôtes initiaux acceptés sont `github.com/user-attachments/assets/…`,
+`github.com/user-attachments/files/<id>/<nom>`,
+`github.com/<owner>/<repo>/releases/download/<tag>/<fichier>`,
+`api.github.com/repos/<owner>/<repo>/releases/assets/<id>` numérique,
+`github.com/<owner>/<repo>/blob/<ref>/<chemin>?raw=true`,
+`github.com/<owner>/<repo>/raw/<ref>/<chemin>`,
 `user-images.githubusercontent.com`, `private-user-images.githubusercontent.com`
-et `raw.githubusercontent.com` pour ce seul dépôt. Pour un asset privé, une
-lecture `Accept: application/vnd.github.html+json` fournit l’URL signée
-`private-user-images.githubusercontent.com`. Cette lecture n’est pas suivie si
-elle redirige. Le jeton n’accompagne ni cette URL signée, ni un saut après
-redirection. PNG, JPEG et WebP sont reconnus par leur signature. Un SVG doit
+et `raw.githubusercontent.com` pour ce seul dépôt. Les liens `blob?raw=true` et
+`/raw/` sont ramenés à `raw.githubusercontent.com` du même dépôt avant l’échange.
+`objects.githubusercontent.com` et `release-assets.githubusercontent.com` ne sont
+acceptés qu’en cible de redirection.
+
+Pour un asset privé `user-attachments/assets`, une lecture
+`Accept: application/vnd.github.html+json` du corps, ou le `body_html` du
+commentaire, fournit l’URL signée `private-user-images.githubusercontent.com`.
+Cette lecture n’est pas suivie si elle redirige. L’asset d’API est demandé avec
+`Accept: application/octet-stream`. Le jeton accompagne le premier saut vers le
+contenu brut du dépôt, l’URL de release, l’URL d’asset d’API et
+`user-attachments/files`. Il n’accompagne ni une URL signée, ni un saut après
+redirection. Les commentaires sont lus par
+`GET /repos/{owner}/{repo}/issues/{number}/comments?per_page=100`, au plus trois
+pages. Si le corps contient déjà 16 références, ils ne sont pas demandés. Un
+échec de cette lecture laisse le corps disponible.
+
+PNG, JPEG, WebP et PDF (`%PDF-`) sont reconnus par leur signature. Un SVG doit
 être un document bien formé de racine `svg`, sans `<!DOCTYPE>` ni `<!ENTITY>`.
-Les fichiers vont dans `.meloetta/attachments/`. Les échecs restent visibles
-dans `issue.attachments` et la tentative continue. Le même traitement, dans
-`.meloetta/review-attachments/`, s’applique au retour de
-`github_review_feedback` ; le champ `bodyHTML` n’est pas renvoyé à l’agent.
+Un `.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.diff` ou
+`.patch` est accepté s’il est de l’UTF-8 sans octet nul. L’extension vient du
+nom d’URL, sinon du libellé du lien. Les exécutables, archives et binaires
+inconnus sont refusés. Les fichiers vont dans `.meloetta/attachments/`. Les
+échecs restent visibles dans `issue.attachments` et la tentative continue. Le
+même traitement d’hôtes et de formats, dans `.meloetta/review-attachments/`,
+s’applique au retour de `github_review_feedback` ; le champ `bodyHTML` n’est pas
+renvoyé à l’agent.
 
 ## Diagnostics de configuration et de lecture
 

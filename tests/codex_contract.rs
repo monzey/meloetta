@@ -898,6 +898,8 @@ async fn first_turn_receives_raster_issue_images_and_keeps_svg_as_files() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("01-plan.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
     std::fs::write(folder.join("02-icon.svg"), b"<svg/>").unwrap();
+    std::fs::write(folder.join("04-notes.pdf"), b"%PDF-1.7\n").unwrap();
+    std::fs::write(folder.join("05-journal.txt"), b"journal\n").unwrap();
     let logs = tempfile::tempdir().unwrap();
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -950,6 +952,22 @@ async fn first_turn_receives_raster_issue_images_and_keeps_svg_as_files() {
                         filename: "secret.png".into(),
                         status: "available".into(),
                         media: "png".into(),
+                        reason: String::new(),
+                    },
+                    meloetta::tracker::Attachment {
+                        path: ".meloetta/attachments/04-notes.pdf".into(),
+                        alt: "notes".into(),
+                        filename: "04-notes.pdf".into(),
+                        status: "available".into(),
+                        media: "pdf".into(),
+                        reason: String::new(),
+                    },
+                    meloetta::tracker::Attachment {
+                        path: ".meloetta/attachments/05-journal.txt".into(),
+                        alt: "journal".into(),
+                        filename: "05-journal.txt".into(),
+                        status: "available".into(),
+                        media: "txt".into(),
                         reason: String::new(),
                     },
                 ],

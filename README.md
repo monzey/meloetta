@@ -23,7 +23,7 @@ Meloetta surveille vos dépôts GitHub, prépare automatiquement une copie de tr
 - **Pilotage GitHub natif** — Routing par labels GitHub Issues ou colonnes Kanban [GitHub Projects v2](docs/operations.md#utiliser-github-projects-v2-comme-tracker), gestion des [dépendances d’issues](docs/operations.md#dépendances-dissues-github) et support [multi-workflows](docs/operations.md#charger-plusieurs-workflows).
 - **Multi-agents** — Compatible avec **Codex** (par défaut), [**Claude Code CLI**](docs/cli-agents.md#utiliser-claude-code-cli), [**Google Antigravity CLI**](docs/cli-agents.md#utiliser-google-antigravity-cli) et [**Grok CLI**](docs/cli-agents.md#utiliser-grok-cli), avec [bascule automatique après quota](docs/cli-agents.md#reprendre-un-ticket-après-épuisement-dun-quota).
 - **Résilient en continu** — Workspaces isolés avec [hooks de cycle de vie](docs/operations.md#configurer-les-hooks-du-cycle-de-vie-des-workspaces), [reprise après redémarrage](docs/operations.md#reprendre-après-un-redémarrage), [plafond d’échecs](docs/operations.md#plafond-déchecs-consécutifs) et [arrêt progressif](docs/operations.md#arrêt-progressif-avant-maintenance).
-- **Images des tickets** — Les captures PNG, JPEG, WebP et SVG collées dans l’issue ou une revue sont téléchargées dans la copie, ignorées par Git, et exposées aux agents. Codex reçoit en plus les images matricielles au premier tour.
+- **Pièces jointes des tickets** — Les images, PDF et fichiers texte cités dans l’issue, ses commentaires ou une revue sont téléchargés dans la copie, ignorés par Git, et exposés aux agents. Les assets de release et les liens bruts du dépôt sont acceptés. Codex reçoit en plus les images matricielles au premier tour.
 - **Observabilité & distribution** — [Tableau de bord local](docs/dashboard.md), [notifications `ntfy`](docs/operations.md#recevoir-des-notifications-via-ntfy), binaire statique Linux (`x86_64` / `aarch64`) et flake **NixOS / Home Manager**.
 
 ### Navigation rapide
@@ -103,7 +103,7 @@ répertoire courant. Les deux acceptent `~` et `$VAR`.
 | [Agents pris en charge](docs/cli-agents.md) | Configuration et permissions headless de Google Antigravity, Grok, Claude Code et bascule après épuisement de quota. |
 | [Publication et revue sur GitHub](docs/github-publish.md) | Publication de PR, forks, règles de branches, suivi de CI, revue automatique et signalement des blocages. |
 | [Tableau de bord local et API HTTP](docs/dashboard.md) | Interface Pulse Terminal, endpoints locaux (`refresh`, `retry`, `drain`), build du dashboard et dépannage des statuts courants. |
-| [Posture de confiance et de sécurité](docs/security.md) | Espaces de travail, secrets, images jointes, matrice d’approbations/sandbox, configuration Codex, durcissement et compatibilité Symphony. |
+| [Posture de confiance et de sécurité](docs/security.md) | Espaces de travail, secrets, pièces jointes, matrice d’approbations/sandbox, configuration Codex, durcissement et compatibilité Symphony. |
 | [Adaptateur GitHub Issues](docs/github-adapter-profile.md) | Routage, quotas, diagnostics et outils natifs GitHub Issues. |
 | [Adaptateur GitHub Projects v2](docs/github-project-adapter-profile.md) | Colonnes `Status`, priorités, remise en revue et blocage par colonne. |
 | [Publier une version](docs/releasing.md) | Workflow de release Linux et mise à jour automatique dans Bonsly. |
