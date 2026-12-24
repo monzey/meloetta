@@ -80,7 +80,7 @@ Le listage et le rafraîchissement ne téléchargent aucun fichier. À la prépa
 d’une tentative, le corps puis les commentaires d’issue sont parcourus hors
 blocs de code. Les images Markdown et HTML, ainsi que les liens Markdown vers
 une source autorisée, sont limités à 8 téléchargements et 16 entrées pour
-l’ensemble corps + commentaires, 5 Mio et 10 s chacun, avec au plus
+l’ensemble corps + commentaires + artifacts, 5 Mio et 10 s chacun, avec au plus
 3 redirections. Un lien Markdown hors liste n’est pas compté.
 
 Les hôtes initiaux acceptés sont `github.com/user-attachments/assets/…`,
@@ -107,9 +107,23 @@ redirection. Les commentaires sont lus par
 pages. Si le corps contient déjà 16 références, ils ne sont pas demandés. Un
 échec de cette lecture laisse le corps disponible.
 
+Si le budget le permet, Meloetta lit ensuite une seule page via
+`GET /repos/{owner}/{repo}/issues/{number}/artifacts?per_page=N` avec le jeton
+de lecture (`Issues: Read`). N est le minimum des deux quotas restants.
+La réponse est un tableau JSON sans pagination par `Link`, limité à N × 5 Mio
+plus 1 Mio pour les métadonnées, avec un délai de 10 s et sans redirection.
+Une erreur (dont 404, 501, quota ou réponse invalide) est journalisée sans
+perdre les pièces déjà lues.
+
+Le champ `body` de chaque artifact accepté fournit le contenu du fichier.
+`embedded_html` donne un fichier `.html`, `generic` un `.txt` et `plan` un `.md`.
+Pour ces deux derniers, un suffixe explicite `.txt` ou `.md` est prioritaire.
+Le nom est assaini et indexé dans `issue.attachments`. Les types `link` et
+inconnus sont ignorés. Le HTML reste du texte sans rendu ni exécution.
+
 PNG, JPEG, WebP et PDF (`%PDF-`) sont reconnus par leur signature. Un SVG doit
 être un document bien formé de racine `svg`, sans `<!DOCTYPE>` ni `<!ENTITY>`.
-Un `.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.diff` ou
+Un `.html`, `.htm`, `.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.diff` ou
 `.patch` est accepté s’il est de l’UTF-8 sans octet nul. L’extension vient du
 nom d’URL, sinon du libellé du lien. Les exécutables, archives et binaires
 inconnus sont refusés. Les fichiers vont dans `.meloetta/attachments/`. Les

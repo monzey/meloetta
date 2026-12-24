@@ -498,21 +498,11 @@ impl Tracker for GitHub {
         } else {
             attachments::HtmlPlan::Rest(self.issue_url(number))
         };
-        let body = ticket.description.clone().unwrap_or_default();
-        let references = attachments::reference_count(&body, &self.repository);
-        let mut sources = vec![attachments::Source { body, html: None }];
-        if attachments::should_fetch_comment_page(0, references) && !cancelled() {
-            sources.extend(
-                self.attachment_comment_sources(number, references, cancelled)
-                    .await,
-            );
-        }
         attachments::materialize_issue(
-            &sources,
-            &self.repository,
+            self,
+            number,
+            ticket.description.as_deref().unwrap_or_default(),
             workspace,
-            &self.client,
-            &self.token,
             &plan,
             cancelled,
         )

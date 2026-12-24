@@ -66,6 +66,9 @@ La pagination du tableau et le rafraîchissement d’un item ne demandent pas
 requête GraphQL distincte lit `repository.issue.bodyHTML` afin de résoudre les
 assets privés du corps. Les commentaires d’issue sont lus par la même API REST
 que le profil GitHub, au plus trois pages, et partagent le plafond du corps.
+Le même client REST lit ensuite les artifacts de l’issue du dépôt configuré
+(`embedded_html`, `generic`, `plan`) dans le budget restant. Les fichiers
+`.html` et `.htm` sont lus comme du texte.
 Les plafonds, la liste d’hôtes, les releases, les liens bruts, les fichiers
 `user-attachments`, la validation des images, PDF et textes, l’exclusion Git et
 l’exposition aux agents sont ceux du

@@ -413,3 +413,69 @@ async fn graphql_rate_limit_and_pagination_loop_fail_atomically() {
         "GitHub rate limit still active"
     );
 }
+
+#[tokio::test]
+async fn both_trackers_read_issue_artifacts_only_during_preparation() {
+    use meloetta::adapters::github::GitHub;
+    for project in [false, true] {
+        for (status, body) in [
+            (
+                "200 OK",
+                r##"[{"type":"embedded_html","name":"../demo","body":"<script>test</script>"},{"type":"generic","name":"demo","body":"text"},{"type":"plan","name":"demo","body":"# Plan"},{"type":"link","url":"https://example.org"}]"##,
+            ),
+            ("404 Not Found", "[]"),
+            ("501 Not Implemented", "[]"),
+            ("429 Too Many Requests", "[]"),
+            ("500 Internal Server Error", "[]"),
+            ("200 OK", "{}"),
+        ] {
+            let (api, requests) = super::fixture(vec![
+                super::response("200 OK", "", "[]"),
+                super::response(status, "", body),
+            ])
+            .await;
+            let ticket = Ticket {
+                native_ref: Some(json!({"number":42})),
+                description: Some("![blocked](https://evil.example/x.png)".into()),
+                ..Ticket::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let files = if project {
+                GitHubProject::with_api(&api, provider(None), "tok".into())
+                    .unwrap()
+                    .materialize_attachments(&ticket, dir.path(), &|| false)
+                    .await
+            } else {
+                GitHub::with_api(&api, "monzey/rotom", "tok".into())
+                    .unwrap()
+                    .materialize_attachments(&ticket, dir.path(), &|| false)
+                    .await
+            };
+            let requests = requests.await.unwrap();
+            assert!(
+                requests[1].starts_with("GET /repos/monzey/rotom/issues/42/artifacts?per_page=8 ")
+            );
+            assert!(
+                requests[1]
+                    .to_lowercase()
+                    .contains("authorization: bearer tok")
+            );
+            assert_eq!(files[0].reason, "host_rejected");
+            if body.starts_with("[{") {
+                assert_eq!(files.len(), 4);
+                for (file, expected) in
+                    files[1..]
+                        .iter()
+                        .zip(["<script>test</script>", "text", "# Plan"])
+                {
+                    assert_eq!(
+                        std::fs::read_to_string(dir.path().join(&file.path)).unwrap(),
+                        expected
+                    );
+                }
+            } else {
+                assert_eq!(files.len(), 1);
+            }
+        }
+    }
+}
