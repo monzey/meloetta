@@ -94,11 +94,11 @@ export function AttemptStatus(props) {
 
 export function ResumeStatus(props) {
   return (
-    <Show when={props.row.resume_reason}>
+    <Show when={props.row.resume_reason || props.row.quota_retry_at}>
       <div class="status-block">
         <p class="status-row metadata">
           <Show when={props.row.resumed_from}><AgentBadge kind={props.row.resumed_from} /></Show>
-          <span>{reason(props.row.resume_reason)}</span>
+          <span>{reason(props.row.resume_reason ?? 'agent_quota_exhausted')}</span>
         </p>
         <Show when={props.row.quota_retry_at}>
           <p class="metadata">
@@ -134,20 +134,13 @@ export function ResultStatus(props) {
     const event = () => props.result.event;
     const ci = () => props.ci?.status;
     const showCi = () => ['review_ready', 'completed', 'ci_waiting', 'published'].includes(event());
-    const badge = () => {
-      if (showCi() && (ci() === 'failed' || ci() === 'pending')) {
-        return <Badge tone={statusTones[ci()]}>{ciLabels[ci()]}</Badge>;
-      }
-      return (
-        <Badge tone={resultTones[event()]}>
-          {resultBadgeLabel(event())}{showCi() && ci() === 'success' ? ' · CI OK' : ''}
-        </Badge>
-      );
-    };
+    if (showCi() && (ci() === 'failed' || ci() === 'pending')) {
+      return <Badge tone={statusTones[ci()]}>{ciLabels[ci()]}</Badge>;
+    }
     return (
-      <Show when={showCi() && props.ci?.run_url} fallback={badge()}>
-        {(url) => <a href={url()}>{badge()}</a>}
-      </Show>
+      <Badge tone={resultTones[event()]}>
+        {resultBadgeLabel(event())}{showCi() && ci() === 'success' ? ' · CI OK' : ''}
+      </Badge>
     );
   }
   return (
@@ -216,5 +209,31 @@ export function CurrentActivity(props) {
         </div>
       )}
     </Show>
+  );
+}
+
+export function QueueStatus(props) {
+  const row = () => props.row;
+  const agent = () => row().agent_kind ?? row().last_attempt?.agent_kind;
+  const phase = () => phases[row().phase] ?? phases.running;
+  const remaining = () => (Date.parse(row().due_at) - props.now) / 1000;
+  return (
+    <span class="issue-badges">
+      <Show when={agent()}>
+        <AgentBadge kind={agent()} />
+      </Show>
+      <Show when={row().bucket === 'running'}>
+        <Badge tone={phase().tone}>{phase().label}</Badge>
+      </Show>
+      <Show when={row().bucket === 'retrying'}>
+        <Badge tone="warning">
+          RELANCE ·{' '}
+          <span title={exactDuration(remaining())}>{remaining() > 0 ? countdown(remaining()) : 'maintenant'}</span>
+        </Badge>
+      </Show>
+      <Show when={!['running', 'retrying'].includes(row().bucket) && row().last_result}>
+        <ResultStatus compact result={row().last_result} ci={row().review?.ci} />
+      </Show>
+    </span>
   );
 }

@@ -109,16 +109,17 @@ test('renders ticket titles across all sections and live current_activity on act
     })));
 
     assert.match(html, /GH-40.*Afficher le fil d’activité en direct/s);
-    assert.match(html, /role="group"[^>]*>.*\$ cargo test --locked/s);
+    assert.match(html, /class="cmd-text">\$ cargo test --locked/);
     assert.match(html, /data-agent="codex">Codex<.*1 tour/s);
-    assert.match(html, /<time\b[^>]*datetime="2026-12-10T12:00:00Z" title="[^"]+">à l’instant<\/time>/);
+    assert.match(html, /class="issue-right-meta".*13s/s);
     assert.match(html, /data-tone="accent">REMISE EN REVUE</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
     assert.match(html, /GH-43.*data-tone="accent">COPIE REMISE/s);
     assert.match(html, /GH-44.*data-tone="success">PR PRÊTE · CI OK/s);
     assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /href="https:\/\/github\.com\/monzey\/meloetta\/actions\/runs\/42".*data-tone="failure">CI ÉCHEC<.*Grok · .*1m 5s/s);
-    assert.match(html, /aria-expanded="true".*Détails/s);
+    assert.match(html, /GH-42.*Grok.*data-tone="failure">CI ÉCHEC<.*1m 05s/s);
+    assert.doesNotMatch(html, /href="https:\/\/github.com\/monzey\/meloetta\/actions\/runs\/42"/);
+    assert.match(html, /data-selected="true".*GH-40/s);
   });
 });
 
@@ -333,7 +334,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
 
     // Retryable states: permanent failure, scheduled retry, local handoff
     const failedHtml = renderDetail({ ...baseDetail, retryable: true });
-    assert.match(failedHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+    assert.match(failedHtml, /<button[^>]*class="btn retry-button btn-danger-ghost"[^>]*>Relancer<\/button>/);
 
     const retryingHtml = renderDetail({
       ...baseDetail,
@@ -341,7 +342,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
       last_result: { event: 'retryable_failure', at, reason: 'agent_turn_failed' },
       retry: { attempt: 2, due_at: '2026-12-11T14:05:00Z', delay_ms: 300000, reason: 'agent_turn_failed', agent_kind: 'codex' },
     });
-    assert.match(retryingHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+    assert.match(retryingHtml, /<button[^>]*class="btn retry-button btn-danger-ghost"[^>]*>Relancer<\/button>/);
 
     const localHandoffHtml = renderDetail({
       ...baseDetail,
@@ -349,7 +350,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
       last_event: { event: 'local_handoff', at, reason: null },
       last_result: { event: 'local_handoff', at, reason: null },
     });
-    assert.match(localHandoffHtml, /<button[^>]*class="retry-button"[^>]*>Relancer<\/button>/);
+    assert.match(localHandoffHtml, /<button[^>]*class="btn retry-button btn-danger-ghost"[^>]*>Relancer<\/button>/);
 
     // Non-retryable states: running, review_ready, published, withdrawn
     const runningHtml = renderDetail({
@@ -366,7 +367,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
         phase: 'running',
       },
     });
-    assert.doesNotMatch(runningHtml, /class="retry-button"/);
+    assert.doesNotMatch(runningHtml, /class="btn retry-button btn-danger-ghost"/);
 
     for (const event of ['review_ready', 'published', 'withdrawn']) {
       const nonRetryable = {
@@ -376,7 +377,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
         last_result: { event, at, reason: null },
       };
       assert.equal(isRetryable(nonRetryable), false);
-      assert.doesNotMatch(renderDetail(nonRetryable), /class="retry-button"/);
+      assert.doesNotMatch(renderDetail(nonRetryable), /class="btn retry-button btn-danger-ghost"/);
     }
 
     // Feedback states: submitting, success (kept visible even after transitioning to running), error
@@ -384,7 +385,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
       { ...baseDetail, retryable: true },
       { identifier: 'GH-69', status: 'submitting', message: 'Relance en cours…' },
     );
-    assert.match(submittingHtml, /<button[^>]*class="retry-button"[^>]*disabled[^>]*aria-busy="true"[^>]*>Relance en cours…<\/button>/);
+    assert.match(submittingHtml, /<button[^>]*class="btn retry-button btn-danger-ghost"[^>]*disabled[^>]*aria-busy="true"[^>]*>Relance en cours…<\/button>/);
     assert.match(submittingHtml, /class="retry-feedback"[^>]*data-tone="info"[^>]*role="status"[^>]*>Relance en cours…</);
 
     const successWhileRunningHtml = renderDetail(
@@ -404,7 +405,7 @@ test('shows the Relancer button only for retryable states and renders clear feed
       },
       { identifier: 'GH-69', status: 'success', message: 'Relance demandée. Vérification au prochain cycle.' },
     );
-    assert.doesNotMatch(successWhileRunningHtml, /class="retry-button"/);
+    assert.doesNotMatch(successWhileRunningHtml, /class="btn retry-button btn-danger-ghost"/);
     assert.match(successWhileRunningHtml, /class="retry-feedback"[^>]*data-tone="success"[^>]*role="status"[^>]*>Relance demandée\. Vérification au prochain cycle\.</);
 
     const errorHtml = renderDetail(

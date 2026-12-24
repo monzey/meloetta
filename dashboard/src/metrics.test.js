@@ -149,14 +149,14 @@ async function assertAgentMetrics(kind, label) {
       live: true,
     })).replaceAll(/<!--.*?-->/g, '');
     assert.match(html, new RegExp(`Agents.*${label}.*aria-label="Compteurs ${label}".*>107<.*>100<.*>7<.*>5s<`, 's'));
-    assert.match(html, /Synthèse des tickets.*Actives<\/dt><dd>1.*Relances<\/dt><dd>1.*PR prêtes<\/dt><dd>1.*Échecs<\/dt><dd>2/s);
-    assert.match(html, new RegExp(`Tentatives actives.*GH-43.*EN COURS.*${label}.*1 tour`, 's'));
+    assert.match(html, /Synthèse des tickets.*Actives.*kpi-value">1.*Relances.*kpi-value">1.*PR prêtes.*kpi-value">1.*Échecs.*kpi-value">2/s);
+    assert.match(html, new RegExp(`En cours d’exécution.*GH-43.*${label}.*EN COURS.*1 tour`, "s"));
     assert.match(html, /title="59 s">T-00:59/);
     assert.match(html, /Antigravity.*Quota épuisé/s);
     assert.match(html, new RegExp(`Relances.*GH-44.*${label}.*Délai de la tentative ${label} dépassé`, 's'));
     assert.ok(html.includes(`Authentification ${label} requise`));
     assert.ok(html.includes(`Action refusée par ${label}`));
-    assert.match(html, /Activité de l’agent/);
+    assert.match(html, /class="telemetry-drawer".*hidden.*Workspaces isolés/s);
   } finally {
     await server.close();
   }

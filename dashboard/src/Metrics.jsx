@@ -158,3 +158,44 @@ export default function Metrics(props) {
     </Show>
   );
 }
+
+export function TelemetryCard(props) {
+  const kinds = createMemo(() => [
+    ...new Set([...Object.keys(props.snapshot.metrics_by_agent ?? {}), ...(props.snapshot.workflow?.agents ?? [])]),
+  ]);
+  const total = () => props.snapshot.agent_totals;
+  const elapsed = () => (props.live ? Math.max(0, props.now - Date.parse(props.snapshot.generated_at)) / 1000 : 0);
+  return (
+    <button
+      type="button"
+      class="kpi-card kpi-telemetry"
+      aria-expanded={props.open}
+      aria-controls="telemetry"
+      onClick={props.toggle}
+    >
+      <span class="telemetry-head">
+        <span class="kpi-label">⚙ Agents &amp; Tokens</span>
+        <span class="telemetry-trigger-label">
+          Système <i>⌄</i>
+        </span>
+      </span>
+      <span class="kpi-value-row">
+        <strong title={exactTokens(total().total_tokens)}>{tokens(total().total_tokens)}</strong>
+        <span class="kpi-sub">
+          {duration(total().seconds_running + elapsed() * props.snapshot.running.length)} · {kinds().length} agents
+        </span>
+      </span>
+      <span class="telemetry-bar">
+        <For each={kinds()}>
+          {(kind) => (
+            <span
+              class="telemetry-seg"
+              data-agent={kind}
+              style={{ flex: props.snapshot.metrics_by_agent?.[kind]?.total_tokens ?? 0 }}
+            />
+          )}
+        </For>
+      </span>
+    </button>
+  );
+}

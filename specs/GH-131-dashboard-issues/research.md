@@ -1,0 +1,1 @@
+Conserver reconcile et les requêtes annulables de App.jsx afin de suivre le flux sans recréer la connexion par filtre. Reprendre le CSS local du prototype avec isolation du Hub pour éviter une seconde application et des données simulées.

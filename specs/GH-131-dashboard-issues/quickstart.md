@@ -1,0 +1,1 @@
+Depuis devenv, installer avec npm --prefix dashboard ci puis exécuter npm --prefix dashboard test et npm --prefix dashboard run build. Sur un workflow avec relance, vérifier le détail côte à côte puis en plein écran à 390 px, Échap et expiration sans POST. Vérifier la répartition des tokens via Système.
