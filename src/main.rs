@@ -163,6 +163,13 @@ impl Agent for WorkflowAgents {
         }
     }
 
+    async fn pull_closed(&self, url: &str) -> Result<bool, String> {
+        match &self.publisher {
+            Some(publisher) => publisher.pull_closed(url).await,
+            None => Ok(false),
+        }
+    }
+
     async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
         match &self.publisher {
             Some(publisher) => publisher.ready_reviews().await,

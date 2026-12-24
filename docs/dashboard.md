@@ -17,8 +17,15 @@ configuré, l’orchestrateur fonctionne sans serveur. Si l’ouverture du port
 La file Pulse Terminal réunit les tickets par priorité opérationnelle. Les
 tentatives actives précèdent les relances, les échecs et les PR prêtes. Chaque
 ticket apparaît une seule fois, même si sa dernière tentative a échoué.
-**Toutes** inclut les autres résultats. Dans chaque groupe de résultats, les
-plus récents apparaissent en premier.
+**Toutes** rassemble ces quatre groupes. Les résultats les plus récents
+apparaissent en premier dans chaque groupe.
+
+À la reprise et à chaque cycle de poll, Meloetta retire un résultat récent
+dès que le tracker confirme un état de `terminal_states` ou que GitHub
+confirme la fermeture ou la fusion de la PR associée. Si une lecture échoue
+et qu’aucune clôture n’est confirmée, la ligne reste visible jusqu’au prochain
+contrôle. Le hub et **PR prêtes** tiennent compte de ces retraits. Les cumuls
+de durée et de tokens par agent et modèle restent inchangés.
 
 - Clique sur un indicateur pour filtrer la file, puis à nouveau pour revenir à
   **Toutes**. La recherche par identifiant, titre, agent ou raison et les

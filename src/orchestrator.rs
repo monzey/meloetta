@@ -303,6 +303,7 @@ pub struct Orchestrator<T, A> {
     metrics: SessionMetrics,
     dashboard: Dashboard,
     observability: observability::Store,
+    results_need_check: bool,
     pending: HashMap<String, Retry>,
     next_review_scan: Instant,
     quota: HashMap<AgentKind, Cooldown>,
@@ -343,6 +344,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
             metrics: SessionMetrics::default(),
             dashboard: Dashboard::projection(),
             observability,
+            results_need_check: false,
             pending: HashMap::new(),
             next_review_scan: Instant::now(),
             quota: HashMap::new(),
@@ -517,14 +519,14 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
     fn publish_dashboard(&mut self) {
         self.note_dashboard_context();
         let tracker = &self.workflow.settings.tracker;
+        self.dashboard.retain_recent_and_live(|id| {
+            self.pending.contains_key(id)
+                || self
+                    .running
+                    .values()
+                    .any(|run| run.ticket.id == id && tracker.matches_scope(&run.scope))
+        });
         if !self.dashboard.has_subscribers() {
-            self.dashboard.retain_headless(|id| {
-                self.pending.contains_key(id)
-                    || self
-                        .running
-                        .values()
-                        .any(|run| run.ticket.id == id && tracker.matches_scope(&run.scope))
-            });
             return;
         }
         let mut retrying: Vec<_> = self
@@ -751,6 +753,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
             _ = async {
                 self.restore_observability();
                 self.restore_recovery().await;
+                self.reconcile_results().await;
                 if let Some(member) = &self.member {
                     member.wait_until_restored().await;
                 }
@@ -853,6 +856,14 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                     dispatch_allowed = self.reload_workflow();
                     tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.poll(dispatch_allowed) => {} }
                 },
+            }
+            if self.results_need_check {
+                tokio::select! {
+                    biased;
+                    _ = cancelled(&mut shutdown) => break,
+                    _ = cancelled(&mut drain) => {}
+                    _ = self.reconcile_results() => {}
+                }
             }
             self.persist_recovery();
             if let Some(member) = &mut self.member {
@@ -972,6 +983,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
             return;
         }
         let mut drain = self.drain.0.subscribe();
+        self.results_need_check = true;
         if Instant::now() >= self.next_review_scan {
             tokio::select! {
                 biased;
@@ -2263,6 +2275,48 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
         }
     }
 
+    async fn reconcile_results(&mut self) {
+        use futures_util::{StreamExt, stream};
+
+        let routing = self.workflow.settings.tracker.routing();
+        let mut checks = Vec::new();
+        for (id, identifier, url) in self.dashboard.result_checks() {
+            if self.pending.contains_key(id) || self.running.values().any(|run| run.ticket.id == id)
+            {
+                continue;
+            }
+            let issue = self.tracker.issue_by_identifier(identifier, routing);
+            let pull = url.map(|url| self.agent.pull_closed(url));
+            checks.push(async move {
+                if let Ok(Some(ticket)) = issue.await
+                    && ticket.id == id
+                    && ticket.identifier == identifier
+                    && routing.terminal(&ticket.state)
+                {
+                    return Some(id.to_owned());
+                }
+                if let Some(pull) = pull {
+                    match pull.await {
+                        Ok(true) => return Some(id.to_owned()),
+                        Ok(false) => {}
+                        Err(_) => tracing::warn!(
+                            event = "dashboard_pull_read_failed",
+                            issue_identifier = identifier
+                        ),
+                    }
+                }
+                None
+            });
+        }
+        let closed = stream::iter(checks)
+            .buffer_unordered(4)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        self.dashboard.retire_results(&closed);
+        self.results_need_check = false;
+    }
+
     fn restore_observability(&mut self) {
         let state = self.observability.restore();
         self.metrics = SessionMetrics {
@@ -2270,6 +2324,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
             ..SessionMetrics::default()
         };
         self.dashboard.restore_results(state.recent_results);
+        self.results_need_check = true;
     }
 
     fn persist_observability(&mut self) {

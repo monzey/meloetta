@@ -1403,6 +1403,35 @@ async fn publication_rate_limit_honors_server_delay_and_backs_off_without_header
 }
 
 #[tokio::test]
+async fn dashboard_checks_only_the_configured_pull_and_requires_positive_closure() {
+    let fixture = Fixture::new();
+    let publisher = fake_publisher(&fixture.github, false);
+    let url = publisher.pull_url(27);
+    assert!(
+        !publisher
+            .pull_closed("https://github.com/other/project/pull/27")
+            .await
+            .unwrap()
+    );
+    assert_eq!(fixture.github.state.lock().unwrap().requests, 0);
+    for (state, merged, closed) in [
+        ("open", false, false),
+        ("closed", false, true),
+        ("open", true, true),
+    ] {
+        let mut response = pull("main");
+        response["state"] = json!(state);
+        response["merged"] = json!(merged);
+        {
+            let mut api = fixture.github.state.lock().unwrap();
+            api.wrong_head_on = Some(Method::GET);
+            api.pull = Some(response);
+        }
+        assert_eq!(publisher.pull_closed(&url).await.unwrap(), closed);
+    }
+}
+
+#[tokio::test]
 async fn review_rejects_closed_merged_or_out_of_scope_pulls_before_feedback_or_push() {
     let mut fixture = Fixture::new();
     fixture.enable_review();

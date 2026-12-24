@@ -477,6 +477,28 @@ impl Dashboard {
             .collect()
     }
 
+    pub fn result_checks(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.recent_results.iter().filter_map(|id| {
+            let issue = self.issues.get(id)?;
+            Some((
+                id.as_str(),
+                issue.issue_identifier.as_str(),
+                issue.review.as_ref().map(|r| r.pull_url.as_str()),
+            ))
+        })
+    }
+
+    pub fn retire_results(&mut self, closed: &HashSet<String>) {
+        if closed.is_empty() {
+            return;
+        }
+        self.recent_results.retain(|id| !closed.contains(id));
+        for id in closed {
+            self.issues.remove(id);
+        }
+        self.observability_dirty = true;
+    }
+
     pub fn restore_results(&mut self, results: Vec<SavedIssue>) {
         self.issues.clear();
         self.recent_results.clear();
@@ -683,7 +705,7 @@ impl Dashboard {
         });
     }
 
-    pub fn retain_headless(&mut self, is_live: impl Fn(&str) -> bool) {
+    pub fn retain_recent_and_live(&mut self, is_live: impl Fn(&str) -> bool) {
         self.issues
             .retain(|id, _| self.recent_results.contains(id) || is_live(id));
     }
@@ -1117,7 +1139,22 @@ fn catalog_body(sources: &[CatalogSource], instance_slots: u64) -> Value {
     let mut draining = false;
     let mut workflows = Vec::with_capacity(sources.len());
     for source in sources {
-        let snapshot = source.state.projection.borrow().snapshot();
+        let projection = source.state.projection.borrow();
+        let mut snapshot = projection.snapshot();
+        // A live attempt supersedes its previous result in all hub indicators.
+        let live: HashSet<_> = projection
+            .running
+            .iter()
+            .map(|row| row.issue_id.as_str())
+            .chain(projection.retrying.iter().map(|row| row.issue_id.as_str()))
+            .collect();
+        if let Some(issues) = snapshot["issues"].as_array_mut() {
+            issues.retain(|issue| {
+                issue["issue_id"]
+                    .as_str()
+                    .is_none_or(|id| !live.contains(id))
+            });
+        }
         let running = snapshot["counts"]["running"].as_u64().unwrap_or(0);
         let retrying = snapshot["counts"]["retrying"].as_u64().unwrap_or(0);
         let (ready, failed) = result_counts(&snapshot);
@@ -1774,6 +1811,17 @@ mod tests {
                 ..Ticket::default()
             };
             dashboard.record(&ticket, event, None, true);
+            // GH-1 is running again. Only GH-2 still needs attention.
+            dashboard.record(
+                &Ticket {
+                    id: "2".into(),
+                    identifier: "GH-2".into(),
+                    ..Ticket::default()
+                },
+                event,
+                None,
+                true,
+            );
             if name == "first" {
                 dashboard.record_activity(
                     &ticket,
@@ -1855,7 +1903,7 @@ mod tests {
         assert!(json["workflows"][0]["next_retry_at"].is_null());
         assert_eq!(json["workflows"][0]["ci_ok"], 0);
         assert!(json["workflows"][0]["failed_identifier"].is_null());
-        assert_eq!(json["workflows"][1]["failed_identifier"], "GH-1");
+        assert_eq!(json["workflows"][1]["failed_identifier"], "GH-2");
         assert_eq!(json["workflows"][1]["ci_ok"], 0);
 
         let root = get(&router, "/").await;
@@ -1911,6 +1959,11 @@ mod tests {
         );
         dashboard.record_turn_summary(&ticket, "private-summary".into());
         dashboard.record(&make_ticket(99), "attempt_launched", None, false);
+
+        dashboard.retain_recent_and_live(|id| id == "ticket-99");
+        assert!(dashboard.has_identifier("GH-99"));
+        assert!(!dashboard.has_identifier("GH-5"));
+        assert!(dashboard.has_identifier("GH-6"));
 
         let encoded = serde_json::to_string(&dashboard.recent_results()).unwrap();
         assert!(!encoded.contains("private-"));

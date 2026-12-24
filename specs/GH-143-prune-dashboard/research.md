@@ -1,0 +1,1 @@
+La liste des PR ouvertes ne prouve pas une clôture en cas de réponse partielle. Lire la PR par numéro sur le dépôt configuré et valider son URL. Les deux trackers savent relire une issue par identifiant, contrairement à la liste des candidats qui exclut les tickets en revue.

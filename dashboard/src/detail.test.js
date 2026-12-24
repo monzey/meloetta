@@ -114,10 +114,8 @@ test('renders ticket titles across all sections and live current_activity on act
     assert.match(html, /class="issue-right-meta".*13s/s);
     assert.match(html, /data-tone="accent">REMISE EN REVUE</);
     assert.match(html, /GH-41.*Corriger la relance CI/s);
-    assert.match(html, /GH-43.*data-tone="accent">COPIE REMISE/s);
+    assert.doesNotMatch(html, /GH-43|GH-42/);
     assert.match(html, /GH-44.*data-tone="success">PR PRÊTE · CI OK/s);
-    assert.match(html, /GH-42.*Nettoyer la copie terminée/s);
-    assert.match(html, /GH-42.*Grok.*data-tone="failure">CI ÉCHEC<.*1m 05s/s);
     assert.doesNotMatch(html, /href="https:\/\/github.com\/monzey\/meloetta\/actions\/runs\/42"/);
     assert.match(html, /data-selected="true".*GH-40/s);
   });
