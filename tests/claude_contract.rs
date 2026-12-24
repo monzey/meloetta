@@ -16,6 +16,14 @@ use tokio::{
 };
 
 fn fixture(scenario: &str, turn_timeout_ms: u64) -> (tempfile::TempDir, Claude, Run) {
+    fixture_with_effort(scenario, turn_timeout_ms, None)
+}
+
+fn fixture_with_effort(
+    scenario: &str,
+    turn_timeout_ms: u64,
+    effort: Option<&str>,
+) -> (tempfile::TempDir, Claude, Run) {
     // Execute the immutable, executable fixture in place to avoid concurrent writers (ETXTBSY).
     let executable =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude.sh");
@@ -26,6 +34,7 @@ fn fixture(scenario: &str, turn_timeout_ms: u64) -> (tempfile::TempDir, Claude, 
             executable,
             turn_timeout_ms,
             model: Some("sonnet".into()),
+            reasoning_effort: effort.map(str::to_owned),
             permission_mode: Some("dontAsk".into()),
             ..Default::default()
         },
@@ -85,7 +94,7 @@ async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_u
         assert!(status.success());
         return;
     }
-    let (_dir, agent, run) = fixture("success", 5_000);
+    let (_dir, agent, run) = fixture_with_effort("success", 5_000, Some("medium"));
     let cwd = run.cwd.clone();
     let prompt = run.prompt.clone();
     let (outcome, events) = attempt(agent, run).await;
@@ -97,7 +106,7 @@ async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_u
     assert_eq!(fs::read_to_string(cwd.join("prompt.txt")).unwrap(), prompt);
     assert_eq!(
         fs::read_to_string(cwd.join("options.txt")).unwrap(),
-        "--model\nsonnet\n--permission-mode\ndontAsk\n"
+        "--model\nsonnet\n--effort\nmedium\n--permission-mode\ndontAsk\n"
     );
     assert!(
         fs::read_to_string(cwd.join("locale.txt"))
@@ -160,9 +169,13 @@ async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_u
 
 #[tokio::test]
 async fn claude_status_transitions_collapse_and_a_repeated_result_is_not_a_second_message() {
-    let (_dir, agent, run) = fixture("transitions", 5_000);
+    let (dir, agent, run) = fixture("transitions", 5_000);
     let (outcome, events) = attempt(agent, run).await;
     assert_eq!(outcome, Outcome::LocalHandoff);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("options.txt")).unwrap(),
+        "--model\nsonnet\n--permission-mode\ndontAsk\n"
+    );
     let steps = events
         .iter()
         .filter_map(|event| match event {

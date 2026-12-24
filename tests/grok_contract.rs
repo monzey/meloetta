@@ -83,6 +83,7 @@ async fn delivers_prompt_file_outside_copy_without_github_secrets_and_cleans_up(
         GrokSettings {
             turn_timeout_ms: 5_000,
             model: Some("grok-4".into()),
+            reasoning_effort: Some("medium".into()),
             permission_mode: Some("bypassPermissions".into()),
             sandbox: Some("disabled".into()),
             ..Default::default()
@@ -122,6 +123,10 @@ async fn delivers_prompt_file_outside_copy_without_github_secrets_and_cleans_up(
     );
     let prompt_path = fs::read_to_string(cwd.join("prompt_path.txt")).unwrap();
     assert!(!Path::new(prompt_path.trim()).exists());
+    assert_eq!(
+        fs::read_to_string(cwd.join("effort.txt")).unwrap(),
+        "medium"
+    );
     assert_eq!(
         fs::read_to_string(cwd.join("options.txt")).unwrap(),
         "grok-4\nbypassPermissions\ndisabled\n"
@@ -181,6 +186,7 @@ async fn reports_intermediate_and_terminal_token_usage() {
             }
         }
         assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+        assert!(!dir.path().join("effort.txt").exists());
         assert_eq!(reported, expected, "{scenario}");
     }
 }

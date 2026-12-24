@@ -1429,3 +1429,41 @@ fn automatic_review_fallback_follows_configured_distinct_agents() {
         }
     }
 }
+
+#[test]
+fn reasoning_effort_is_optional_trimmed_and_strict_for_each_agent() {
+    let parse =
+        |extra: &str| Workflow::parse(&CONFIG.replace("workspace:", &format!("{extra}workspace:")));
+    for agent in ["codex", "grok", "claude"] {
+        let config = |value: &str| format!("{agent}:\n  reasoning_effort: {value}\n");
+        for (extra, expected) in [
+            (String::new(), None),
+            (config("null"), None),
+            (config("' high '"), Some("high")),
+        ] {
+            let settings = parse(&extra).unwrap().settings;
+            for (name, effort) in [
+                ("codex", settings.codex.reasoning_effort),
+                ("grok", settings.grok.reasoning_effort),
+                ("claude", settings.claude.reasoning_effort),
+            ] {
+                assert_eq!(
+                    effort.as_deref(),
+                    if name == agent { expected } else { None }
+                );
+            }
+        }
+        for invalid in [
+            "''",
+            "'  '",
+            r#""low\nhigh""#,
+            r#""high\r""#,
+            "1",
+            "true",
+            "[low]",
+            "{}",
+        ] {
+            assert!(parse(&config(invalid)).is_err(), "{agent}: {invalid}");
+        }
+    }
+}

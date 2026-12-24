@@ -34,6 +34,7 @@ pub struct Claude {
     removed_env: Vec<String>,
     turn_timeout: Duration,
     model: Option<Arc<str>>,
+    reasoning_effort: Option<Arc<str>>,
     permission_mode: Option<Arc<str>>,
     publisher: Option<Arc<Publisher>>,
 }
@@ -52,6 +53,7 @@ impl Claude {
             removed_env: Vec::new(),
             turn_timeout: Duration::from_millis(settings.turn_timeout_ms),
             model: settings.model.as_deref().map(Arc::from),
+            reasoning_effort: settings.reasoning_effort.as_deref().map(Arc::from),
             permission_mode: settings.permission_mode.as_deref().map(Arc::from),
             publisher: None,
         })
@@ -88,6 +90,9 @@ impl Claude {
         ]);
         if let Some(model) = &self.model {
             command.args(["--model", model]);
+        }
+        if let Some(effort) = self.reasoning_effort.as_deref() {
+            command.args(["--effort", effort]);
         }
         if let Some(mode) = &self.permission_mode {
             command.args(["--permission-mode", mode]);
