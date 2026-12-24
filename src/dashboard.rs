@@ -252,20 +252,75 @@ impl SavedIssue {
     }
 }
 
+fn summary_extends(previous: &str, next: &str) -> bool {
+    let previous = previous.trim_end_matches('…').trim_end();
+    let next = next.trim_end_matches('…').trim_end();
+    !previous.is_empty() && (next == previous || next.starts_with(previous))
+}
+
+/// Updates `last` in place when `step` continues it. Returns false when `step` is a new row.
+fn coalesce_activity(last: &mut ActivityStep, step: &ActivityStep) -> bool {
+    if last.kind == step.kind && last.summary == step.summary && last.status == step.status {
+        last.at = step.at.clone();
+        return true;
+    }
+    let open = matches!(last.status, None | Some(ActivityStatus::Running));
+    let terminal = matches!(
+        step.status,
+        Some(ActivityStatus::Completed | ActivityStatus::Failed)
+    );
+    if last.kind == step.kind && last.summary == step.summary && open && terminal {
+        last.status = step.status;
+        last.at = step.at.clone();
+        return true;
+    }
+    if last.kind == ActivityKind::Thinking
+        && step.kind == ActivityKind::Thinking
+        && last.status == Some(ActivityStatus::Running)
+        && summary_extends(&last.summary, &step.summary)
+    {
+        last.summary = step.summary.clone();
+        last.status = step.status;
+        last.at = step.at.clone();
+        return true;
+    }
+    if last.kind == ActivityKind::Message
+        && step.kind == ActivityKind::Message
+        && last.summary == step.summary
+    {
+        if open {
+            last.status = step.status;
+        }
+        last.at = step.at.clone();
+        return true;
+    }
+    false
+}
+
+fn apply_activity(timeline: &mut VecDeque<ActivityStep>, step: ActivityStep) {
+    if let Some(last) = timeline.back_mut()
+        && coalesce_activity(last, &step)
+    {
+        return;
+    }
+    if timeline.len() >= MAX_ACTIVITY_STEPS {
+        timeline.pop_front();
+    }
+    timeline.push_back(step);
+}
+
+/// Replays steps with the same in-place rules as the dashboard timeline.
+pub fn fold_activity(steps: impl IntoIterator<Item = ActivityStep>) -> Vec<ActivityStep> {
+    let mut timeline = VecDeque::new();
+    for step in steps {
+        apply_activity(&mut timeline, step);
+    }
+    timeline.into_iter().collect()
+}
+
 impl Issue {
     fn push_activity(&mut self, step: ActivityStep) {
-        if let Some(last) = self.activity.back_mut()
-            && last.kind == step.kind
-            && last.summary == step.summary
-            && last.status == step.status
-        {
-            last.at = step.at.clone();
-        } else {
-            if self.activity.len() >= MAX_ACTIVITY_STEPS {
-                self.activity.pop_front();
-            }
-            self.activity.push_back(step.clone());
-        }
+        apply_activity(&mut self.activity, step.clone());
         self.current_activity = Some(step);
     }
 }
@@ -2104,6 +2159,94 @@ mod tests {
         assert!(summary.contains("TOKEN=[REDACTED]"));
         assert!(!detail.to_string().contains("token=secret"));
         assert_eq!(detail["retryable"], false);
+    }
+
+    #[test]
+    fn activity_timeline_merges_status_thinking_and_identical_messages() {
+        let step = |kind, summary: &str, status| {
+            ActivityStep::new(kind, summary, status).expect("summary")
+        };
+        let running = Some(ActivityStatus::Running);
+        let completed = Some(ActivityStatus::Completed);
+        let failed = Some(ActivityStatus::Failed);
+
+        let merged = fold_activity([
+            step(ActivityKind::Command, "cargo test", running),
+            step(ActivityKind::Command, "cargo test", completed),
+            step(ActivityKind::File, "src/lib.rs", running),
+            step(ActivityKind::File, "src/lib.rs", failed),
+            step(ActivityKind::Tool, "search", running),
+            step(ActivityKind::Tool, "search", completed),
+        ]);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|step| (step.kind, step.summary.as_str(), step.status))
+                .collect::<Vec<_>>(),
+            vec![
+                (ActivityKind::Command, "cargo test", completed),
+                (ActivityKind::File, "src/lib.rs", failed),
+                (ActivityKind::Tool, "search", completed),
+            ]
+        );
+
+        let separate = fold_activity([
+            step(ActivityKind::Command, "cargo test", running),
+            step(ActivityKind::File, "src/lib.rs", running),
+            step(ActivityKind::Command, "cargo test", completed),
+            step(ActivityKind::Tool, "search", running),
+            step(ActivityKind::Tool, "autre", completed),
+        ]);
+        assert_eq!(separate.len(), 5);
+
+        let thoughts = fold_activity([
+            step(ActivityKind::Thinking, "Suite", running),
+            step(ActivityKind::Thinking, "Suite du raisonnement", running),
+            step(ActivityKind::Thinking, "Suite du raisonnement", completed),
+            step(ActivityKind::Thinking, "Autre piste", completed),
+        ]);
+        assert_eq!(
+            thoughts
+                .iter()
+                .map(|step| (step.summary.as_str(), step.status))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Suite du raisonnement", completed),
+                ("Autre piste", completed),
+            ]
+        );
+
+        let messages = fold_activity([
+            step(ActivityKind::Message, "Bilan.", None),
+            step(ActivityKind::Message, "Bilan.", completed),
+            step(ActivityKind::Message, "Bilan.", completed),
+            step(ActivityKind::Message, "Autre bilan.", completed),
+        ]);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|step| (step.summary.as_str(), step.status))
+                .collect::<Vec<_>>(),
+            vec![("Bilan.", completed), ("Autre bilan.", completed)]
+        );
+
+        let mut bounded = Vec::new();
+        for idx in 1..=MAX_ACTIVITY_STEPS {
+            bounded.push(step(ActivityKind::Command, &format!("cmd {idx}"), running));
+        }
+        bounded.push(step(
+            ActivityKind::Command,
+            &format!("cmd {MAX_ACTIVITY_STEPS}"),
+            completed,
+        ));
+        let timeline = fold_activity(bounded);
+        assert_eq!(timeline.len(), MAX_ACTIVITY_STEPS);
+        assert_eq!(timeline[0].summary, "cmd 1");
+        assert_eq!(timeline[MAX_ACTIVITY_STEPS - 1].summary, "cmd 50");
+        assert_eq!(
+            timeline[MAX_ACTIVITY_STEPS - 1].status,
+            Some(ActivityStatus::Completed)
+        );
     }
 
     #[tokio::test]

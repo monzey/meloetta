@@ -124,6 +124,33 @@ case "$scenario" in
             '{"type":"result","subtype":"success","is_error":false,"result":"Tour Grok réussi.","session_id":"grok-test-1"}'
         exit 0
         ;;
+    thinking_stream)
+        printf '%s\n' '{"type":"thinking","subtype":"completed","session_id":"grok-test-1"}'
+        long=$(printf 'é%.0s' $(seq 1 220))
+        printf '%s\n' "{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"${long}\",\"session_id\":\"grok-test-1\"}"
+        printf '%s\n' \
+            '{"type":"thinking","subtype":"completed","session_id":"grok-test-1"}' \
+            '{"type":"thinking","subtype":"completed","session_id":"grok-test-1"}' \
+            '{"type":"thinking","subtype":"delta","text":"Suite ","session_id":"grok-test-1"}' \
+            '{"type":"thinking","subtype":"delta","text":"du ","session_id":"grok-test-1"}' \
+            '{"type":"thinking","subtype":"delta","text":"raisonnement","session_id":"grok-test-1"}' \
+            '{"type":"thinking","subtype":"completed","session_id":"grok-test-1"}' \
+            '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Première phrase."}]},"session_id":"grok-test-1"}' \
+            '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Deuxième phrase."}]},"session_id":"grok-test-1"}' \
+            '{"type":"result","subtype":"success","is_error":false,"result":"Première phrase.Deuxième phrase.","session_id":"grok-test-1"}'
+        exit 0
+        ;;
+    transitions)
+        printf '%s\n' \
+            '{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"},"result":{}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"editToolCall":{"args":{"path":"src/lib.rs"}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"editToolCall":{"args":{"path":"src/lib.rs"}}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{"function":{"name":"search"}},"session_id":"grok-test-1"}' \
+            '{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"function":{"name":"search","result":{"error":"boom"}}},"session_id":"grok-test-1"}' \
+            '{"type":"result","subtype":"success","is_error":false,"result":"Seul.","session_id":"grok-test-1"}'
+        exit 0
+        ;;
     success)
         printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}},"session_id":"grok-test-1"}'
         printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"},"result":{"failure":{"command":"cargo test","exitCode":1,"stdout":"1 failed"}}}},"session_id":"grok-test-1"}'

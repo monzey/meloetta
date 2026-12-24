@@ -306,6 +306,7 @@ struct Stream {
     result: bool,
     failure: Option<Failure>,
     tools: HashMap<String, ActivityStep>,
+    last_message: Option<String>,
 }
 
 async fn read_stream(
@@ -449,12 +450,15 @@ impl Stream {
         run.secrets.redact_fields(&mut activity);
         let step = match block["type"].as_str() {
             Some("tool_use") => tool_step(&activity, &run.cwd),
-            Some("text") => activity["text"]
-                .as_str()
-                .and_then(|text| ActivityStep::new(ActivityKind::Message, text, None)),
-            Some("thinking" | "redacted_thinking") => {
-                ActivityStep::new(ActivityKind::Thinking, "Réflexion", None)
-            }
+            Some("text") => activity["text"].as_str().and_then(|text| {
+                self.last_message = Some(text.to_owned());
+                ActivityStep::new(ActivityKind::Message, text, Some(ActivityStatus::Completed))
+            }),
+            Some("thinking" | "redacted_thinking") => ActivityStep::new(
+                ActivityKind::Thinking,
+                "Réflexion",
+                Some(ActivityStatus::Running),
+            ),
             _ => None,
         };
         if let Some(step) = step {
@@ -522,11 +526,18 @@ impl Stream {
             && let Some(summary) =
                 summary.and_then(|text| sanitize_turn_summary(&run.secrets.redact(text)))
         {
-            let step = ActivityStep::new(
-                ActivityKind::Message,
-                &summary,
-                Some(ActivityStatus::Completed),
-            );
+            let repeats = self.last_message.as_deref().is_some_and(|previous| {
+                sanitize_turn_summary(previous).as_deref() == Some(summary.as_str())
+            });
+            let step = if repeats {
+                None
+            } else {
+                ActivityStep::new(
+                    ActivityKind::Message,
+                    &summary,
+                    Some(ActivityStatus::Completed),
+                )
+            };
             let _ = events.send(SessionEvent::activity_summary(key, step, summary));
         }
     }

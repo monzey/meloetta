@@ -179,7 +179,10 @@ avec la mémoire inter-sessions désactivée (`--no-memory`), le flux structuré
 `--output-format stream-json`, le répertoire de la copie (`--cwd`) et le prompt
 transmis via un fichier temporaire `0600` hors de la copie (supprimé en fin de
 tentative). Les variables d’authentification Grok (`HOME`, `GROK_HOME`,
-`XAI_API_KEY`) sont conservées.
+`XAI_API_KEY`) sont conservées. Les fragments de réflexion du flux sont regroupés
+en une seule ligne de chronologie, et le compte rendu de tour reprend le dernier
+message de l’assistant plutôt que le texte brut du résultat.
+[Chronologie du tableau de bord](dashboard.md)
 
 Avec `github_publish` activé, autorise la commande
 `meloetta agent-tool` pour permettre les opérations `github_publish`,
