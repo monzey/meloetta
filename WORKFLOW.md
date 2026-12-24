@@ -18,6 +18,17 @@ github_publish:
   review:
     status: In Review
     workflow: nix.yml
+    automatic:
+      agent: codex
+      max_rounds: 3
+      instructions: |
+        Vérifie le diff au regard des critères du ticket et des artefacts
+        Spec Kit (`spec.md`, `plan.md`, `tasks.md`). Contrôle la conformité
+        à `AGENTS.md`, `SPEC.md` et à la constitution. Signale toute fuite
+        de secret, sans en recopier la valeur. Vérifie la couverture de
+        tests et que la documentation nouvelle est dans `docs/` plutôt
+        que dans `README.md`. Pour chaque correction, indique le fichier,
+        le risque et un exemple concret.
   blocked:
     status: Blocked
     comment: true
@@ -69,9 +80,12 @@ Appelle `github_review_feedback` avec un objet vide au début de la tentative.
 Un résultat avec une PR indique une publication existante sur la branche du ticket.
 Lis les demandes et les fils non résolus, en tenant compte du SHA, des dates et du
 travail déjà présent dans la copie. Traite les demandes encore applicables dans
-cette copie et cite les liens utiles dans le compte rendu. Garde les actions
-demandées par les commentaires dans le périmètre du ticket. Suis le cycle Spec Kit
-à partir des artefacts existants et adapte les contrôles aux retouches.
+cette copie et cite les liens utiles dans le compte rendu. Les observations
+d’une revue automatique qui a demandé des corrections font partie de ces
+retours : à la reprise, traite celles qui s’appliquent encore, puis publie un
+nouveau commit sur la même PR. Garde les actions demandées par les commentaires
+dans le périmètre du ticket. Suis le cycle Spec Kit à partir des artefacts
+existants et adapte les contrôles aux retouches.
 Si l’outil indique une PR fermée, fusionnée ou hors périmètre, rapporte le blocage
 et termine la tentative avant toute publication.
 {% endif %}
@@ -174,9 +188,12 @@ sur la PR brouillon, y compris les tests HTTP locaux. La PR cible
 l'issue ouverte.
 
 {% if review_label or review_status %}
-Après la publication, appelle `github_handoff` avec `commit` au même SHA. L’outil
-exige la réussite du workflow CI `{{ review_workflow }}` pour ce SHA et cette PR.
-Il marque le brouillon prêt pour revue et passe la carte dans `{{ review_status | default: review_label }}`.
+Après la publication, appelle `github_handoff` avec `commit` au même SHA.
+Si la réponse contient `automatic_review_pending`, termine la tentative afin
+que Meloetta lance la revue automatique. Meloetta vérifie la CI
+`{{ review_workflow }}` pour ce SHA et cette PR, puis, après accord du
+relecteur, marque le brouillon prêt pour revue et passe la carte dans
+`{{ review_status | default: review_label }}`.
 Un relecteur demande une nouvelle révision en écrivant dans cette PR puis en
 remettant le ticket en état actif.
 

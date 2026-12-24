@@ -1,6 +1,6 @@
 use meloetta::{
     tracker::{Attachment, Ticket},
-    workflow::Workflow,
+    workflow::{AgentKind, Workflow},
 };
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink};
@@ -654,7 +654,57 @@ fn publish_instructions_are_opt_in() {
     assert!(prompt.contains("`GH-46 — <résumé concis>`"));
     assert!(prompt.contains("release/stable"));
     assert!(!prompt.contains("`github_handoff`"));
+    assert!(!prompt.contains("automatic_review_pending"));
     assert!(!prompt.contains("MELOETTA_GITHUB_PUBLISH_TOKEN"));
+}
+
+#[test]
+fn repository_workflow_enables_automatic_review() {
+    let workflow = Workflow::parse(include_str!("../WORKFLOW.md")).unwrap();
+    let review = workflow
+        .settings
+        .github_publish
+        .as_ref()
+        .and_then(|publication| publication.review.as_ref())
+        .expect("review");
+    assert_eq!(review.status.as_deref(), Some("In Review"));
+    assert_eq!(review.workflow, "nix.yml");
+    assert!(review.label.is_none());
+    let automatic = review.automatic.as_ref().expect("automatic review");
+    assert_eq!(automatic.agent, AgentKind::Codex);
+    assert_eq!(automatic.max_rounds.get(), 3);
+    for phrase in [
+        "spec.md",
+        "plan.md",
+        "tasks.md",
+        "AGENTS.md",
+        "SPEC.md",
+        "constitution",
+        "secret",
+        "tests",
+        "docs/",
+        "README.md",
+        "fichier",
+        "risque",
+        "exemple",
+    ] {
+        assert!(
+            automatic.instructions.contains(phrase),
+            "missing reviewer instruction {phrase}"
+        );
+    }
+
+    let ticket = Ticket {
+        identifier: "GH-135".into(),
+        title: "Activer la revue".into(),
+        description: Some("Boucle automatique".into()),
+        ..Ticket::default()
+    };
+    let prompt = workflow.render(&ticket, None).unwrap();
+    assert!(prompt.contains("Boucle automatique"));
+    assert!(prompt.contains("`automatic_review_pending`"));
+    assert!(prompt.contains("lance la revue automatique"));
+    assert!(prompt.contains("revue automatique qui a demandé des corrections"));
 }
 
 #[test]
