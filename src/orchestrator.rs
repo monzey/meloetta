@@ -1352,14 +1352,14 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
         let mut first_suspended = None;
         let mut available = None;
         let reviewing = context.cycle.as_ref().is_some_and(ReviewCycle::reviewing);
-        for kind in self.workflow.settings.agent.preference() {
-            if reviewing
-                && self
-                    .automatic_review()
-                    .is_none_or(|policy| policy.agent != kind)
-            {
-                continue;
-            }
+        let candidates: Vec<AgentKind> = if reviewing {
+            self.automatic_review()
+                .map(|policy| policy.preference().collect())
+                .unwrap_or_default()
+        } else {
+            self.workflow.settings.agent.preference().collect()
+        };
+        for kind in candidates {
             if (reviewing || publication_only) && !self.agent.supports_publication(kind) {
                 continue;
             }

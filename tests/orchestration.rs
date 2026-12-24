@@ -478,12 +478,12 @@ impl Fixture {
         Self::spawn(temp, workspaces, tracker, launches, runner)
     }
 
-    fn spawn(
+    fn spawn<A: Agent + Send + 'static>(
         temp: tempfile::TempDir,
         workspaces: Workspaces,
         tracker: FakeTracker,
         launches: mpsc::UnboundedReceiver<Launch>,
-        runner: Orchestrator<FakeTracker, FakeAgent>,
+        runner: Orchestrator<FakeTracker, A>,
     ) -> Self {
         let (shutdown, receiver) = watch::channel(false);
         let drain = runner.drain_handle();
@@ -7862,6 +7862,7 @@ async fn automatic_review_restart_rechecks_approval_without_another_agent() {
     ] {
         let policy = meloetta::workflow::AutomaticReviewSettings {
             agent: AgentKind::Codex,
+            fallback: Vec::new(),
             instructions: "audit".into(),
             max_rounds: 1.try_into().unwrap(),
         };
@@ -7947,6 +7948,236 @@ async fn automatic_review_quota_preserves_the_reviewer_and_round() {
             .labels
             .is_empty()
     );
+    fixture.stop().await;
+}
+
+struct PublishingAgent {
+    inner: FakeAgent,
+    kinds: &'static [AgentKind],
+}
+
+impl Agent for PublishingAgent {
+    fn supports_publication(&self, kind: AgentKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    async fn check_ready_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        reactivating: bool,
+    ) -> ReviewOutcome {
+        self.inner
+            .check_ready_review(ticket, cwd, target, reactivating)
+            .await
+    }
+
+    async fn reactivate_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+        conflict: Option<&MergeConflict>,
+    ) -> Result<bool, ReviewOutcome> {
+        self.inner
+            .reactivate_review(ticket, cwd, target, conflict)
+            .await
+    }
+
+    async fn inspect_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        self.inner.inspect_review(ticket, cwd, target).await
+    }
+
+    async fn follow_review(
+        &self,
+        ticket: &Ticket,
+        cwd: &Path,
+        target: &ReviewTarget,
+    ) -> Option<ReviewCheck> {
+        self.inner.follow_review(ticket, cwd, target).await
+    }
+
+    async fn sync_review_base(
+        &self,
+        cwd: &Path,
+        conflict: &MergeConflict,
+    ) -> Result<String, String> {
+        self.inner.sync_review_base(cwd, conflict).await
+    }
+
+    fn run(
+        &self,
+        run: Run,
+        stop: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> impl Future<Output = Outcome> + Send + 'static {
+        self.inner.run(run, stop, events)
+    }
+}
+
+fn review_fallback_fixture(
+    publish: &'static [AgentKind],
+    checks: impl IntoIterator<Item = ReviewCheck>,
+) -> (Fixture, Router, Arc<Mutex<VecDeque<ReviewCheck>>>) {
+    let (temp, workspaces, _) = workspace_fixture(100, 1);
+    let path = temp.path().join("WORKFLOW.md");
+    let content = std::fs::read_to_string(&path).unwrap().replacen(
+        "\nagent:\n",
+        "\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\n    automatic:\n      agent: codex\n      fallback: [grok]\n      instructions: audit\n      max_rounds: 1\nagent:\n  fallback: [grok, antigravity]\n",
+        1,
+    );
+    std::fs::write(&path, content).unwrap();
+    let tracker = FakeTracker::default();
+    tracker.0.lock().unwrap().tickets = vec![ticket("first", 1)];
+    let (sender, launches) = mpsc::unbounded_channel();
+    let checks = Arc::new(Mutex::new(checks.into_iter().collect()));
+    let review = FakeReview {
+        tracker: tracker.clone(),
+        checks: checks.clone(),
+        base_syncs: Arc::default(),
+        ready: Arc::default(),
+    };
+    let mut runner = Orchestrator::from_workflow(path, move |workflow| {
+        let settings = &workflow.settings.workspace;
+        Ok((
+            Workspaces::new(&settings.root, &settings.source).unwrap(),
+            review.tracker.clone(),
+            PublishingAgent {
+                inner: FakeAgent {
+                    launches: sender.clone(),
+                    announce_session: false,
+                    review: Some(review.clone()),
+                },
+                kinds: publish,
+            },
+        ))
+    })
+    .unwrap();
+    let router = runner.enable_dashboard().router();
+    (
+        Fixture::spawn(temp, workspaces, tracker, launches, runner),
+        router,
+        checks,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_quota_uses_the_fallback_without_spending_the_round() {
+    let (mut fixture, dashboard, checks) = review_fallback_fixture(
+        &[AgentKind::Codex, AgentKind::Grok],
+        (0..2).map(|_| review_check(ReviewOutcome::Ready, None)),
+    );
+    track_published(fixture.launch().await).await;
+    step(30_000).await;
+    let reviewer = fixture.launch().await;
+    assert_eq!(reviewer.run.agent_kind, AgentKind::Codex);
+    let commit = reviewer.run.review_target.clone().unwrap().commit;
+    reviewer
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        )))
+        .unwrap();
+    let fallback = fixture.launch().await;
+    assert_eq!(fallback.run.agent_kind, AgentKind::Grok);
+    assert_eq!(fallback.run.review_target.clone().unwrap().commit, commit);
+    assert!(fallback.run.prompt.contains("audit"));
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["running"][0]["resumed_from"], "codex");
+    assert_eq!(
+        state["running"][0]["resume_reason"],
+        "agent_quota_exhausted"
+    );
+    fallback
+        .finish
+        .send(Outcome::Reviewed {
+            verdict: meloetta::agent::Verdict::Approve,
+            observations: "OK".into(),
+        })
+        .unwrap();
+    step(0).await;
+    step(30_000).await;
+    assert!(checks.lock().unwrap().is_empty());
+    assert!(
+        fixture.tracker.0.lock().unwrap().tickets[0]
+            .labels
+            .is_empty()
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_quota_skips_a_fallback_that_cannot_publish() {
+    let (mut fixture, dashboard, _) = review_fallback_fixture(
+        &[AgentKind::Codex],
+        [review_check(ReviewOutcome::Ready, None)],
+    );
+    track_published(fixture.launch().await).await;
+    step(30_000).await;
+    let reviewer = fixture.launch().await;
+    let commit = reviewer.run.review_target.clone().unwrap().commit;
+    reviewer
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(40),
+        )))
+        .unwrap();
+    step(0).await;
+    step(20_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "agent_quota_wait");
+    assert_eq!(state["retrying"][0]["agent_kind"], "codex");
+    step(21_000).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.agent_kind, AgentKind::Codex);
+    assert_eq!(resumed.run.review_target.unwrap().commit, commit);
+    resumed.finish.send(Outcome::Permanent("stop")).unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_review_quota_waits_for_the_earliest_reviewer() {
+    let (mut fixture, dashboard, _) = review_fallback_fixture(
+        &[AgentKind::Codex, AgentKind::Grok, AgentKind::Antigravity],
+        [review_check(ReviewOutcome::Ready, None)],
+    );
+    track_published(fixture.launch().await).await;
+    step(30_000).await;
+    let reviewer = fixture.launch().await;
+    assert_eq!(reviewer.run.agent_kind, AgentKind::Codex);
+    let commit = reviewer.run.review_target.clone().unwrap().commit;
+    reviewer
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(120),
+        )))
+        .unwrap();
+    let fallback = fixture.launch().await;
+    assert_eq!(fallback.run.agent_kind, AgentKind::Grok);
+    fallback
+        .finish
+        .send(Outcome::QuotaExhausted(Some(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(30),
+        )))
+        .unwrap();
+    step(0).await;
+    step(20_000).await;
+    assert!(fixture.launches.try_recv().is_err());
+    let state = dashboard_json(&dashboard, "/api/v1/state").await;
+    assert_eq!(state["retrying"][0]["reason"], "agent_quota_wait");
+    assert_eq!(state["retrying"][0]["agent_kind"], "grok");
+    step(15_000).await;
+    let resumed = fixture.launch().await;
+    assert_eq!(resumed.run.agent_kind, AgentKind::Grok);
+    assert_eq!(resumed.run.review_target.unwrap().commit, commit);
+    resumed.finish.send(Outcome::Permanent("stop")).unwrap();
     fixture.stop().await;
 }
 

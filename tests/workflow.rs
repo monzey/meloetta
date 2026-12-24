@@ -1318,3 +1318,64 @@ fn automatic_review_requires_configured_agent_instructions_and_positive_bound() 
         assert!(parse(policy).is_err());
     }
 }
+
+#[test]
+fn automatic_review_fallback_follows_configured_distinct_agents() {
+    use meloetta::workflow::AgentKind;
+    let parse = |automatic: &str| {
+        Workflow::parse(&CONFIG.replace(
+            "workspace:",
+            &format!(
+                "agent:\n  kind: codex\n  fallback: [grok, antigravity]\ngithub_publish:\n  base: main\n  review:\n    label: meloetta\n    workflow: nix.yml\n    automatic:\n{automatic}workspace:"
+            ),
+        ))
+    };
+    let policy = parse(
+        "      agent: codex\n      fallback: [grok, antigravity]\n      instructions: audit\n      max_rounds: 2\n",
+    )
+    .unwrap()
+    .settings
+    .github_publish
+    .unwrap()
+    .review
+    .unwrap()
+    .automatic
+    .unwrap();
+    assert_eq!(
+        policy.preference().collect::<Vec<_>>(),
+        vec![AgentKind::Codex, AgentKind::Grok, AgentKind::Antigravity]
+    );
+    assert!(parse("      agent: codex\n      instructions: audit\n      max_rounds: 2\n").is_ok());
+    assert!(
+        parse("      agent: codex\n      fallback: []\n      instructions: audit\n      max_rounds: 2\n")
+            .is_ok()
+    );
+    let rejected = [
+        (
+            "unknown",
+            "      agent: codex\n      fallback: [nope]\n      instructions: audit\n      max_rounds: 1\n",
+            "unknown review.automatic.fallback",
+        ),
+        (
+            "duplicate of the reviewer",
+            "      agent: codex\n      fallback: [codex]\n      instructions: audit\n      max_rounds: 1\n",
+            "must list distinct agents",
+        ),
+        (
+            "duplicate inside the fallback",
+            "      agent: grok\n      fallback: [antigravity, antigravity]\n      instructions: audit\n      max_rounds: 1\n",
+            "must list distinct agents",
+        ),
+        (
+            "not configured",
+            "      agent: codex\n      fallback: [claude]\n      instructions: audit\n      max_rounds: 1\n",
+            "agent.kind or agent.fallback",
+        ),
+    ];
+    for (label, automatic, message) in rejected {
+        match parse(automatic) {
+            Err(error) => assert!(error.contains(message), "{label}: {error}"),
+            Ok(_) => panic!("{label} was accepted"),
+        }
+    }
+}

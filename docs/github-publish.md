@@ -254,6 +254,7 @@ github_publish:
     label: meloetta
     automatic:
       agent: codex
+      fallback: [grok]
       max_rounds: 3
       instructions: |
         Compare le diff aux critères du ticket et vérifie les tests concernés.
@@ -262,7 +263,11 @@ github_publish:
 
 Pour GitHub Projects, remplacer `label` par le `status` de destination,
 par exemple `In Review`. Choisir un agent déjà configuré dans `agent.kind`
-ou `agent.fallback` avec accès aux outils de publication. Les permissions
+ou `agent.fallback` avec accès aux outils de publication. `fallback` est
+facultatif et liste, dans l’ordre, d’autres agents déjà présents dans
+`agent.kind` ou `agent.fallback`. Sans ce champ, ou avec une liste vide,
+seul `agent` relit. Un agent inconnu, un doublon ou un agent qui n’est pas
+configuré empêche le chargement du workflow. Les permissions
 GitHub et la CI requise sont celles de la revue humaine. Les instructions
 peuvent préciser un skill installé ou un service de revue autorisé par le
 projet. Son installation, ses accès et les données qu’il peut recevoir
@@ -296,10 +301,16 @@ de corrections transmet les observations au développeur dans sa copie.
 Il publie un nouveau commit sur la même PR pour une nouvelle revue.
 
 `max_rounds` est un entier positif qui inclut la première revue et les
-relances sur erreur transitoire. Les quotas suspendent le relecteur choisi.
-Une limite épuisée sans accord, un verdict absent ou une PR fermée bloquent
-la remise. Examiner le blocage puis utiliser la relance opérateur pour
-ouvrir un nouveau cycle. Les étapes, compteurs, cibles et observations du
+relances sur erreur transitoire. Si le relecteur de tête est suspendu pour
+quota et qu’un agent de `fallback` peut publier, la revue continue sur le
+premier agent libre de cette liste sans attendre le reset du principal. La
+tentative reprend depuis l’agent suspendu. Si tous les agents de cette
+préférence qui peuvent publier sont suspendus, la revue attend l’échéance
+la plus proche parmi eux. Un quota ne compte pas dans `max_rounds` et ne
+bloque pas la pull request avant un verdict. Une limite épuisée sans accord,
+un verdict absent ou une PR fermée bloquent la remise. Examiner le blocage
+puis utiliser la relance opérateur pour ouvrir un nouveau cycle. Les étapes,
+compteurs, cibles et observations du
 cycle en cours utilisent le fichier de reprise décrit plus haut. Une
 tentative interrompue sans décision enregistrée peut être rejouée. Pour un
 service externe, dédupliquer ses appels par PR et SHA.
