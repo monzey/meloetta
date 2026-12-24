@@ -1383,11 +1383,7 @@ impl Workflow {
                             .into(),
                     );
                 }
-                if policy
-                    .fallback
-                    .iter()
-                    .any(|kind| *kind == AgentKind::Unknown)
-                {
+                if policy.fallback.contains(&AgentKind::Unknown) {
                     return Err(
                         "unknown review.automatic.fallback; expected codex, antigravity, grok, or claude"
                             .into(),
