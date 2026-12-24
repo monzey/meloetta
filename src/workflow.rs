@@ -377,8 +377,16 @@ pub struct GitHubBlockedSettings {
 #[serde(deny_unknown_fields)]
 pub struct AutomaticReviewSettings {
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<AgentKind>,
     pub instructions: String,
     pub max_rounds: std::num::NonZeroU32,
+}
+
+impl AutomaticReviewSettings {
+    pub fn preference(&self) -> impl Iterator<Item = AgentKind> + '_ {
+        std::iter::once(self.agent).chain(self.fallback.iter().copied())
+    }
 }
 
 impl GitHubBlockedSettings {
@@ -1362,17 +1370,43 @@ impl Workflow {
             .as_mut()
             .and_then(|publication| publication.review.as_mut())
         {
-            if let Some(policy) = &review.automatic
-                && (policy.instructions.trim().is_empty()
-                    || !settings
+            if let Some(policy) = &review.automatic {
+                let configured = |kind: AgentKind| {
+                    settings
                         .agent
                         .preference()
-                        .any(|a| a == policy.agent && a != AgentKind::Unknown))
-            {
-                return Err(
-                    "review.automatic requires instructions and an agent in agent.kind or fallback"
-                        .into(),
-                );
+                        .any(|candidate| candidate == kind && candidate != AgentKind::Unknown)
+                };
+                if policy.instructions.trim().is_empty() || !configured(policy.agent) {
+                    return Err(
+                        "review.automatic requires instructions and an agent in agent.kind or fallback"
+                            .into(),
+                    );
+                }
+                if policy
+                    .fallback
+                    .iter()
+                    .any(|kind| *kind == AgentKind::Unknown)
+                {
+                    return Err(
+                        "unknown review.automatic.fallback; expected codex, antigravity, grok, or claude"
+                            .into(),
+                    );
+                }
+                if policy.fallback.iter().enumerate().any(|(index, kind)| {
+                    *kind == policy.agent || policy.fallback[..index].contains(kind)
+                }) {
+                    return Err(
+                        "review.automatic.agent and review.automatic.fallback must list distinct agents"
+                            .into(),
+                    );
+                }
+                if policy.fallback.iter().any(|kind| !configured(*kind)) {
+                    return Err(
+                        "review.automatic.fallback agents must be listed in agent.kind or agent.fallback"
+                            .into(),
+                    );
+                }
             }
             let valid_workflow = valid_segment(&review.workflow)
                 && review

@@ -3424,6 +3424,7 @@ async fn automatic_review_gates_handoff_and_restricts_reviewer_tools() {
         .unwrap();
     publisher.review.as_mut().unwrap().automatic = Some(crate::workflow::AutomaticReviewSettings {
         agent: crate::workflow::AgentKind::Codex,
+        fallback: Vec::new(),
         instructions: "audit".into(),
         max_rounds: 2.try_into().unwrap(),
     });
