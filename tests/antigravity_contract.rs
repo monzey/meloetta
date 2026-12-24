@@ -4,6 +4,7 @@ use meloetta::{
         ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
         TurnDecision,
     },
+    dashboard::fold_activity,
     orchestrator::Orchestrator,
     tracker::{Routing, Ticket, Tracker},
     workflow::{AntigravitySettings, Workflow},
@@ -676,6 +677,57 @@ async fn assembles_interleaved_responses_and_reports_progress_before_the_result(
             (true, "Réponse en une ligne."),
             (true, "Compte rendu final.\nVérifications terminées."),
         ],
+    );
+}
+
+#[tokio::test]
+async fn antigravity_stable_actions_collapse_and_a_repeated_result_is_not_a_second_message() {
+    let activity = activity_events("transitions").await;
+    let steps: Vec<_> = activity
+        .iter()
+        .filter_map(|(step, _)| step.clone())
+        .collect();
+    let rows: Vec<_> = fold_activity(steps)
+        .into_iter()
+        .map(|step| (step.kind, step.summary, step.status))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                ActivityKind::Command,
+                "cargo test".into(),
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::File,
+                "src/lib.rs".into(),
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::Tool,
+                "search_web".into(),
+                Some(ActivityStatus::Failed)
+            ),
+            (
+                ActivityKind::Message,
+                "Réponse stable.".into(),
+                Some(ActivityStatus::Completed)
+            ),
+        ]
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|(step, _)| step.is_some())
+            .filter(|(step, _)| step.as_ref().unwrap().kind == ActivityKind::Message)
+            .count(),
+        1
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|(_, summary)| { summary.as_deref() == Some("Réponse stable.") })
     );
 }
 

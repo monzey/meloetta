@@ -396,6 +396,51 @@ async fn extracts_normalized_activity_and_turn_summary_without_leaking_raw_outpu
         summaries,
         vec!["Implémentation terminée avec succès.\nTests verts."]
     );
+    let rows: Vec<_> = meloetta::dashboard::fold_activity(steps)
+        .into_iter()
+        .map(|step| (step.kind, step.summary, step.status))
+        .collect();
+    assert!(rows.contains(&(
+        ActivityKind::Command,
+        "cargo fmt".into(),
+        Some(ActivityStatus::Completed)
+    )));
+    assert!(rows.contains(&(
+        ActivityKind::File,
+        "src/lib.rs".into(),
+        Some(ActivityStatus::Completed)
+    )));
+    assert!(rows.contains(&(
+        ActivityKind::Tool,
+        "github/lookup".into(),
+        Some(ActivityStatus::Failed)
+    )));
+    assert!(rows.contains(&(
+        ActivityKind::Thinking,
+        "Analyse des contrats".into(),
+        Some(ActivityStatus::Completed)
+    )));
+    assert!(rows.contains(&(
+        ActivityKind::Thinking,
+        "Autre piste".into(),
+        Some(ActivityStatus::Completed)
+    )));
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, summary, _)| summary == "Analyse" || summary == "Analyse des contrats")
+            .count(),
+        1
+    );
+    assert!(rows.iter().any(|(kind, summary, status)| {
+        *kind == ActivityKind::Command
+            && summary.contains("MELOETTA_TOKEN=[REDACTED]")
+            && *status == Some(ActivityStatus::Running)
+    }));
+    assert!(rows.iter().any(|(kind, summary, status)| {
+        *kind == ActivityKind::Command
+            && summary == "cargo test --locked"
+            && *status == Some(ActivityStatus::Completed)
+    }));
 }
 
 fn read_json_lines(path: &Path) -> Vec<Value> {

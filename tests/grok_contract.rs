@@ -1,8 +1,10 @@
 use meloetta::{
     adapters::grok::Grok,
     agent::{
-        ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage, TurnDecision,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        TurnDecision,
     },
+    dashboard::fold_activity,
     tracker::Ticket,
     workflow::{AgentKind, GrokSettings, Workflow},
 };
@@ -401,12 +403,120 @@ async fn extracts_normalized_activity_and_final_summary_from_grok_stream() {
             .iter()
             .any(|s| { s.kind == ActivityKind::Tool && s.summary == "github_handoff" })
     );
-    assert!(
-        steps.iter().any(|s| {
-            s.kind == ActivityKind::Message && s.summary == "Modifications terminées"
-        })
+    let messages: Vec<_> = steps
+        .iter()
+        .filter(|step| step.kind == ActivityKind::Message)
+        .map(|step| step.summary.as_str())
+        .collect();
+    assert_eq!(messages, ["Modifications terminées"]);
+    assert_eq!(summaries, vec!["Modifications terminées"]);
+}
+
+async fn activity_of(scenario: &str) -> (Vec<ActivityStep>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(
+        dir.path(),
+        scenario,
+        GrokSettings {
+            turn_timeout_ms: 5_000,
+            ..Default::default()
+        },
     );
-    assert_eq!(summaries, vec!["Tour Grok réussi."]);
+    let (_stop, cancel) = watch::channel(false);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let session = tokio::spawn(agent.run(run(dir.path()), cancel, events));
+    let mut steps = Vec::new();
+    let mut summaries = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        match event {
+            SessionEvent::Activity {
+                step, turn_summary, ..
+            } => {
+                if let Some(step) = step {
+                    steps.push(step);
+                }
+                if let Some(summary) = turn_summary {
+                    summaries.push(summary);
+                }
+            }
+            SessionEvent::TurnCompleted { reply, .. } => {
+                reply.send(Ok(TurnDecision::Continue)).unwrap()
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(session.await.unwrap(), Outcome::LocalHandoff);
+    (steps, summaries)
+}
+
+#[tokio::test]
+async fn grok_thinking_deltas_collapse_and_the_turn_summary_keeps_the_last_assistant_message() {
+    let (steps, summaries) = activity_of("thinking_stream").await;
+    assert!(steps.iter().all(|step| step.summary != "Réflexion"));
+    let timeline = fold_activity(steps);
+    let thinking: Vec<_> = timeline
+        .iter()
+        .filter(|step| step.kind == ActivityKind::Thinking)
+        .map(|step| (step.summary.as_str(), step.status))
+        .collect();
+    assert_eq!(thinking.len(), 3);
+    assert_eq!(
+        thinking[0],
+        ("Checking repo", Some(ActivityStatus::Completed))
+    );
+    assert_eq!(thinking[1].0.chars().count(), 200);
+    assert!(thinking[1].0.ends_with('…'));
+    assert!(thinking[1].0.chars().all(|c| c == 'é' || c == '…'));
+    assert_eq!(thinking[1].1, Some(ActivityStatus::Completed));
+    assert_eq!(
+        thinking[2],
+        ("Suite du raisonnement", Some(ActivityStatus::Completed))
+    );
+    let messages: Vec<_> = timeline
+        .iter()
+        .filter(|step| step.kind == ActivityKind::Message)
+        .map(|step| step.summary.as_str())
+        .collect();
+    assert_eq!(messages, ["Première phrase.", "Deuxième phrase."]);
+    assert_eq!(summaries, vec!["Deuxième phrase."]);
+    assert!(
+        !summaries
+            .iter()
+            .any(|summary| summary.contains("Première phrase.Deuxième"))
+    );
+}
+
+#[tokio::test]
+async fn grok_running_actions_occupy_one_timeline_row_and_result_text_is_the_fallback() {
+    let (steps, summaries) = activity_of("transitions").await;
+    let timeline = fold_activity(steps);
+    let rows: Vec<_> = timeline
+        .iter()
+        .filter(|step| step.kind != ActivityKind::Thinking)
+        .map(|step| (step.kind, step.summary.as_str(), step.status))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                ActivityKind::Command,
+                "cargo test",
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::File,
+                "src/lib.rs",
+                Some(ActivityStatus::Completed)
+            ),
+            (ActivityKind::Tool, "search", Some(ActivityStatus::Failed)),
+            (
+                ActivityKind::Message,
+                "Seul.",
+                Some(ActivityStatus::Completed)
+            ),
+        ]
+    );
+    assert_eq!(summaries, vec!["Seul."]);
 }
 
 #[tokio::test]

@@ -160,6 +160,19 @@ case "$scenario" in
             '{"event":"result","result":{"status":"SUCCESS"}}'
         exit 0
         ;;
+    transitions)
+        actual_cwd=$(pwd -P)
+        printf '%s\n' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command","args":{"CommandLine":"cargo test"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","args":{"CommandLine":"cargo test"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"'"$actual_cwd"'/src/lib.rs"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"'"$actual_cwd"'/src/lib.rs"}}}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"search_web"}}}' \
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_info":{"name":"search_web"}}}' \
+            '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Réponse stable."}}' \
+            '{"event":"result","result":{"status":"SUCCESS","response":"Réponse stable."}}'
+        exit 0
+        ;;
     activity)
         actual_cwd=$(pwd -P)
         printf '%s\n' \

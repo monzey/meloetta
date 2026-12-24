@@ -1,8 +1,10 @@
 use meloetta::{
     adapters::claude::Claude,
     agent::{
-        ActivityKind, ActivityStatus, Agent, Outcome, Run, SessionEvent, TokenUsage, TurnDecision,
+        ActivityKind, ActivityStatus, ActivityStep, Agent, Outcome, Run, SessionEvent, TokenUsage,
+        TurnDecision,
     },
+    dashboard::fold_activity,
     tracker::Ticket,
     workflow::{AgentKind, ClaudeSettings},
 };
@@ -128,6 +130,19 @@ async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_u
         assert!(steps.iter().any(|step| step.kind == kind), "{kind:?}");
     }
     assert!(steps.iter().any(|step| step.summary == "src/main.rs"));
+    assert!(steps.iter().any(|step| {
+        step.kind == ActivityKind::Thinking
+            && step.summary == "Réflexion"
+            && step.status == Some(ActivityStatus::Running)
+    }));
+    assert!(steps.iter().any(|step| {
+        step.kind == ActivityKind::Message
+            && step.summary == "Tâche terminée."
+            && step.status == Some(ActivityStatus::Completed)
+    }));
+    assert!(steps.iter().any(|step| {
+        step.summary == "cargo test" && step.status == Some(ActivityStatus::Running)
+    }));
     assert!(
         steps
             .iter()
@@ -141,6 +156,67 @@ async fn launches_in_the_copy_without_service_secrets_and_reports_activity_and_u
         })
     ));
     assert!(events.iter().any(|event| matches!(event, SessionEvent::ReportedDuration { key: 7, duration } if *duration == Duration::from_millis(42))));
+}
+
+#[tokio::test]
+async fn claude_status_transitions_collapse_and_a_repeated_result_is_not_a_second_message() {
+    let (_dir, agent, run) = fixture("transitions", 5_000);
+    let (outcome, events) = attempt(agent, run).await;
+    assert_eq!(outcome, Outcome::LocalHandoff);
+    let steps = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Activity {
+                step: Some(step), ..
+            } => Some(step.clone()),
+            _ => None,
+        })
+        .collect::<Vec<ActivityStep>>();
+    let summaries = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Activity {
+                turn_summary: Some(summary),
+                ..
+            } => Some(summary.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let rows: Vec<_> = fold_activity(steps)
+        .into_iter()
+        .map(|step| (step.kind, step.summary, step.status))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                ActivityKind::Thinking,
+                "Réflexion".into(),
+                Some(ActivityStatus::Running)
+            ),
+            (
+                ActivityKind::Message,
+                "Bilan.".into(),
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::Command,
+                "cargo test".into(),
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::File,
+                "src/lib.rs".into(),
+                Some(ActivityStatus::Completed)
+            ),
+            (
+                ActivityKind::Tool,
+                "WebSearch".into(),
+                Some(ActivityStatus::Failed)
+            ),
+        ]
+    );
+    assert_eq!(summaries, ["Bilan."]);
 }
 
 #[tokio::test]

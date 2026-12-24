@@ -70,6 +70,16 @@ case "$scenario" in
         echo "$$" > child.txt
         exec sleep 60
         ;;
+    transitions)
+        printf '%s\n' \
+          '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"interne"},{"type":"text","text":"Bilan."},{"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"cargo test"}}]}}' \
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"cmd","content":"ok"}]}}' \
+          '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"src/lib.rs"}}]}}' \
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","content":"ok"}]}}' \
+          '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool","name":"WebSearch","input":{}}]}}' \
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool","is_error":true,"content":"nope"}]}}' \
+          '{"type":"result","subtype":"success","is_error":false,"result":"Bilan.","session_id":"claude-test"}'
+        ;;
     publish)
         binary=$(cat helper)
         command=$(sed -n "s/^'.*' agent-tool '\(.*\)' github_publish .*/\1/p" prompt.txt)

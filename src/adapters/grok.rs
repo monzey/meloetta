@@ -504,6 +504,7 @@ async fn read_stream(
     let mut terminal = None;
     let mut blocked = None;
     let mut cumulative_usage = TokenUsage::default();
+    let mut turn = TurnActivity::default();
     while line(&mut stdout, &mut buffer).await? {
         if buffer.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -568,7 +569,7 @@ async fn read_stream(
                         .with_detail(detail.and_then(|text| secrets.excerpt(text))))
                 });
                 secrets.redact_fields(&mut message);
-                let (step, turn_summary) = extract_result_activity(&message, ok);
+                let (step, turn_summary) = turn.finish(&message, ok);
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step,
@@ -618,7 +619,7 @@ async fn read_stream(
             Some(kind) => {
                 let kind = kind.to_owned();
                 secrets.redact_fields(&mut message);
-                let step = extract_message_activity(&kind, &message);
+                let step = turn.observe(&kind, &message);
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step,
@@ -694,30 +695,103 @@ fn extract_tool_call_activity(
     None
 }
 
-fn extract_message_activity(kind: &str, message: &Value) -> Option<ActivityStep> {
-    match kind {
-        "thinking" => {
-            let text = message["text"].as_str().unwrap_or("Réflexion");
-            ActivityStep::new(ActivityKind::Thinking, text, Some(ActivityStatus::Running))
+const MAX_THINKING_CHARS: usize = 8_192;
+
+#[derive(Default)]
+struct TurnActivity {
+    thinking: String,
+    visible_thinking: Option<String>,
+    last_assistant: Option<String>,
+}
+
+impl TurnActivity {
+    fn observe(&mut self, kind: &str, message: &Value) -> Option<ActivityStep> {
+        match kind {
+            "thinking" => {
+                let text = message["text"].as_str().unwrap_or("");
+                if message["subtype"].as_str() == Some("completed") {
+                    self.finish_thinking(text)
+                } else {
+                    self.push_thinking(text)
+                }
+            }
+            "assistant" => self.push_assistant(message),
+            _ => None,
         }
-        "assistant" => {
-            let text = message["message"]["content"]
-                .as_array()
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .filter_map(|block| block["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .or_else(|| message["text"].as_str().map(str::to_owned))?;
-            ActivityStep::new(
-                ActivityKind::Message,
-                &text,
-                Some(ActivityStatus::Completed),
-            )
+    }
+
+    fn push_thinking(&mut self, text: &str) -> Option<ActivityStep> {
+        if text.is_empty() {
+            return None;
         }
-        _ => None,
+        Self::push_chars(&mut self.thinking, text);
+        let step = ActivityStep::new(
+            ActivityKind::Thinking,
+            &self.thinking,
+            Some(ActivityStatus::Running),
+        )?;
+        if self.visible_thinking.as_ref() == Some(&step.summary) {
+            return None;
+        }
+        self.visible_thinking = Some(step.summary.clone());
+        Some(step)
+    }
+
+    fn finish_thinking(&mut self, text: &str) -> Option<ActivityStep> {
+        if !text.is_empty() && (self.thinking.is_empty() || text.starts_with(&self.thinking)) {
+            self.thinking.clear();
+            Self::push_chars(&mut self.thinking, text);
+        }
+        let step = ActivityStep::new(
+            ActivityKind::Thinking,
+            &self.thinking,
+            Some(ActivityStatus::Completed),
+        );
+        self.thinking.clear();
+        self.visible_thinking = None;
+        step
+    }
+
+    fn push_assistant(&mut self, message: &Value) -> Option<ActivityStep> {
+        let text = message["message"]["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .or_else(|| message["text"].as_str().map(str::to_owned))?;
+        let step = ActivityStep::new(
+            ActivityKind::Message,
+            &text,
+            Some(ActivityStatus::Completed),
+        )?;
+        self.last_assistant = Some(text);
+        Some(step)
+    }
+
+    fn finish(&self, message: &Value, ok: bool) -> (Option<ActivityStep>, Option<String>) {
+        if let Some(assistant) = &self.last_assistant {
+            let summary = sanitize_turn_summary(assistant);
+            if !ok && let Some(err) = result_errors(message).next() {
+                return (
+                    ActivityStep::new(ActivityKind::Lifecycle, err, Some(ActivityStatus::Failed)),
+                    summary,
+                );
+            }
+            return (None, summary);
+        }
+        extract_result_activity(message, ok)
+    }
+
+    fn push_chars(buffer: &mut String, extra: &str) {
+        let remaining = MAX_THINKING_CHARS.saturating_sub(buffer.chars().count());
+        if remaining == 0 || extra.is_empty() {
+            return;
+        }
+        buffer.extend(extra.chars().take(remaining));
     }
 }
 

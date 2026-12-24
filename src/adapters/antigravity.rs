@@ -559,7 +559,15 @@ async fn read_stream(
                     Err(outcome.with_detail(detail.and_then(|text| secrets.excerpt(text))))
                 });
                 secrets.redact_fields(result);
-                let (activity, turn_summary) = extract_result_activity(result, ok);
+                let (mut activity, turn_summary) = extract_result_activity(result, ok);
+                if let Some(summary) = turn_summary.as_deref()
+                    && activity
+                        .as_ref()
+                        .is_some_and(|step| step.kind == ActivityKind::Message)
+                    && responses.repeats(summary)
+                {
+                    activity = None;
+                }
                 let _ = events.send(SessionEvent::Activity {
                     key,
                     step: activity,
@@ -594,6 +602,7 @@ async fn read_stream(
 #[derive(Default)]
 struct StreamResponses {
     pending: VecDeque<(u64, ResponseText)>,
+    last_message: Option<String>,
 }
 
 impl StreamResponses {
@@ -641,7 +650,10 @@ impl StreamResponses {
                     .map(|(_, response)| response)
                     .unwrap_or_default();
                 response.append(delta);
-                let text = secrets.redact(&response.text);
+                let text = secrets.redact(&response.text).into_owned();
+                if !text.trim().is_empty() {
+                    self.last_message = Some(text.clone());
+                }
                 let step = ActivityStep::new(
                     ActivityKind::Message,
                     &text,
@@ -651,6 +663,14 @@ impl StreamResponses {
             }
             _ => (None, None),
         }
+    }
+
+    fn repeats(&self, summary: &str) -> bool {
+        self.last_message
+            .as_deref()
+            .and_then(sanitize_turn_summary)
+            .as_deref()
+            == Some(summary)
     }
 }
 

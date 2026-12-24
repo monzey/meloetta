@@ -65,8 +65,22 @@ La granularité dépend du flux natif de l’agent. Codex peut fournir le texte 
 étapes de `Réflexion`. Pour cette catégorie, le
 [mode headless d’Antigravity](https://antigravity.google/docs/cli/headless/)
 (`agy --output-format stream-json`) fournit uniquement le compteur
-`usage.thinking_tokens`. Meloetta actualise le compte rendu pendant la réponse
-Antigravity et ajoute le message assemblé à la clôture de l’étape.
+`usage.thinking_tokens`, sauf lorsqu’une étape de réflexion explicite est
+présente. Meloetta actualise le compte rendu pendant la réponse Antigravity et
+ajoute le message assemblé à la clôture de l’étape.
+
+Une commande, un outil ou un fichier qui passe d’en cours à terminé ou en échec
+sans changer de libellé met à jour la dernière ligne (statut et heure) au lieu
+d’en ajouter une seconde. Une réflexion encore en cours absorbe le texte qui la
+prolonge. Un message identique au message précédent n’est pas empilé. Grok
+regroupe les fragments de réflexion en une seule ligne, close à la fin du
+raisonnement ; sans fragment, cette fin n’ajoute pas de ligne « Réflexion ».
+Le compte rendu de tour Grok reprend le dernier message de l’assistant. Le
+texte brut du résultat, qui peut coller les messages sans séparateur, ne sert
+que s’il n’y a pas eu de message d’assistant. Claude marque ce message comme
+terminé et la réflexion comme en cours, et n’ajoute pas un second message
+lorsque le résultat reprend le dernier texte. Antigravity n’ajoute pas non plus
+le message de résultat lorsqu’il vient d’être publié à la clôture de la réponse.
 
 Le tiroir affiche les six étapes les plus récentes en premier. Si davantage
 d’étapes sont disponibles, « Afficher tout » déplie l’historique conservé.

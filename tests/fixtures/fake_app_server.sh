@@ -71,6 +71,15 @@ if [ "${1:-}" = activity ]; then
         '{"method":"item/completed","params":{"item":{"type":"fileChange","status":"completed","changes":[{"path":"'"$PWD"'/src/orchestrator.rs","diff":"RAW_DIFF_DO_NOT_EXPOSE"}]}}}' \
         '{"method":"item/started","params":{"item":{"type":"mcpToolCall","server":"github","tool":"search","arguments":{"secret":"RAW_TOOL_ARG"}}}}' \
         '{"method":"item/started","params":{"item":{"type":"reasoning","summary":["Analyse des tests"]}}}' \
+        '{"method":"item/started","params":{"item":{"type":"commandExecution","command":"cargo fmt"}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"commandExecution","command":"cargo fmt","exitCode":0}}}' \
+        '{"method":"item/started","params":{"item":{"type":"fileChange","changes":[{"path":"src/lib.rs"}]}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"fileChange","status":"completed","changes":[{"path":"src/lib.rs"}]}}}' \
+        '{"method":"item/started","params":{"item":{"type":"mcpToolCall","server":"github","tool":"lookup"}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"github","tool":"lookup","status":"failed"}}}' \
+        '{"method":"item/started","params":{"item":{"type":"reasoning","summary":["Analyse"]}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"reasoning","summary":["Analyse des contrats"]}}}' \
+        '{"method":"item/completed","params":{"item":{"type":"reasoning","summary":["Autre piste"]}}}' \
         '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"Implémentation terminée avec succès.\nTests verts."}}}'
 fi
 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
