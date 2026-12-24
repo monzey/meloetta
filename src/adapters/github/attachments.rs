@@ -231,36 +231,127 @@ struct Scope<'a> {
     token: &'a str,
 }
 
+impl Budget {
+    fn artifact_limit(&self) -> usize {
+        (MAX_DOWNLOADS - self.downloads).min(MAX_REPORTED - self.reported)
+    }
+}
+
 pub(crate) async fn materialize_issue(
-    sources: &[Source],
-    repository: &str,
+    rest: &super::GitHub,
+    number: u64,
+    body: &str,
     workspace: &Path,
-    client: &Client,
-    token: &str,
     plan: &HtmlPlan,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<Attachment> {
     let transport = AssetClient {
-        client,
-        token,
+        client: &rest.client,
+        token: &rest.token,
         plan,
     };
     let scope = Scope {
-        repository,
+        repository: &rest.repository,
         workspace,
         directory: "attachments",
-        token,
+        token: &rest.token,
     };
-    materialize_sources(sources, &scope, &transport, cancelled).await
+    let references = reference_count(body, scope.repository);
+    let mut sources = vec![Source {
+        body: body.into(),
+        html: None,
+    }];
+    if should_fetch_comment_page(0, references) && !cancelled() {
+        sources.extend(
+            rest.attachment_comment_sources(number, references, cancelled)
+                .await,
+        );
+    }
+    let mut budget = Budget::default();
+    let mut files = materialize_sources(&sources, &scope, &transport, &mut budget, cancelled).await;
+    let limit = budget.artifact_limit();
+    if limit > 0 && !cancelled() {
+        match issue_artifacts(rest, number, limit).await {
+            Ok(items) => {
+                for item in items.iter().take(limit) {
+                    if cancelled() {
+                        break;
+                    }
+                    if let Some(file) = store_artifact(item, &scope, &mut budget) {
+                        files.push(file);
+                    }
+                }
+            }
+            Err(reason) => tracing::warn!(event="issue_artifacts_unavailable", number, %reason),
+        }
+    }
+    files
+}
+
+async fn issue_artifacts(
+    rest: &super::GitHub,
+    number: u64,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let mut url = rest.issue_url(number);
+    url.path_segments_mut()
+        .expect("HTTP base URL")
+        .push("artifacts");
+    url.query_pairs_mut()
+        .append_pair("per_page", &limit.to_string());
+    let response = rest.get(url, false).await?;
+    // Allow room for metadata in addition to the remaining file budget.
+    let bytes = read_limited(response, limit * MAX_FILE_BYTES + 1024 * 1024).await?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid artifacts response".into())
+}
+
+fn store_artifact(item: &Value, scope: &Scope<'_>, budget: &mut Budget) -> Option<Attachment> {
+    if budget.artifact_limit() == 0 {
+        return None;
+    }
+    let name = item["name"].as_str().unwrap_or_default();
+    let media = match item["type"].as_str() {
+        Some("embedded_html") => "html",
+        Some(kind @ ("generic" | "plan")) => match text_extension(name) {
+            Some(ext @ ("md" | "txt")) => ext,
+            _ if kind == "plan" => "md",
+            _ => "txt",
+        },
+        Some(_) => return None,
+        None => {
+            tracing::warn!(event = "issue_artifact_invalid", reason = "missing_type");
+            return None;
+        }
+    };
+    let Some(bytes) = item["body"]
+        .as_str()
+        .map(str::as_bytes)
+        .filter(|b| b.len() <= MAX_FILE_BYTES && valid_text(b) && !is_rejected_binary(b))
+    else {
+        tracing::warn!(event = "issue_artifact_invalid", reason = "invalid_body");
+        return None;
+    };
+    let index = budget.next_index;
+    budget.next_index += 1;
+    budget.downloads += 1;
+    budget.reported += 1;
+    Some(store_file(
+        scope,
+        budget,
+        index,
+        clean_alt(name),
+        media,
+        bytes,
+    ))
 }
 
 async fn materialize_sources<T: Transport>(
     sources: &[Source],
     scope: &Scope<'_>,
     transport: &T,
+    budget: &mut Budget,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<Attachment> {
-    let mut budget = Budget::default();
     let mut attachments = Vec::new();
     for source in sources {
         if budget.reported >= MAX_REPORTED {
@@ -272,7 +363,7 @@ async fn materialize_sources<T: Transport>(
                 source.html.as_deref(),
                 scope,
                 transport,
-                &mut budget,
+                budget,
                 cancelled,
             )
             .await,
@@ -413,6 +504,49 @@ pub(crate) fn strip_body_html(value: &mut Value) {
     }
 }
 
+fn store_file(
+    scope: &Scope<'_>,
+    budget: &mut Budget,
+    index: usize,
+    alt: String,
+    media: &str,
+    bytes: &[u8],
+) -> Attachment {
+    if budget.exclude_failed {
+        return unavailable(&alt, index, media, "exclude_failed");
+    }
+    if !budget.exclude_ready {
+        match exclude_meloetta(scope.workspace) {
+            Ok(ExcludeMeloetta::Ignored) => (),
+            Ok(ExcludeMeloetta::GitMissing) => {
+                tracing::warn!(event = "attachment_unavailable", reason = "git_missing")
+            }
+            Err(error) => {
+                budget.exclude_failed = true;
+                tracing::warn!(event="attachment_unavailable", reason="exclude_failed", %error);
+                return unavailable(&alt, index, media, "exclude_failed");
+            }
+        }
+        budget.exclude_ready = true;
+    }
+    let filename = filename(index, &alt, media);
+    let path = format!(".meloetta/{}/{filename}", scope.directory);
+    match write_attachment(scope.workspace, &path, bytes) {
+        Ok(()) => Attachment {
+            path,
+            alt,
+            filename,
+            status: "available".into(),
+            media: media_name(media).into(),
+            reason: String::new(),
+        },
+        Err(error) => {
+            tracing::warn!(event="attachment_unavailable", reason="request_failed", %error);
+            unavailable(&alt, index, media, "request_failed")
+        }
+    }
+}
+
 async fn materialize_text<T: Transport>(
     body: &str,
     html_hint: Option<&str>,
@@ -422,10 +556,7 @@ async fn materialize_text<T: Transport>(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<Attachment> {
     let Scope {
-        repository,
-        workspace,
-        directory,
-        token,
+        repository, token, ..
     } = *scope;
     let refs = extract_refs(body, repository);
     if refs.is_empty() {
@@ -503,57 +634,7 @@ async fn materialize_text<T: Transport>(
                 let names = content_names(&target, &alt);
                 match media_of(&bytes, &names) {
                     Some(media) => {
-                        if budget.exclude_failed {
-                            attachments.push(unavailable(&alt, index, media, "exclude_failed"));
-                            continue;
-                        }
-                        if !budget.exclude_ready {
-                            match exclude_meloetta(workspace) {
-                                Ok(ExcludeMeloetta::Ignored) => budget.exclude_ready = true,
-                                Ok(ExcludeMeloetta::GitMissing) => {
-                                    budget.exclude_ready = true;
-                                    tracing::warn!(
-                                        event = "attachment_unavailable",
-                                        reason = "git_missing"
-                                    );
-                                }
-                                Err(error) => {
-                                    budget.exclude_failed = true;
-                                    tracing::warn!(
-                                        event = "attachment_unavailable",
-                                        reason = "exclude_failed",
-                                        error = %error
-                                    );
-                                    attachments.push(unavailable(
-                                        &alt,
-                                        index,
-                                        media,
-                                        "exclude_failed",
-                                    ));
-                                    continue;
-                                }
-                            }
-                        }
-                        let filename = filename(index, &alt, media);
-                        let relative = format!(".meloetta/{directory}/{filename}");
-                        match write_attachment(workspace, &relative, &bytes) {
-                            Ok(()) => attachments.push(Attachment {
-                                path: relative,
-                                alt,
-                                filename,
-                                status: "available".into(),
-                                media: media_name(media).into(),
-                                reason: String::new(),
-                            }),
-                            Err(error) => {
-                                tracing::warn!(
-                                    event = "attachment_unavailable",
-                                    reason = "request_failed",
-                                    error = %error
-                                );
-                                attachments.push(unavailable(&alt, index, media, "request_failed"));
-                            }
-                        }
+                        attachments.push(store_file(scope, budget, index, alt, media, &bytes))
                     }
                     None => {
                         log_unavailable(&target, "invalid_format");
@@ -1271,6 +1352,8 @@ fn text_extension(name: &str) -> Option<&'static str> {
         return None;
     }
     match ext.to_ascii_lowercase().as_str() {
+        "html" => Some("html"),
+        "htm" => Some("htm"),
         "txt" => Some("txt"),
         "log" => Some("log"),
         "md" => Some("md"),
@@ -1457,16 +1540,16 @@ fn filename(index: usize, alt: &str, media: &str) -> String {
 fn extension(media: &str) -> &str {
     match media {
         "jpeg" => "jpg",
-        "png" | "webp" | "svg" | "pdf" | "txt" | "log" | "md" | "json" | "yaml" | "yml"
-        | "toml" | "csv" | "diff" | "patch" => media,
+        "png" | "webp" | "svg" | "pdf" | "html" | "htm" | "txt" | "log" | "md" | "json"
+        | "yaml" | "yml" | "toml" | "csv" | "diff" | "patch" => media,
         _ => "bin",
     }
 }
 
 fn media_name(media: &str) -> &str {
     match media {
-        "png" | "jpeg" | "webp" | "svg" | "pdf" | "txt" | "log" | "md" | "json" | "yaml"
-        | "yml" | "toml" | "csv" | "diff" | "patch" => media,
+        "png" | "jpeg" | "webp" | "svg" | "pdf" | "html" | "htm" | "txt" | "log" | "md"
+        | "json" | "yaml" | "yml" | "toml" | "csv" | "diff" | "patch" => media,
         _ => "",
     }
 }
@@ -1709,6 +1792,99 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn issue_html_and_artifacts_share_indices_and_download_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = issue_scope(dir.path(), "token");
+        let mut budget = Budget::default();
+        let mut sources = Vec::new();
+        let mut hops = Vec::new();
+        for (name, body) in [("demo.html", "<p>Hello</p>"), ("demo.htm", "a\0")] {
+            let url = format!("https://github.com/user-attachments/files/42/{name}");
+            sources.push(Source {
+                body: format!("[demo]({url})"),
+                html: None,
+            });
+            hops.push(ScriptHop {
+                url,
+                status: 200,
+                location: None,
+                body: body.into(),
+                content_length: None,
+            });
+        }
+        let files =
+            materialize_sources(&sources, &scope, &script(hops), &mut budget, &|| false).await;
+        assert_eq!(files[0].path, ".meloetta/attachments/01-demo.html");
+        assert_eq!(files[1].reason, "invalid_format");
+        assert_eq!(budget.artifact_limit(), 6);
+        let item = serde_json::json!({"type":"embedded_html","name":"demo","body":"second"});
+        let file = store_artifact(&item, &scope, &mut budget).unwrap();
+        assert_eq!(file.filename, "03-demo.html");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&files[0].path)).unwrap(),
+            "<p>Hello</p>"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_keeps_html_as_inert_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://github.com/user-attachments/files/42/demo.htm";
+        let html = "<script>test()</script>";
+        let transport = script(vec![ScriptHop {
+            url: url.into(),
+            status: 200,
+            location: None,
+            body: html.as_bytes().to_vec(),
+            content_length: None,
+        }]);
+        let mut feedback = serde_json::json!({"comments":[{"body": format!("[demo]({url})")}]});
+        enrich_with(
+            &mut feedback,
+            "acme/app",
+            dir.path(),
+            "token",
+            &transport,
+            &|| false,
+        )
+        .await;
+        let path = ".meloetta/review-attachments/01-demo.htm";
+        assert_eq!(feedback["comments"][0]["attachments"][0]["path"], path);
+        assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), html);
+    }
+
+    #[test]
+    fn artifacts_share_limits_and_reject_invalid_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = issue_scope(dir.path(), "token");
+        let mut budget = Budget {
+            downloads: 5,
+            reported: 13,
+            next_index: 14,
+            ..Budget::default()
+        };
+        let mut files = Vec::new();
+        for (kind, body) in [
+            ("link", "url"),
+            ("other", "unknown"),
+            ("generic", "a\0"),
+            ("plan", "PK\x03\x04"),
+            ("generic", &"x".repeat(MAX_FILE_BYTES + 1)),
+            ("embedded_html", "<html>"),
+            ("generic", "text"),
+            ("plan", "# plan"),
+            ("plan", "overflow"),
+        ] {
+            let item = serde_json::json!({"type":kind,"name":"../Same","body":body});
+            if let Some(file) = store_artifact(&item, &scope, &mut budget) {
+                files.push(file.filename);
+            }
+        }
+        assert_eq!(files, ["14-same.html", "15-same.txt", "16-same.md"]);
+        assert_eq!(budget.artifact_limit(), 0);
+    }
+
     fn script(hops: Vec<ScriptHop>) -> Scripted {
         Scripted {
             html: Mutex::new(Err(HtmlError::Failed)),
@@ -1857,6 +2033,8 @@ mod tests {
         );
         for (name, media) in [
             ("notes.txt", "txt"),
+            ("view.HTML", "html"),
+            ("view.htm", "htm"),
             ("run.log", "log"),
             ("note.md", "md"),
             ("data.json", "json"),
@@ -1870,6 +2048,11 @@ mod tests {
             assert_eq!(media_of(b"ok\n", &[name.into()]), Some(media), "{name}");
         }
         assert_eq!(media_of(b"ok\0\n", &["notes.txt".into()]), None);
+        for name in ["view.html", "view.htm"] {
+            for bytes in [b"\xff".as_slice(), b"a\0", b"PK\x03\x04"] {
+                assert_eq!(media_of(bytes, &[name.into()]), None);
+            }
+        }
         assert_eq!(media_of(&[0xFF, 0xFE], &["notes.txt".into()]), None);
         assert_eq!(media_of(b"\x7fELF", &["notes.txt".into()]), None);
         assert_eq!(media_of(b"MZ\x90\x00", &["notes.txt".into()]), None);
@@ -2254,6 +2437,7 @@ mod tests {
             }],
             &issue_scope(dir.path(), secret),
             &transport,
+            &mut Budget::default(),
             &|| false,
         )
         .await;
@@ -2323,6 +2507,7 @@ mod tests {
             ],
             &issue_scope(dir.path(), "token"),
             &transport,
+            &mut Budget::default(),
             &|| false,
         )
         .await;
@@ -2357,6 +2542,7 @@ mod tests {
             ],
             &issue_scope(dir.path(), "token"),
             &transport,
+            &mut Budget::default(),
             &|| false,
         )
         .await;
@@ -2494,6 +2680,7 @@ mod tests {
             }],
             &issue_scope(dir.path(), secret),
             &transport,
+            &mut Budget::default(),
             &|| false,
         )
         .await;

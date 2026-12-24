@@ -41,13 +41,21 @@ les hôtes d’images GitHub. `objects.githubusercontent.com` et
 URL hors de cette liste, les redirections vers un hôte non autorisé, les
 fichiers de plus de 5 Mio, les exécutables, les archives et les binaires
 inconnus sont ignorés. PNG, JPEG, WebP, SVG sain, PDF (`%PDF-`) et textes UTF-8
-sans octet nul (`.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`,
+sans octet nul (`.html`, `.htm`, `.txt`, `.log`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`,
 `.csv`, `.diff`, `.patch`) sont acceptés. Le jeton reste côté hôte : il
 n’est pas envoyé vers une URL signée ni après une redirection. Une pièce
 indisponible n’empêche pas la tentative. Le prompt peut citer
 `issue.attachments`. Codex ajoute les fichiers PNG, JPEG et WebP disponibles en
 `localImage` au premier tour ; les SVG, PDF et textes restent des fichiers à
 ouvrir.
+
+Le HTML est conservé comme texte non fiable, sans rendu ni exécution.
+À la préparation uniquement, les deux adaptateurs lisent aussi les corps
+des artifacts d’issue `embedded_html`, `generic` et `plan` via le jeton hôte
+(`Issues: Read`). Ils partagent les plafonds de 8 téléchargements et 16 entrées,
+la limite de 5 Mio par pièce et les contrôles du texte. Les noms sont assainis
+et indexés sous `.meloetta/attachments/`, sans suivi de lien symbolique.
+Aucune URL d’artifact n’est ouverte. Les types inconnus et `link` sont ignorés.
 
 ## Approbations, sandbox et demandes interactives
 
