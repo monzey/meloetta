@@ -608,6 +608,13 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                 .member
                 .as_ref()
                 .is_some_and(coordination::Member::has_peers);
+            let restart_required = || {
+                tracing::warn!(
+                    event = "workflow_restart_required",
+                    path = %source.path.display(),
+                    "changing tracker repository or workspace paths requires restarting a multi-workflow instance"
+                );
+            };
             if multi
                 && (!workflow
                     .settings
@@ -617,11 +624,13 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                     || workflow.settings.workspace.source
                         != self.workflow.settings.workspace.source)
             {
-                return Err("changing tracker repository or workspace paths requires restarting a multi-workflow instance".into());
+                restart_required();
+                return Ok(None);
             }
             let integrations = (source.configure)(&workflow)?;
             if multi && !self.workspaces.same_location(&integrations.0) {
-                return Err("changing resolved workspace paths requires restarting a multi-workflow instance".into());
+                restart_required();
+                return Ok(None);
             }
             Ok(Some((content, workflow, integrations)))
         };
@@ -766,6 +775,7 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
         self.publish_dashboard();
         let mut ticks = time::interval(self.workflow.poll_interval());
         ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut source_refresh = tokio::task::JoinSet::new();
         let mut dispatch_allowed = true;
         loop {
             // An overdue retry would wake the loop continuously until a poll validates the workflow.
@@ -849,7 +859,17 @@ impl<T: Tracker + Send + Sync + 'static, A: Agent> Orchestrator<T, A> {
                         }
                     }
                 },
+                Some(_) = source_refresh.join_next() => {
+                    dispatch_allowed = self.reload_workflow();
+                },
                 _ = ticks.tick() => {
+                    let dir = self.workspaces.source();
+                    if source_refresh.is_empty() && self.source.as_ref().is_some_and(|s| s.identity.starts_with(dir))
+                        && dir.join(".git").is_dir()
+                    {
+                        let dir = dir.to_owned();
+                        source_refresh.spawn(crate::adapters::refresh_workflow_source(dir));
+                    }
                     dispatch_allowed = self.reload_workflow();
                     tokio::select! { biased; _ = cancelled(&mut shutdown) => break, _ = self.poll(dispatch_allowed) => {} }
                 },

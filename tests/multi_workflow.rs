@@ -621,3 +621,95 @@ fn rejects_duplicate_workflows_and_overlapping_copy_roots() {
     .unwrap();
     assert!(overlap.contains("workspace overlap"), "{overlap}");
 }
+
+#[tokio::test]
+async fn remote_workflow_updates_future_runs_and_preserves_active_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = Project::new(dir.path(), "rotom", "test/rotom");
+    project.path = project.source.join("WORKFLOW.md");
+    project.write("rotom");
+    let commit = |path: &Path| {
+        git(path, &["add", "WORKFLOW.md"]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "workflow",
+            ],
+        );
+    };
+    commit(&project.source);
+    let remote = dir.path().join("remote");
+    git(dir.path(), &["clone", "rotom-source", "remote"]);
+    git(
+        &project.source,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let tracker = LocalTracker::default();
+    let first = ticket(1, &["rotom"]);
+    tracker.tickets(vec![first.clone()]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let instance = Instance::start(vec![project.scheduler(&tracker, &tx, true)], Some(2));
+    let before = launched(&mut rx).await;
+    let copy = before.run.cwd.join("source");
+    fs::write(&copy, "local edit").unwrap();
+    let updated = fs::read_to_string(&project.path)
+        .unwrap()
+        .replace("Instructions rotom", "Nouvelle consigne")
+        .replace("interval_ms: 30", "interval_ms: 60")
+        .replace("agent:\n", "agent:\n  max_turns: 7\n");
+    fs::write(remote.join("WORKFLOW.md"), &updated).unwrap();
+    commit(&remote);
+    timeout(Duration::from_secs(5), async {
+        while fs::read_to_string(&project.path).ok().as_ref() != Some(&updated) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tracker.tickets(vec![first, ticket(2, &["rotom"])]);
+    let after = launched(&mut rx).await;
+    assert!(after.run.prompt.contains("Nouvelle consigne"));
+    assert_eq!(after.run.max_turns, 7);
+    assert_eq!(fs::read_to_string(copy).unwrap(), "local edit");
+    assert!(!*before.stop.borrow());
+    instance.stop().await;
+}
+
+#[tokio::test]
+async fn refused_root_change_keeps_both_workflows_dispatching() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Project::new(dir.path(), "rotom", "test/rotom");
+    let b = Project::new(dir.path(), "bonsly", "test/bonsly");
+    let tracker = LocalTracker::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let schedulers = vec![
+        a.scheduler(&tracker, &tx, true),
+        b.scheduler(&tracker, &tx, true),
+    ];
+    fs::write(
+        &a.path,
+        fs::read_to_string(&a.path)
+            .unwrap()
+            .replace("rotom-copies", "other-copies"),
+    )
+    .unwrap();
+    tracker.tickets(vec![ticket(1, &["rotom"]), ticket(2, &["bonsly"])]);
+    let instance = Instance::start(schedulers, Some(2));
+    let launches = [launched(&mut rx).await, launched(&mut rx).await];
+    for project in [&a, &b] {
+        project.verify(
+            launches
+                .iter()
+                .find(|l| l.run.cwd.starts_with(&project.root))
+                .unwrap(),
+        );
+    }
+    assert!(!dir.path().join("other-copies").exists());
+    instance.stop().await;
+}

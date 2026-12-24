@@ -33,6 +33,7 @@ mod binding;
 mod blocked;
 mod review;
 mod session;
+pub(crate) mod source;
 pub(crate) use session::PublicationSession;
 
 #[derive(Clone)]
@@ -1214,6 +1215,8 @@ fn authenticated_git(dir: &Path, token: &str) -> Command {
             "http.lowSpeedLimit=1",
             "-c",
             "http.lowSpeedTime=10",
+            "-c",
+            "credential.helper=",
             "-c",
             GIT_CREDENTIAL_HELPER,
         ])

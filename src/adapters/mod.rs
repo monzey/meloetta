@@ -6,6 +6,8 @@ pub mod grok;
 pub mod ntfy;
 pub mod publication;
 
+pub(crate) use github::publish::source::refresh as refresh_workflow_source;
+
 use crate::tracker::{Attachment, Routing, Ticket, Tracker};
 use std::{
     env,
