@@ -683,6 +683,11 @@ pub trait Agent {
         false
     }
 
+    /// Only a confirmed closure can retire a dashboard result.
+    fn pull_closed(&self, _url: &str) -> impl Future<Output = Result<bool, String>> + Send {
+        async { Ok(false) }
+    }
+
     fn ready_reviews(&self) -> impl Future<Output = Result<Vec<ReadyReview>, String>> + Send {
         async { Ok(Vec::new()) }
     }

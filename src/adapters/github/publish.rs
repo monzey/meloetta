@@ -1096,6 +1096,23 @@ impl Publisher {
         })
     }
 
+    pub async fn pull_closed(&self, url: &str) -> Result<bool, String> {
+        // Never send credentials to an address from a restored snapshot.
+        let Some(number) = url
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|&n| n > 0 && url == self.pull_url(n))
+        else {
+            return Ok(false);
+        };
+        let pull = self
+            .api
+            .request(Method::GET, self.url(&["pulls", &number.to_string()]), None)
+            .await?;
+        Ok(pull["number"] == number && (pull["state"] == "closed" || pull["merged"] == true))
+    }
+
     fn pull_url(&self, number: u64) -> String {
         format!("https://github.com/{}/pull/{number}", self.repository)
     }

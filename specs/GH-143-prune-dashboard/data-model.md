@@ -1,0 +1,1 @@
+Résultat récent (50 maximum) identifié par ID et identifiant, avec URL de PR facultative. Une clôture confirmée retire la ligne et marque la sauvegarde à refaire. Les cumuls restent indépendants. Les tentatives et relances priment.

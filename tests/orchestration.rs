@@ -39,6 +39,7 @@ use tower::ServiceExt;
 
 #[derive(Default)]
 struct State {
+    pull_closed: Option<Result<bool, String>>,
     tickets: Vec<Ticket>,
     reads: usize,
     refreshes: usize,
@@ -181,6 +182,21 @@ struct FakeReview {
 impl Agent for FakeAgent {
     fn supports_publication(&self, kind: AgentKind) -> bool {
         kind == AgentKind::Codex
+    }
+
+    async fn pull_closed(&self, url: &str) -> Result<bool, String> {
+        let Some(review) = &self.review else {
+            return Ok(false);
+        };
+        assert_eq!(url, review_target().pull_url);
+        review
+            .tracker
+            .0
+            .lock()
+            .unwrap()
+            .pull_closed
+            .clone()
+            .unwrap_or(Ok(false))
     }
 
     async fn ready_reviews(&self) -> Result<Vec<ReadyReview>, String> {
@@ -1029,6 +1045,16 @@ fn configured_review_fixture(
     std::fs::write(&path, content).unwrap();
     let tracker = FakeTracker::default();
     tracker.0.lock().unwrap().tickets = tickets;
+    start_review_fixture(temp, workspaces, tracker, checks)
+}
+
+fn start_review_fixture(
+    temp: tempfile::TempDir,
+    workspaces: Workspaces,
+    tracker: FakeTracker,
+    checks: impl IntoIterator<Item = ReviewCheck>,
+) -> (Fixture, Router, Arc<Mutex<VecDeque<ReviewCheck>>>) {
+    let path = temp.path().join("WORKFLOW.md");
     let (sender, launches) = mpsc::unbounded_channel();
     let checks = Arc::new(Mutex::new(checks.into_iter().collect()));
     let review = FakeReview {
@@ -1118,6 +1144,73 @@ async fn drain_preserves_a_ci_followup_that_becomes_due() {
     assert!(saved["retries"].as_array().unwrap().iter().any(|entry| {
         entry["ticket"]["id"] == "first" && entry["review"]["target"]["commit"] == "a".repeat(40)
     }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_rechecks_open_and_unavailable_pulls_until_closed() {
+    let (mut fixture, dashboard, _) = review_fixture(
+        vec![ticket("first", 1)],
+        [review_check(ReviewOutcome::Ready, None)],
+    );
+    track_published(fixture.launch().await).await;
+    step(30_000).await;
+    for status in [Ok(false), Err("unavailable".into()), Ok(true)] {
+        let closed = status == Ok(true);
+        fixture.tracker.0.lock().unwrap().pull_closed = Some(status);
+        step(100).await;
+        let state = dashboard_json(&dashboard, "/api/v1/state").await;
+        if closed {
+            assert_eq!(state["issues"], json!([]));
+        } else {
+            assert_eq!(state["issues"][0]["last_result"]["event"], "review_ready");
+        }
+    }
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(observability_file(&fixture)).unwrap()).unwrap();
+    assert_eq!(saved["recent_results"], json!([]));
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_terminal_review_disappears_without_losing_metrics() {
+    for closed_pull in [false, true] {
+        let (mut fixture, dashboard, _) = review_fixture(
+            vec![ticket("first", 1)],
+            [review_check(ReviewOutcome::Ready, None)],
+        );
+        let launch = fixture.launch().await;
+        launch
+            .events
+            .send(SessionEvent::Metrics {
+                key: launch.run.key,
+                usage: TokenUsage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(4),
+                    total_tokens: Some(15),
+                },
+                rate_limits: None,
+            })
+            .unwrap();
+        track_published(launch).await;
+        step(30_000).await;
+        let before = dashboard_json(&dashboard, "/api/v1/state").await;
+        assert_eq!(before["issues"][0]["last_result"]["event"], "review_ready");
+        assert_eq!(before["agent_totals"]["total_tokens"], 15);
+        fixture.shutdown.send(true).unwrap();
+        fixture.task.await.unwrap();
+        if closed_pull {
+            fixture.tracker.0.lock().unwrap().pull_closed = Some(Ok(true));
+        } else {
+            fixture.tracker.0.lock().unwrap().tickets[0].state = "closed".into();
+        }
+        let (fixture, dashboard, _) =
+            start_review_fixture(fixture._temp, fixture.workspaces, fixture.tracker, []);
+        step(0).await;
+        let after = dashboard_json(&dashboard, "/api/v1/state").await;
+        assert_eq!(after["issues"], json!([]));
+        assert_eq!(after["metrics_by_agent"], before["metrics_by_agent"]);
+        fixture.stop().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

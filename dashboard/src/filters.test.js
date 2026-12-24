@@ -53,7 +53,7 @@ test('current state wins over history, with searchable retained metadata', () =>
   assert.deepEqual(issueQueue({}), []);
 });
 
-test('retains a tracked issue even before its first result', () => {
+test('excludes inactive tickets without actionable results', () => {
   const row = { issue_identifier: 'GH-5', last_result: null };
-  assert.deepEqual(issueQueue({ issues: [row] }), [{ ...row, bucket: 'other' }]);
+  assert.deepEqual(issueQueue({ issues: [row, issues[3]] }), []);
 });

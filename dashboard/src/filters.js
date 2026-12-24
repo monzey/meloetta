@@ -25,7 +25,6 @@ export const groups = [
   ['retrying', 'Relances', 'Relances planifiées', 'warning'],
   ['failed', 'Échecs', 'Échecs — action requise', 'danger'],
   ['ready', 'PR prêtes', 'PR prêtes pour revue', 'good'],
-  ['other', '', 'Autres tickets'],
 ];
 
 export function issueQueue(snapshot) {
@@ -39,9 +38,9 @@ export function issueQueue(snapshot) {
   for (const row of snapshot.retrying ?? []) add(row, 'retrying');
   for (const row of visibleResults(snapshot.issues)) {
     const event = row.last_result.event;
-    add(row, event === 'review_ready' ? 'ready' : ['failed', 'retryable_failure'].includes(event) ? 'failed' : 'other');
+    if (event === 'review_ready') add(row, 'ready');
+    if (['failed', 'retryable_failure'].includes(event)) add(row, 'failed');
   }
-  for (const row of history.values()) add(row, 'other');
   const order = groups.map(([id]) => id);
   return [...rows.values()].sort((a, b) => order.indexOf(a.bucket) - order.indexOf(b.bucket));
 }

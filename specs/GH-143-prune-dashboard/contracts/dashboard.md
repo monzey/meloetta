@@ -1,0 +1,1 @@
+GET /api/v1/state conserve son schéma. Les résultats clos disparaissent de issues. Le hub compte chaque ticket hors running et retrying selon son dernier résultat. Une erreur de lecture conserve la ligne.
